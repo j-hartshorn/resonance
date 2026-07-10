@@ -10,3 +10,4 @@
 {"id":"01KX6Z42RM2EJ7TQH3RVTK956Z","event_id":"01KX6Z42RM2EJ7TQH3RVTK956Z","ts":"2026-07-10T21:32:16.020Z","actor":"Joe Hartshorn","type":"dep.added","task_id":"tsq-2","payload":{"blocker":"tsq-1","dep_type":"starts_after"}}
 {"id":"01KX6Z42XBQ6D13QESGXQCS575","event_id":"01KX6Z42XBQ6D13QESGXQCS575","ts":"2026-07-10T21:32:16.171Z","actor":"Joe Hartshorn","type":"dep.added","task_id":"tsq-3","payload":{"blocker":"tsq-2","dep_type":"starts_after"}}
 {"id":"01KX6Z431YYZ73AXEJR8M9K68K","event_id":"01KX6Z431YYZ73AXEJR8M9K68K","ts":"2026-07-10T21:32:16.318Z","actor":"Joe Hartshorn","type":"dep.added","task_id":"tsq-1.2","payload":{"blocker":"tsq-1.1","dep_type":"starts_after"}}
+{"id":"01KX6Z436M6W0F4RZQ6DXCXNSE","event_id":"01KX6Z436M6W0F4RZQ6DXCXNSE","ts":"2026-07-10T21:32:16.468Z","actor":"Joe Hartshorn","type":"dep.added","task_id":"tsq-2.2","payload":{"blocker":"tsq-2.1","dep_type":"starts_after"}}
