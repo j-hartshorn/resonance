@@ -1,0 +1,55 @@
+# Resonance - Settled Decisions
+
+Decisions from the vision grilling sessions, with rationale. High-level; architecture comes later.
+
+## 1. Joining is tiered: direct dial, then manual paste-back
+
+The temporary link carries the minting peer's address candidates. The joiner dials directly, which works when networks allow (public IP, UPnP, friendly NATs). When it fails, the fallback is manual: the joiner's client emits a blob, a session member pastes it in, the connection completes. Zero infrastructure; friction only appears on unfriendly networks.
+
+## 2. Unconnectable pairs are an accepted limitation
+
+Some pairs (CGNAT↔CGNAT, blocked UDP, corporate firewalls) cannot form a direct route, and manual signalling cannot fix that. No relaying for now - not via peers, not via servers. The pair fails visibly. An E2EE-compatible relay (TURN-style) is the named future improvement if this bites in practice. Note: P2P and E2EE are independent properties - a future relay does not weaken the encryption story.
+
+## 3. Any member can mint a link; no rendezvous migration
+
+"Host" just means "whichever peer's link you used". A link dies when its minter leaves; existing participants are unaffected (connections are direct), and anyone present can mint a fresh link. True link persistence requires DHT-based session naming - deferred (see 10).
+
+## 4. The link is the credential
+
+It contains the session secret; possession admits you and the E2EE is authenticated against it. Every connection is announced in the TUI. Names are self-asserted - no identity verification. No removal mechanism; ejecting someone means rotating to a new session. Peers see each other's network addresses - inherent to P2P, stated plainly.
+
+## 5. Six sticky hexagon seats
+
+Six fixed positions around a virtual hexagon, facing inward. A participant claims a seat on join and keeps it for the session; leavers vacate, joiners fill gaps. No automatic re-spacing, ever - stable perceived location beats geometric neatness. Relative geometry is consistent across all listeners (A hears B left ⇒ B hears A right). The six-seat hexagon makes the group-size cap structural. Bandwidth check: fullband Opus at ~128 kbps to five peers ≈ 640 kbps upload - comfortable.
+
+## 6. Headphones-first; no AEC in the default path
+
+Headphones usually make the echo path negligible, so echo cancellation - the most fidelity-destructive stage in ordinary VoIP - is omitted by default. AEC ships as a per-user toggle applied to that user's own capture. Automatic echo detection (prompting the offender, not the victims) is deferred to post-proof.
+
+## 7. Polish, not transformation
+
+Default mic pipeline: light noise suppression and gentle compression - enough to even out microphone and environment differences, never enough to reshape a voice. Heavier processing is per-user opt-in. Nothing ever gates or ducks. At the receiving end, the mix is protected by loudness calibration, headroom, and transparent limiting (five uncorrelated voices sum ~7 dB hotter than one).
+
+## 8. Shared system audio: deferred, design retained
+
+Post-proof nice-to-have, first in the Later queue. When built: a separate hi-fi stereo stream rendered as an ambient backdrop - never spatialised, never through the voice pipeline - with a per-listener fader. Deferred because macOS system-capture (permissions, excluding our own output, feedback risk) teaches us nothing about the hypothesis.
+
+## 9. Serverless is a strong preference, not dogma
+
+The main goal is the multiplexed high-quality conversation. No managed servers is secondary - kept because it looks achievable and is part of what makes the project interesting, relaxed if it demonstrably blocks real users. Escape hatch: an E2EE-compatible relay.
+
+## 10. Persistent rooms: later, via DHT session naming
+
+Members republish the room key to a public DHT so a stable link resolves to whoever is present. Honest scope: the DHT provides discovery only - not reachability (NAT still applies), not identity, not empty-room persistence, not membership management. Accepts a public-infrastructure dependency and privacy-hardening work on announcements. No half-measures before it.
+
+## 11. The experiment is a toggle plus a checklist
+
+A centred non-spatial rendering mode on the identical pipeline isolates spatial placement as the only variable and neutralises novelty effects. Deliberate observations during real calls: speaker identification without looking, followability through overlap, measured mouth-to-ear latency, comparative fatigue. Staged path: perceptual test (local) → live LAN sessions → real networks. The audio experiment is never gated on the networking system. Escalate to a formal counterbalanced protocol only if results are promising but ambiguous.
+
+## 12. Audience is concentric
+
+Me → technically comfortable friends and teammates → maybe wider post-proof. "Remote teams" in general is not a current claim; the operating envelope (terminal app, wired headphones, capability links, tolerance for connection failure) is stated rather than hidden.
+
+## 13. Interface and platform
+
+TUI only - the terminal app is the product. macOS first, Rust, cross-platform aspiration that we don't block on.
