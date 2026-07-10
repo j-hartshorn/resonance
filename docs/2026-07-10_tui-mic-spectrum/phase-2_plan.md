@@ -55,7 +55,7 @@ One vertical slice: visible bars in the running app, from a fixed level vector.
 - Bin-centred sine near 1 kHz → the bucket containing it peaks, level within tolerance of the computed energy expectation.
 - Release: fill a full window with a bin-centred sine and record `level_0`; push ≥ `WINDOW` zeros; each subsequent silent tick equals `α^n × level_0`, falling below 10% within 13 ticks.
 - Silence → all zeros.
-- Bucket edges monotonic, spanning F_LOW–F_HIGH, min-bandwidth respected at 44.1 and 48 kHz.
+- Bucket edges monotonic, spanning F_LOW–F_HIGH, min-bandwidth respected at 44.1 and 48 kHz; F_HIGH clamped to Nyquist at a low rate (e.g. 8 kHz config).
 - Width→bucket-count helper: widths below, at, and above the cap at 44.1 and 48 kHz; rebuild triggered only on effective-count change.
 - Synthetic source: exact sample count over multiple ticks; frequency starts at `F_LOW`, reaches `F_HIGH` at `SWEEP_S`, wraps.
 

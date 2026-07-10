@@ -6,11 +6,11 @@ Greenfield repository - no code yet, only `docs/` (vision, decisions, testing ap
 
 ## Goals
 
-- `cargo run` launches a full-screen TUI with the four-panel skeleton: room (six empty seats), call menu, settings, input spectrum. `q` quits cleanly and restores the terminal.
+- `cargo run` launches a full-screen TUI with the four-panel skeleton: room (six seats, including the local user), call menu, settings, input spectrum. `q` quits cleanly and restores the terminal.
 - The input panel renders a live frequency spectrum of the default microphone: log-spaced buckets over the voice range, fast attack, slow release (decays to 10% in ~400 ms), eighth-block bars, monochrome, ~30 fps.
 - The DSP chain (samples → windowed FFT → buckets → envelope → levels) is pure and unit-tested: a bin-centred sine lands in the containing bucket at the expected amplitude; an impulse decays at exactly α per tick.
 - The spectrum widget and the four-panel layout have TestBackend + insta snapshot tests against the canonical wireframe.
-- Missing/denied microphone at startup fails cleanly with an explanatory message, non-zero exit, terminal restored; mid-session stream errors are surfaced in the input panel title.
+- Missing input device or synchronously reported permission denial fails cleanly with an explanatory message, non-zero exit, terminal restored. Asynchronous or silent denial follows the runtime error path (accepted limitation, verified in phase 3); mid-session stream errors are surfaced in the input panel title.
 
 ## Non-goals
 
@@ -69,32 +69,32 @@ Single crate `resonance`, one binary. Dependencies: `ratatui`, `crossterm` (even
 
 **`audio/capture.rs`** - `Capture::start() -> anyhow::Result<Capture>`:
 
-- Picks the default input device; negotiates a config preferring `f32` sample format, converting `i16`/`u16` to `f32` otherwise; errors on anything else.
+- Uses the default input device's **default input config unchanged**; supports `f32`/`i16`/`u16` sample formats (integer formats converted to `f32`); errors on anything else.
 - Mono policy: take the **first channel** of each interleaved frame (no averaging), advancing by the reported channel count.
 - Builds the input stream, calls `stream.play()`, and **retains the `Stream`** for the life of the `Capture` (dropping it stops capture).
 - The data callback only pushes samples into the ring producer. The error callback stores the first error message into a shared slot (e.g. `Arc<OnceLock<String>>`); no other work.
 - Exposes: ring consumer, device name, sample rate, error slot.
 
-**Ring buffer**: preallocated capacity of 16384 samples (~340 ms at 48 kHz). Producer uses non-blocking push; if full (only when the UI stalls), incoming samples are dropped. Consumer drains everything available each tick; because the analyser keeps only the latest window, any backlog collapses to the freshest audio rather than replaying stale samples.
+**Ring buffer**: preallocated capacity of 16384 samples (~340 ms at 48 kHz). Producer uses non-blocking push; if full (only when the UI stalls), incoming samples are dropped. Consumer drains everything available each tick; the analyser keeps only the latest window of the drained data. Because drop-on-full retains the ring's oldest contents, the first frame after a UI stall analyses audio up to ~340 ms stale - accepted (a stalled UI has already dropped visual frames).
 
 **`dsp/spectrum.rs`** - pure, no I/O. The complete frame model:
 
 - Maintains a sliding buffer of the most recent `WINDOW` = 1024 samples (zero-filled at start). `push_samples(&[f32])` appends, keeping the latest 1024.
 - `tick() -> &[f32]` runs **one** Hann-windowed 1024-point FFT per call on the current window, then updates the envelope. No hop/overlap bookkeeping: the render tick rate is the visual update rate (rejected the research's 512-sample hop - overlap buys nothing when display updates at 30 fps).
 - Bars show **energy**: bin power `|X_k|²` compensated by window gain (`2 / Σ hann`, squared). Bucket raw level = **mean** of constituent bin powers (energy density) × EQ tilt `(f_centre / f_low)^0.85`. Display mapping: `level = clamp(GAIN × raw^γ, 0, 1)` - display exponent `γ` = 1 shows energy (default); 0.5 would show amplitude. `GAIN` and `γ` are tuning constants.
-- Bucket edges: log-spaced from `F_LOW` = 100 Hz to `F_HIGH` = 8 kHz, computed from the actual sample rate, adjacent buckets forced apart by the minimum bandwidth (`sample_rate / WINDOW`).
+- Bucket edges: log-spaced from `F_LOW` = 100 Hz to `F_HIGH` = 8 kHz (clamped to the Nyquist frequency for low-rate devices), computed from the actual sample rate, adjacent buckets forced apart by the minimum bandwidth (`sample_rate / WINDOW`).
 - Envelope per bucket: `display = max(level, α × display_prev)` - instant attack, exponential release. α is derived, not hand-picked: `α = 0.1^(1 / (FPS × DECAY_S))` with `DECAY_S = 0.4`, i.e. **decay to 10% in 400 ms** (α ≈ 0.825 at 30 fps).
 - Bucket count is set at construction (one per panel inner column), capped at the maximum number of distinct buckets the min-bandwidth rule allows for the sample rate; surplus columns stay blank. The analyser is rebuilt only when the effective bucket count changes (envelope state resets - accepted blip).
 
 **`ui/`** - four-panel layout per the wireframe (`layout.rs`), the eighth-block `SpectrumWidget` writing cells directly (`spectrum.rs`), static room view (`room.rs`), call menu and settings panels. The input panel title shows `Input` normally, `Input (mic error)` when the capture error slot is set.
 
-**`app.rs`** - `App` state + the `tokio::select!` loop: frame interval (~33 ms) drains the ring into the analyser, ticks the envelope, checks the error slot, draws; `EventStream` handles keys (`q` quits).
+**`app.rs`** - `App` state + the `tokio::select!` loop: frame interval (~33 ms) drains the ring into the analyser, ticks the envelope, checks the error slot, draws; `EventStream` handles keys (`q` quits). Once the error slot is set, the app stops draining and ticking the analyser and re-renders the last levels (hard freeze); recovery is out of scope.
 
 **Tuning constants**: all feel-affecting parameters (`WINDOW`, `F_LOW`, `F_HIGH`, `GAIN`, `γ`, EQ exponent, `DECAY_S`, `FPS`, ring capacity) are named constants colocated in one module so a tuning iteration is a one-line edit and recompile.
 
 ### Tests
 
-- **DSP unit tests**: bin-centred sine (frequency chosen on an exact bin centre near 1 kHz) → the bucket containing it peaks, level within tolerance of the computed energy expectation; feed burst then silence → level is exactly `α^n × level_0` per tick and falls below 10% within 13 ticks; silence → all zeros; bucket edges monotonic, spanning F_LOW-F_HIGH, min-bandwidth respected at 44.1 and 48 kHz.
+- **DSP unit tests**: bin-centred sine (frequency chosen on an exact bin centre near 1 kHz) → the bucket containing it peaks, level within tolerance of the computed energy expectation; feed burst then silence → level is exactly `α^n × level_0` per tick and falls below 10% within 13 ticks; silence → all zeros; bucket edges monotonic, spanning F_LOW-F_HIGH, min-bandwidth respected at 44.1 and 48 kHz, F_HIGH clamped to Nyquist at low rates.
 - **Widget snapshots**: fixed level vectors → exact eighth-block rows (empty, full, fractional caps).
 - **Layout snapshots**: 100×30 (blessed against the wireframe) and a below-minimum size showing the "terminal too small" screen.
 - **Error mapping unit test**: capture setup error types → user-facing message and non-zero exit path.
@@ -102,7 +102,7 @@ Single crate `resonance`, one binary. Dependencies: `ratatui`, `crossterm` (even
 
 ### Phase 3 manual acceptance
 
-- Reset mic permission for the hosting terminal (`tccutil reset Microphone <bundle-id>`), run, **deny** → explanatory stderr message, non-zero exit, terminal restored.
+- Find the hosting terminal's bundle id (e.g. `osascript -e 'id of app "Ghostty"'`, substituting the terminal's name; record the resolved value in the PR), then `tccutil reset Microphone <bundle-id>`, run, **deny** → if denial is synchronous: explanatory stderr message, non-zero exit, terminal restored; if asynchronous: `Input (mic error)` title, clean `q` exit; if silent zeros: flat bars, documented as the accepted limitation.
 - Grant → bars visibly react to speech; `q` restores the terminal.
 - Document (in the PR) how TCC denial actually manifested (build/play error, async error, or silence), and adjust the error path if it differs from assumptions.
 
@@ -126,7 +126,7 @@ Single crate `resonance`, one binary. Dependencies: `ratatui`, `crossterm` (even
 
 - **Visual feel is subjective** - the first constants will be wrong; expect several tune-recompile-look loops (by design).
 - **TCC denial behaviour is unverified** - it may surface at build, at play, asynchronously, or as silent zeros; phase 3's acceptance step verifies and the error path adapts. We do not promise every denial occurs before alternate-screen entry.
-- **Device config variance**: default devices report 44.1/48 kHz and varied channel counts and sample formats; the capture contract (prefer f32, convert integer formats, first-channel mono) covers the common cases, but odd configs (16 kHz headsets) will look sparse in the top buckets.
+- **Device config variance**: default devices report 44.1/48 kHz and varied channel counts and sample formats; the capture contract (default config, f32/i16/u16 support, first-channel mono) covers the common cases; low-rate devices clamp F_HIGH to Nyquist and look sparser in the top buckets.
 - **Resize** rebuilds the analyser - envelope state resets, causing a momentary visual blip. Accepted.
 - **CPU at 30 fps** - expected low (diffing minimises terminal writes), but widgets still render each frame; unverified until it runs.
 

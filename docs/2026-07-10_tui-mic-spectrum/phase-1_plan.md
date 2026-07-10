@@ -11,7 +11,7 @@
 - Panic restoration: with a temporary (uncommitted) `panic!` inserted after terminal setup, the terminal is restored and the panic message is readable (manual, task 2).
 
 ## Planning context
-- Toolchain: cargo/rustc 1.92, edition 2024. No git repo yet — task 1 initialises it.
+- Toolchain: cargo/rustc 1.92, edition 2024. Git repo already initialised (`a94643f`, docs and `.gitignore` tracked).
 - `cargo-insta` not installed; snapshots are asserted by `cargo test` and accepted with `INSTA_UPDATE=accept cargo test` (or by installing cargo-insta).
 - Phase 1 dependencies only (per AGENTS.md rung discipline): `ratatui`, `crossterm` (event-stream feature), `tokio`, `futures`, `anyhow`; dev: `insta`. `cpal`/`rustfft`/`ringbuf` arrive in their phases.
 - Settings panel shows `device: -` until phase 3 supplies a real device name.
@@ -23,16 +23,16 @@
 **Files**
 - Create: `Cargo.toml`
 - Create: `src/main.rs` (hello placeholder)
-- Create: `.gitignore`
+- Modify: `.gitignore` (add Cargo entries, e.g. `/target`, if not present)
 
 **Changes**
-- `git init` plus the initial commit; binary crate `resonance`, edition 2024; dependencies as listed in planning context, with tokio features `rt`, `macros`, `time` (current-thread runtime flavour to match).
+- Binary crate `resonance`, edition 2024; dependencies as listed in planning context, with tokio features `rt`, `macros`, `time` (current-thread runtime flavour to match).
 
 **Tests**
 - None (no behaviour yet).
 
 **Verification**
-- `cargo build`, `cargo test`, and `cargo run` (placeholder output) succeed; `git log` shows the initial commit.
+- `cargo build`, `cargo test`, and `cargo run` (placeholder output) succeed.
 
 ### Task 2: The shell — layout, terminal lifecycle, event loop
 
