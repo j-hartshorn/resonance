@@ -189,10 +189,18 @@ mod tests {
 
         app.frame(WIDTH);
         assert!(!app.mic_error());
+        let attacked = app.levels.clone();
+
+        producer.push_slice(&vec![0.0; WINDOW]);
+        app.frame(WIDTH);
         let frozen = app.levels.clone();
         assert!(
             frozen.iter().any(|&l| l > 0.0),
             "levels must be non-zero before the freeze"
+        );
+        assert_ne!(
+            frozen, attacked,
+            "freeze must start mid-decay so a stray tick would move the levels"
         );
 
         error.set("stream died".to_string()).unwrap();
