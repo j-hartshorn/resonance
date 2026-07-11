@@ -12,7 +12,7 @@
 
 ## Planning context
 - Toolchain: cargo/rustc 1.92, edition 2024. Git repo already initialised (`a94643f`, docs and `.gitignore` tracked).
-- `cargo-insta` not installed; snapshots are asserted by `cargo test` and accepted with `INSTA_UPDATE=accept cargo test` (or by installing cargo-insta).
+- `cargo-insta` not installed; snapshots are asserted by `cargo test` and accepted with `INSTA_UPDATE=always cargo test` (insta 1.48 rejects `accept` as an env-var value; it is only a cargo-insta subcommand).
 - Phase 1 dependencies only (per AGENTS.md rung discipline): `ratatui`, `crossterm` (event-stream feature), `tokio`, `futures`, `anyhow`; dev: `insta`. `cpal`/`rustfft`/`ringbuf` arrive in their phases.
 - Settings panel shows `device: -` until phase 3 supplies a real device name.
 
