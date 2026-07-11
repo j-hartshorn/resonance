@@ -1,5 +1,5 @@
 /// FFT size in samples; larger = finer frequency detail, smearier in time (bin width = rate / WINDOW).
-pub const WINDOW: usize = 1024;
+pub const WINDOW: usize = 4096;
 /// Bottom of the displayed range in Hz; first bucket starts here.
 pub const F_LOW: f32 = 75.0;
 /// Top of the displayed range in Hz; clamped to Nyquist on low-rate devices.
