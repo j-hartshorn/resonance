@@ -1,7 +1,7 @@
 pub const WINDOW: usize = 1024;
 pub const F_LOW: f32 = 100.0;
 pub const F_HIGH: f32 = 8_000.0;
-pub const GAIN: f32 = 0.3;
+pub const GAIN: f32 = 40.0;
 pub const GAMMA: f32 = 1.0;
 pub const EQ_EXP: f32 = 0.85;
 pub const DECAY_S: f32 = 0.4;

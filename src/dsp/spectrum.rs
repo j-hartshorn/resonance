@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn bin_centred_sine_peaks_at_computed_energy() {
         let k0 = 21;
-        let amplitude = 0.7;
+        let amplitude = 0.06;
         let buckets = 24;
         let mut analyser = SpectrumAnalyser::new(RATE, buckets);
         analyser.push_samples(&bin_centred_sine(k0, amplitude));
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn sample_rate_reaches_construction_shifting_the_peak_bucket() {
-        let signal = bin_centred_sine(23, 0.7);
+        let signal = bin_centred_sine(23, 0.06);
         let peak = |rate: u32| {
             let mut analyser = SpectrumAnalyser::new(rate, 24);
             analyser.push_samples(&signal);
