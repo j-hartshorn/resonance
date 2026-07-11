@@ -2,10 +2,23 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Widget};
 
-pub struct Input;
+use super::spectrum::SpectrumWidget;
 
-impl Widget for Input {
+pub struct Input<'a> {
+    levels: &'a [f32],
+}
+
+impl<'a> Input<'a> {
+    pub fn new(levels: &'a [f32]) -> Self {
+        Self { levels }
+    }
+}
+
+impl Widget for Input<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        Block::bordered().title(" Input ").render(area, buf);
+        let block = Block::bordered().title(" Input ");
+        let inner = block.inner(area);
+        block.render(area, buf);
+        SpectrumWidget::new(self.levels).render(inner, buf);
     }
 }

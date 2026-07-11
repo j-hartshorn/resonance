@@ -11,7 +11,7 @@ const MIN_WIDTH: u16 = 80;
 const MIN_HEIGHT: u16 = 24;
 const TOO_SMALL: &str = "terminal too small (min 80×24)";
 
-pub fn render(frame: &mut Frame) {
+pub fn render(frame: &mut Frame, levels: &[f32]) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -32,18 +32,20 @@ pub fn render(frame: &mut Frame) {
     frame.render_widget(Room, room);
     frame.render_widget(Call, call);
     frame.render_widget(Settings, settings);
-    frame.render_widget(Input, input);
+    frame.render_widget(Input::new(levels), input);
 }
 
 #[cfg(test)]
 mod tests {
     use super::render;
+    use crate::app::App;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn draw(width: u16, height: u16) -> Terminal<TestBackend> {
+        let app = App::new();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(render).unwrap();
+        terminal.draw(|frame| render(frame, app.levels())).unwrap();
         terminal
     }
 

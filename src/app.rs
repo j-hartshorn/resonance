@@ -10,14 +10,30 @@ use crate::ui;
 
 const FRAME: Duration = Duration::from_millis(33);
 
+pub struct App {
+    levels: Vec<f32>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        let levels = (0..24).map(|i| i as f32 / 23.0).collect();
+        Self { levels }
+    }
+
+    pub fn levels(&self) -> &[f32] {
+        &self.levels
+    }
+}
+
 pub async fn run(mut terminal: DefaultTerminal) -> Result<()> {
+    let app = App::new();
     let mut ticker = interval(FRAME);
     let mut events = EventStream::new();
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                terminal.draw(ui::render)?;
+                terminal.draw(|frame| ui::render(frame, app.levels()))?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event?
