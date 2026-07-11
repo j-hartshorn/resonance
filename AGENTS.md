@@ -13,3 +13,8 @@ This app is built as a sequence of vertical slices. Every increment is a thread 
 - **Grow the architecture by refactoring under working slices**, not by scaffolding ahead of them.
 
 When planning any piece of work, the first question is: what is the thinnest end-to-end slice? If the plan reads as "build module A, then module B, then wire them up", it's wrong - reshape it until every step ends with something that provably works.
+
+## Dependencies
+
+- Add crates with `cargo add` so the manifest pins the latest version from the live index. Never hand-write version numbers from memory - training data lags the ecosystem.
+- Verify API claims against the resolved crate source in `~/.cargo/registry`, not recollection. Crates here move fast (cpal 0.18 reworked its whole error model, device naming, and made `default_input_config()` fallible).
