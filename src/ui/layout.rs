@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Paragraph};
 
 use super::input_panel::Input;
 use super::menu::Call;
@@ -36,7 +36,11 @@ pub fn panels(area: Rect) -> Option<Panels> {
     })
 }
 
-pub fn render(frame: &mut Frame, levels: &[f32]) {
+pub fn input_inner(input: Rect) -> Rect {
+    Block::bordered().inner(input)
+}
+
+pub fn render(frame: &mut Frame, levels: &[f32], device: &str) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -49,7 +53,7 @@ pub fn render(frame: &mut Frame, levels: &[f32]) {
 
     frame.render_widget(Room, p.room);
     frame.render_widget(Call, p.call);
-    frame.render_widget(Settings, p.settings);
+    frame.render_widget(Settings::new(device), p.settings);
     frame.render_widget(Input::new(levels), p.input);
 }
 
@@ -62,7 +66,9 @@ mod tests {
     fn draw(width: u16, height: u16) -> Terminal<TestBackend> {
         let levels: Vec<f32> = (0..24).map(|i| i as f32 / 23.0).collect();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render(frame, &levels)).unwrap();
+        terminal
+            .draw(|frame| render(frame, &levels, "Test Microphone"))
+            .unwrap();
         terminal
     }
 

@@ -304,6 +304,28 @@ mod tests {
     }
 
     #[test]
+    fn sample_rate_reaches_construction_shifting_the_peak_bucket() {
+        let signal = bin_centred_sine(23, 0.7);
+        let peak = |rate: u32| {
+            let mut analyser = SpectrumAnalyser::new(rate, 24);
+            analyser.push_samples(&signal);
+            analyser
+                .tick()
+                .iter()
+                .cloned()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap()
+                .0
+        };
+        assert_ne!(
+            peak(48_000),
+            peak(44_100),
+            "same FFT bin maps to a different bucket per rate"
+        );
+    }
+
+    #[test]
     fn resize_rebuilds_only_on_count_change() {
         let mut analyser = SpectrumAnalyser::new(RATE, effective_buckets(30, RATE));
         assert_eq!(analyser.buckets(), 30);

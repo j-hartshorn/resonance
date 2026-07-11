@@ -1,4 +1,3 @@
-pub const SAMPLE_RATE: u32 = 48_000;
 pub const WINDOW: usize = 1024;
 pub const F_LOW: f32 = 100.0;
 pub const F_HIGH: f32 = 8_000.0;
@@ -7,4 +6,4 @@ pub const GAMMA: f32 = 1.0;
 pub const EQ_EXP: f32 = 0.85;
 pub const DECAY_S: f32 = 0.4;
 pub const FPS: u32 = 30;
-pub const SWEEP_S: f32 = 8.0;
+pub const RING_CAPACITY: usize = 16_384;

@@ -16,9 +16,8 @@ impl<'a> Input<'a> {
 
 impl Widget for Input<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let block = Block::bordered().title(" Input ");
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = super::layout::input_inner(area);
+        Block::bordered().title(" Input ").render(area, buf);
         SpectrumWidget::new(self.levels).render(inner, buf);
     }
 }

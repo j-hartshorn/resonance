@@ -1,1 +1,1 @@
-pub mod synthetic;
+pub mod capture;

@@ -1,0 +1,222 @@
+use std::sync::{Arc, OnceLock};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, Stream};
+use ringbuf::HeapRb;
+use ringbuf::traits::{Producer, Split};
+
+use crate::tuning::RING_CAPACITY;
+
+pub type RingConsumer = ringbuf::HeapCons<f32>;
+type RingProducer = ringbuf::HeapProd<f32>;
+
+#[derive(Debug)]
+pub enum CaptureError {
+    NoDefaultDevice,
+    DefaultInputConfig(cpal::Error),
+    UnsupportedFormat(SampleFormat),
+    BuildStream(cpal::Error),
+    PlayStream(cpal::Error),
+}
+
+impl CaptureError {
+    pub fn message(&self) -> String {
+        match self {
+            CaptureError::NoDefaultDevice => {
+                "No default input device found. Check that a microphone or other input device is \
+                 connected and enabled."
+                    .to_string()
+            }
+            CaptureError::DefaultInputConfig(err) => format!(
+                "Could not read the default input device's configuration: {err}. The device may \
+                 be unavailable or not support input."
+            ),
+            CaptureError::UnsupportedFormat(format) => format!(
+                "The default input device uses an unsupported sample format ({format}). Only f32, \
+                 i16 and u16 are supported."
+            ),
+            CaptureError::BuildStream(err) => format!(
+                "Could not open the microphone input stream: {err}. On macOS this usually means \
+                 microphone permission has not been granted to this terminal."
+            ),
+            CaptureError::PlayStream(err) => format!(
+                "Could not start the microphone input stream: {err}. On macOS this usually means \
+                 microphone permission has not been granted to this terminal."
+            ),
+        }
+    }
+}
+
+pub struct Capture {
+    pub stream: Stream,
+    pub consumer: RingConsumer,
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub error: Arc<OnceLock<String>>,
+}
+
+impl Capture {
+    pub fn start() -> Result<Capture, CaptureError> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or(CaptureError::NoDefaultDevice)?;
+        let device_name = device.to_string();
+        let supported = device
+            .default_input_config()
+            .map_err(CaptureError::DefaultInputConfig)?;
+
+        let sample_format = supported.sample_format();
+        let sample_rate = supported.sample_rate();
+        let channels = supported.channels().max(1) as usize;
+        let config = supported.config();
+
+        let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY).split();
+        let error = Arc::new(OnceLock::new());
+
+        let stream = build_stream(
+            &device,
+            config,
+            sample_format,
+            channels,
+            producer,
+            error.clone(),
+        )?;
+        stream.play().map_err(CaptureError::PlayStream)?;
+
+        Ok(Capture {
+            stream,
+            consumer,
+            device_name,
+            sample_rate,
+            error,
+        })
+    }
+}
+
+fn build_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: SampleFormat,
+    channels: usize,
+    producer: RingProducer,
+    error: Arc<OnceLock<String>>,
+) -> Result<Stream, CaptureError> {
+    match format {
+        SampleFormat::F32 => build_typed::<f32>(device, config, channels, producer, error),
+        SampleFormat::I16 => build_typed::<i16>(device, config, channels, producer, error),
+        SampleFormat::U16 => build_typed::<u16>(device, config, channels, producer, error),
+        other => Err(CaptureError::UnsupportedFormat(other)),
+    }
+}
+
+fn build_typed<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    mut producer: RingProducer,
+    error: Arc<OnceLock<String>>,
+) -> Result<Stream, CaptureError>
+where
+    T: cpal::SizedSample,
+    f32: FromSample<T>,
+{
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                producer.push_iter(first_channel(data, channels).map(|s| f32::from_sample(s)));
+            },
+            move |err| {
+                let _ = error.set(err.to_string());
+            },
+            None,
+        )
+        .map_err(CaptureError::BuildStream)
+}
+
+fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl Iterator<Item = T> + '_ {
+    frame.iter().step_by(channels).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptureError, first_channel};
+    use cpal::{Sample, SampleFormat};
+    use ringbuf::HeapRb;
+    use ringbuf::traits::{Consumer, Producer, Split};
+
+    #[test]
+    fn first_channel_of_mono_keeps_every_sample() {
+        let frame = [1.0f32, 2.0, 3.0, 4.0];
+        assert_eq!(first_channel(&frame, 1).collect::<Vec<_>>(), frame);
+    }
+
+    #[test]
+    fn first_channel_of_stereo_takes_left() {
+        let frame = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(
+            first_channel(&frame, 2).collect::<Vec<_>>(),
+            [1.0, 3.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn first_channel_of_n_channels_advances_by_count() {
+        let frame = [1i16, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(first_channel(&frame, 4).collect::<Vec<_>>(), [1, 5]);
+    }
+
+    #[test]
+    fn i16_conversion_spans_full_range() {
+        assert_eq!(f32::from_sample(i16::MIN), -1.0);
+        assert!((f32::from_sample(i16::MAX) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn u16_midpoint_converts_to_zero() {
+        assert_eq!(f32::from_sample(32_768u16), 0.0);
+        assert_eq!(f32::from_sample(u16::MIN), -1.0);
+        assert!((f32::from_sample(u16::MAX) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ring_drops_incoming_when_full_and_keeps_oldest() {
+        let (mut producer, mut consumer) = HeapRb::<f32>::new(4).split();
+        assert_eq!(producer.push_slice(&[1.0, 2.0, 3.0, 4.0]), 4);
+        assert_eq!(producer.push_slice(&[5.0, 6.0]), 0);
+
+        let mut out = [0.0f32; 8];
+        let n = consumer.pop_slice(&mut out);
+        assert_eq!(&out[..n], &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn error_messages_are_explanatory() {
+        assert!(
+            CaptureError::NoDefaultDevice
+                .message()
+                .contains("input device")
+        );
+        assert!(
+            CaptureError::DefaultInputConfig(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
+                .message()
+                .contains("configuration")
+        );
+        assert!(
+            CaptureError::UnsupportedFormat(SampleFormat::F64)
+                .message()
+                .contains("unsupported sample format")
+        );
+        assert!(
+            CaptureError::BuildStream(cpal::Error::new(cpal::ErrorKind::PermissionDenied))
+                .message()
+                .contains("permission")
+        );
+        assert!(
+            CaptureError::PlayStream(cpal::Error::new(cpal::ErrorKind::PermissionDenied))
+                .message()
+                .contains("permission")
+        );
+    }
+}

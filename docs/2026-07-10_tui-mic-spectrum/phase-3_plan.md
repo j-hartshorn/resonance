@@ -28,9 +28,9 @@
 
 **Changes**
 - `Capture::start()` implements the capture lifecycle exactly as specified in the spec's `audio/capture.rs` and ring buffer sections (default config, format handling, first-channel mono, retained started `Stream`, push-only data callback, error slot).
-- `Capture` returns typed setup errors covering the four stages: no default device, unsupported sample format, stream build failure, `play` failure. It never exits the process.
+- `Capture` returns typed setup errors covering the setup stages: no default device, default-config query failure (a fifth stage - cpal 0.18's `default_input_config()` is fallible), unsupported sample format, stream build failure, `play` failure. It never exits the process.
 - `main` starts capture before terminal setup and owns message + exit-code policy: each setup error type maps to a user-facing stderr message and exit 1, before alternate-screen entry.
-- Frame tick drains the entire ring backlog into the analyser each frame; the analyser keeps only the latest window.
+- Frame tick drains the entire ring backlog into the analyser each frame; the analyser keeps only the latest window. Draining continues on below-minimum terminals (only the tick idles), so the ring cannot sit full during a long resize.
 - The analyser factory takes the capture's reported sample rate; the settings panel render takes the device name (layout snapshot updated with a fixed test name).
 - Synthetic path removed from the app and deleted.
 
@@ -39,7 +39,7 @@
 - `src/app.rs` (unit, hardware-free): with a small ring pre-loaded with recognisable sample windows, one frame tick consumes the whole backlog and the analyser's window holds the latest samples — no replay across frames.
 - `src/dsp/spectrum.rs` (existing, extended): analyser constructed at 44 100 via the factory produces different bucket edges than at 48 000 for the same width — proving the runtime rate reaches construction.
 - Ring overflow (unit, pure): fill a small ring, push more — incoming samples are dropped and draining yields the retained FIFO contents.
-- Setup-error message mapping (unit, wherever the mapping lives): each of the four error stages → expected message and non-zero exit path.
+- Setup-error message mapping (unit, wherever the mapping lives): each of the five error stages → expected message and non-zero exit path.
 - Hardware-bound behaviour is manual per the spec.
 
 **Verification**
