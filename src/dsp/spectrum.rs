@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn bin_centred_sine_peaks_at_computed_energy() {
         let k0 = 21;
-        let amplitude = 0.06;
+        let amplitude = 0.005;
         let buckets = 24;
         let mut analyser = SpectrumAnalyser::new(RATE, buckets);
         analyser.push_samples(&bin_centred_sine(k0, amplitude));
@@ -227,10 +227,12 @@ mod tests {
 
         analyser.push_samples(&vec![0.0; WINDOW]);
         let alpha = 0.1f32.powf(1.0 / (FPS as f32 * DECAY_S));
+        let ticks = (FPS as f32 * DECAY_S).ceil() as i32 + 1;
         let mut last = level_0;
-        for n in 1..=13 {
+        let mut expected = level_0;
+        for n in 1..=ticks {
             last = analyser.tick()[peak];
-            let expected = alpha.powi(n) * level_0;
+            expected *= alpha;
             assert!(
                 (last - expected).abs() < 1e-5,
                 "tick {n}: {last} vs {expected}"
@@ -238,7 +240,7 @@ mod tests {
         }
         assert!(
             last < 0.1 * level_0,
-            "did not fall below 10% within 13 ticks"
+            "did not fall below 10% within {ticks} ticks"
         );
     }
 
