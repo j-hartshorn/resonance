@@ -243,6 +243,19 @@ mod tests {
     }
 
     #[test]
+    fn chunked_pushes_match_a_single_push() {
+        let signal = bin_centred_sine(21, 0.7);
+        let mut whole = SpectrumAnalyser::new(RATE, 24);
+        whole.push_samples(&signal);
+        let expected = whole.tick().to_vec();
+
+        let mut chunked = SpectrumAnalyser::new(RATE, 24);
+        chunked.push_samples(&signal[..400]);
+        chunked.push_samples(&signal[400..]);
+        assert_eq!(chunked.tick(), expected.as_slice());
+    }
+
+    #[test]
     fn silence_gives_all_zero_buckets() {
         let mut analyser = SpectrumAnalyser::new(RATE, 24);
         let levels = analyser.tick();

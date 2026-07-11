@@ -14,23 +14,19 @@ use crate::ui;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 
-pub struct App {
+struct App {
     analyser: SpectrumAnalyser,
     source: SweepSource,
     levels: Vec<f32>,
 }
 
 impl App {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             analyser: SpectrumAnalyser::new(SAMPLE_RATE, 1),
             source: SweepSource::new(),
             levels: Vec::new(),
         }
-    }
-
-    pub fn levels(&self) -> &[f32] {
-        &self.levels
     }
 
     fn frame(&mut self, bucket_width: usize) {
@@ -58,7 +54,7 @@ pub async fn run(mut terminal: DefaultTerminal) -> Result<()> {
                 let bucket_width = ui::panels(area)
                     .map_or(0, |p| p.input.width.saturating_sub(2) as usize);
                 app.frame(bucket_width);
-                terminal.draw(|frame| ui::render(frame, app.levels()))?;
+                terminal.draw(|frame| ui::render(frame, &app.levels))?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event?
