@@ -1,6 +1,6 @@
 ---
 source: src/ui/layout.rs
-expression: "draw(80, 24).backend()"
+expression: "draw(80, 24, false).backend()"
 ---
 "┌ Room ──────────────────────────────────────────────┐┌ Call ──────────────────┐"
 "│                                                    ││ 0/6 in session         │"

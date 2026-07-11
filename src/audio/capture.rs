@@ -61,7 +61,10 @@ impl Capture {
         let device = host
             .default_input_device()
             .ok_or(CaptureError::NoDefaultDevice)?;
-        let device_name = device.to_string();
+        let device_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
         let supported = device
             .default_input_config()
             .map_err(CaptureError::DefaultInputConfig)?;
@@ -183,8 +186,8 @@ mod tests {
     #[test]
     fn ring_drops_incoming_when_full_and_keeps_oldest() {
         let (mut producer, mut consumer) = HeapRb::<f32>::new(4).split();
-        assert_eq!(producer.push_slice(&[1.0, 2.0, 3.0, 4.0]), 4);
-        assert_eq!(producer.push_slice(&[5.0, 6.0]), 0);
+        assert_eq!(producer.push_iter([1.0, 2.0, 3.0, 4.0].into_iter()), 4);
+        assert_eq!(producer.push_iter([5.0, 6.0].into_iter()), 0);
 
         let mut out = [0.0f32; 8];
         let n = consumer.pop_slice(&mut out);
