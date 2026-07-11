@@ -1,3 +1,4 @@
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -20,18 +21,30 @@ struct App {
     analyser: SpectrumAnalyser,
     consumer: RingConsumer,
     levels: Vec<f32>,
+    error: Arc<OnceLock<String>>,
+    frozen: bool,
 }
 
 impl App {
-    fn new(consumer: RingConsumer, sample_rate: u32) -> Self {
+    fn new(consumer: RingConsumer, sample_rate: u32, error: Arc<OnceLock<String>>) -> Self {
         Self {
             analyser: SpectrumAnalyser::new(sample_rate, 1),
             consumer,
             levels: Vec::new(),
+            error,
+            frozen: false,
         }
     }
 
+    fn mic_error(&self) -> bool {
+        self.frozen
+    }
+
     fn frame(&mut self, bucket_width: usize) {
+        self.frozen = self.frozen || self.error.get().is_some();
+        if self.frozen {
+            return;
+        }
         if bucket_width > 0 {
             self.analyser.resize_to(bucket_width);
         }
@@ -56,9 +69,9 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
         consumer,
         sample_rate,
         device_name,
-        error: _error,
+        error,
     } = capture;
-    let mut app = App::new(consumer, sample_rate);
+    let mut app = App::new(consumer, sample_rate, error);
     let mut ticker = interval(FRAME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut events = EventStream::new();
@@ -71,7 +84,9 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
                 let bucket_width = ui::panels(area)
                     .map_or(0, |p| ui::input_inner(p.input).width as usize);
                 app.frame(bucket_width);
-                terminal.draw(|frame| ui::render(frame, &app.levels, &device_name))?;
+                terminal.draw(|frame| {
+                    ui::render(frame, &app.levels, &device_name, app.mic_error())
+                })?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event?
@@ -92,6 +107,7 @@ mod tests {
     use crate::tuning::{DECAY_S, FPS, WINDOW};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
+    use std::sync::{Arc, OnceLock};
 
     const RATE: u32 = 48_000;
     const WIDTH: usize = 24;
@@ -115,7 +131,7 @@ mod tests {
     fn fresh_peak(k: usize) -> usize {
         let (mut producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
         producer.push_slice(&bin_sine(k, WINDOW));
-        let mut app = App::new(consumer, RATE);
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
         app.frame(WIDTH);
         peak(&app.levels)
     }
@@ -125,7 +141,7 @@ mod tests {
         let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
         assert_eq!(producer.push_slice(&bin_sine(21, 2 * WINDOW)), 2 * WINDOW);
         assert_eq!(producer.push_slice(&bin_sine(50, WINDOW)), WINDOW);
-        let mut app = App::new(consumer, RATE);
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
 
         app.frame(WIDTH);
         assert_eq!(
@@ -157,10 +173,44 @@ mod tests {
     fn zero_width_frame_still_drains_the_ring() {
         let (mut producer, consumer) = HeapRb::<f32>::new(2 * WINDOW).split();
         producer.push_slice(&bin_sine(21, WINDOW));
-        let mut app = App::new(consumer, RATE);
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
 
         app.frame(0);
         assert_eq!(app.consumer.occupied_len(), 0);
         assert!(app.levels.is_empty(), "analyser idles without a tick");
+    }
+
+    #[test]
+    fn error_slot_freezes_levels_and_stops_draining() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
+        producer.push_slice(&bin_sine(21, WINDOW));
+        let error = Arc::new(OnceLock::new());
+        let mut app = App::new(consumer, RATE, error.clone());
+
+        app.frame(WIDTH);
+        assert!(!app.mic_error());
+        let frozen = app.levels.clone();
+        assert!(
+            frozen.iter().any(|&l| l > 0.0),
+            "levels must be non-zero before the freeze"
+        );
+
+        error.set("stream died".to_string()).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(producer.push_slice(&bin_sine(50, WINDOW)), WINDOW);
+            let backlog = app.consumer.occupied_len();
+            app.frame(WIDTH);
+            assert!(app.mic_error());
+            assert_eq!(
+                app.levels, frozen,
+                "levels must be bit-identical after the freeze"
+            );
+            assert_eq!(
+                app.consumer.occupied_len(),
+                backlog,
+                "a frozen app must not drain the ring"
+            );
+        }
     }
 }

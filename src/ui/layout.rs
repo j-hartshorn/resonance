@@ -40,7 +40,7 @@ pub fn input_inner(input: Rect) -> Rect {
     Block::bordered().inner(input)
 }
 
-pub fn render(frame: &mut Frame, levels: &[f32], device: &str) {
+pub fn render(frame: &mut Frame, levels: &[f32], device: &str, mic_error: bool) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -54,7 +54,7 @@ pub fn render(frame: &mut Frame, levels: &[f32], device: &str) {
     frame.render_widget(Room, p.room);
     frame.render_widget(Call, p.call);
     frame.render_widget(Settings::new(device), p.settings);
-    frame.render_widget(Input::new(levels), p.input);
+    frame.render_widget(Input::new(levels, mic_error), p.input);
 }
 
 #[cfg(test)]
@@ -63,37 +63,42 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn draw(width: u16, height: u16) -> Terminal<TestBackend> {
+    fn draw(width: u16, height: u16, mic_error: bool) -> Terminal<TestBackend> {
         let levels: Vec<f32> = (0..24).map(|i| i as f32 / 23.0).collect();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, &levels, "Test Microphone"))
+            .draw(|frame| render(frame, &levels, "Test Microphone", mic_error))
             .unwrap();
         terminal
     }
 
     #[test]
     fn full_layout() {
-        insta::assert_snapshot!(draw(100, 30).backend());
+        insta::assert_snapshot!(draw(100, 30, false).backend());
+    }
+
+    #[test]
+    fn full_layout_mic_error() {
+        insta::assert_snapshot!(draw(100, 30, true).backend());
     }
 
     #[test]
     fn minimum_size_layout() {
-        insta::assert_snapshot!(draw(80, 24).backend());
+        insta::assert_snapshot!(draw(80, 24, false).backend());
     }
 
     #[test]
     fn too_small_width() {
-        insta::assert_snapshot!(draw(79, 24).backend());
+        insta::assert_snapshot!(draw(79, 24, false).backend());
     }
 
     #[test]
     fn too_small_height() {
-        insta::assert_snapshot!(draw(80, 23).backend());
+        insta::assert_snapshot!(draw(80, 23, false).backend());
     }
 
     #[test]
     fn zero_size_does_not_panic() {
-        draw(0, 0);
+        draw(0, 0, false);
     }
 }
