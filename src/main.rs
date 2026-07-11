@@ -1,4 +1,7 @@
 mod app;
+mod audio;
+mod dsp;
+mod tuning;
 mod ui;
 
 #[tokio::main(flavor = "current_thread")]

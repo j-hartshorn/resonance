@@ -5,4 +5,4 @@ mod room;
 mod settings;
 mod spectrum;
 
-pub use layout::render;
+pub use layout::{panels, render};
