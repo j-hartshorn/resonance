@@ -1,17 +1,41 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Block, Widget};
 
 const FULL: &str = "█";
 const CAPS: [&str; 8] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇"];
 
-pub struct SpectrumWidget<'a> {
+pub struct Spectrum<'a> {
+    levels: &'a [f32],
+    mic_error: bool,
+}
+
+impl<'a> Spectrum<'a> {
+    pub fn new(levels: &'a [f32], mic_error: bool) -> Self {
+        Self { levels, mic_error }
+    }
+}
+
+impl Widget for Spectrum<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let content = super::layout::spectrum_content(area);
+        let title = if self.mic_error {
+            " Spectrum (mic error) "
+        } else {
+            " Spectrum "
+        };
+        Block::bordered().title(title).render(area, buf);
+        SpectrumWidget::new(self.levels).render(content, buf);
+    }
+}
+
+struct SpectrumWidget<'a> {
     levels: &'a [f32],
 }
 
 impl<'a> SpectrumWidget<'a> {
-    pub fn new(levels: &'a [f32]) -> Self {
+    fn new(levels: &'a [f32]) -> Self {
         Self { levels }
     }
 }

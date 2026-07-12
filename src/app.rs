@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{Event, EventStream, KeyCode};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
@@ -17,12 +17,26 @@ use crate::ui;
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const DRAIN_BUF: usize = 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum View {
+    #[default]
+    Controls,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    Continue,
+    Quit,
+}
+
 struct App {
     analyser: SpectrumAnalyser,
     consumer: RingConsumer,
     levels: Vec<f32>,
     error: Arc<OnceLock<String>>,
     frozen: bool,
+    view: View,
 }
 
 impl App {
@@ -33,11 +47,37 @@ impl App {
             levels: Vec::new(),
             error,
             frozen: false,
+            view: View::default(),
         }
     }
 
     fn mic_error(&self) -> bool {
         self.frozen
+    }
+
+    fn show_settings(&self) -> bool {
+        self.view == View::Settings
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Outcome {
+        if key.kind != KeyEventKind::Press {
+            return Outcome::Continue;
+        }
+        match key.code {
+            KeyCode::Char(',') => {
+                self.view = match self.view {
+                    View::Controls => View::Settings,
+                    View::Settings => View::Controls,
+                };
+                Outcome::Continue
+            }
+            KeyCode::Esc => {
+                self.view = View::Controls;
+                Outcome::Continue
+            }
+            KeyCode::Char('q') => Outcome::Quit,
+            _ => Outcome::Continue,
+        }
     }
 
     fn frame(&mut self, bucket_width: usize) {
@@ -81,16 +121,21 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
             _ = ticker.tick() => {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
-                let bucket_width = ui::panels(area)
-                    .map_or(0, |p| ui::input_inner(p.input).width as usize);
+                let bucket_width = ui::spectrum_content(ui::panels(area).spectrum).width as usize;
                 app.frame(bucket_width);
                 terminal.draw(|frame| {
-                    ui::render(frame, &app.levels, &device_name, app.mic_error())
+                    ui::render(
+                        frame,
+                        &app.levels,
+                        &device_name,
+                        app.mic_error(),
+                        app.show_settings(),
+                    )
                 })?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event?
-                    && key.code == KeyCode::Char('q')
+                    && app.on_key(key) == Outcome::Quit
                 {
                     break;
                 }
@@ -103,14 +148,99 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::App;
-    use crate::tuning::{DECAY_S, FPS, WINDOW};
+    use super::{App, Outcome, View};
+    use crate::tuning::{DECAY_S, FPS, fft_length};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
     use std::sync::{Arc, OnceLock};
 
     const RATE: u32 = 48_000;
+    const WINDOW: usize = fft_length(RATE);
     const WIDTH: usize = 24;
+
+    fn transition(start: View, key: KeyEvent) -> (View, Outcome) {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        app.view = start;
+        let outcome = app.on_key(key);
+        (app.view, outcome)
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn default_view_is_controls() {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        assert_eq!(app.view, View::Controls);
+    }
+
+    #[test]
+    fn press_comma_toggles_between_views() {
+        assert_eq!(
+            transition(View::Controls, press(KeyCode::Char(','))),
+            (View::Settings, Outcome::Continue)
+        );
+        assert_eq!(
+            transition(View::Settings, press(KeyCode::Char(','))),
+            (View::Controls, Outcome::Continue)
+        );
+    }
+
+    #[test]
+    fn press_esc_selects_controls_from_either_view() {
+        assert_eq!(
+            transition(View::Controls, press(KeyCode::Esc)),
+            (View::Controls, Outcome::Continue)
+        );
+        assert_eq!(
+            transition(View::Settings, press(KeyCode::Esc)),
+            (View::Controls, Outcome::Continue)
+        );
+    }
+
+    #[test]
+    fn press_q_quits_without_changing_view() {
+        assert_eq!(
+            transition(View::Controls, press(KeyCode::Char('q'))),
+            (View::Controls, Outcome::Quit)
+        );
+        assert_eq!(
+            transition(View::Settings, press(KeyCode::Char('q'))),
+            (View::Settings, Outcome::Quit)
+        );
+    }
+
+    #[test]
+    fn press_other_key_continues_unchanged() {
+        assert_eq!(
+            transition(View::Controls, press(KeyCode::Char('x'))),
+            (View::Controls, Outcome::Continue)
+        );
+        assert_eq!(
+            transition(View::Settings, press(KeyCode::Char('x'))),
+            (View::Settings, Outcome::Continue)
+        );
+    }
+
+    #[test]
+    fn repeat_and_release_of_recognised_keys_are_inert() {
+        for code in [KeyCode::Char(','), KeyCode::Esc, KeyCode::Char('q')] {
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                for start in [View::Controls, View::Settings] {
+                    let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+                    assert_eq!(
+                        transition(start, key),
+                        (start, Outcome::Continue),
+                        "{code:?} {kind:?} from {start:?} must be inert"
+                    );
+                }
+            }
+        }
+    }
 
     fn bin_sine(k: usize, n: usize) -> Vec<f32> {
         (0..n)

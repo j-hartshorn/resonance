@@ -18,3 +18,7 @@ When planning any piece of work, the first question is: what is the thinnest end
 
 - Add crates with `cargo add` so the manifest pins the latest version from the live index. Never hand-write version numbers from memory - training data lags the ecosystem.
 - Verify API claims against the resolved crate source in `~/.cargo/registry`, not recollection. Crates here move fast (cpal 0.18 reworked its whole error model, device naming, and made `default_input_config()` fallible).
+
+## Git history
+
+- Always merge feature branches into `main` with `git merge --no-ff`, even when a fast-forward is possible, so the branch topology remains visible.

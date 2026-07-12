@@ -5,7 +5,7 @@ use cpal::{FromSample, Sample, SampleFormat, Stream};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Producer, Split};
 
-use crate::tuning::RING_CAPACITY;
+use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 
 pub type RingConsumer = ringbuf::HeapCons<f32>;
 type RingProducer = ringbuf::HeapProd<f32>;
@@ -74,7 +74,7 @@ impl Capture {
         let channels = supported.channels().max(1) as usize;
         let config = supported.config();
 
-        let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY).split();
+        let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(sample_rate)).split();
         let error = Arc::new(OnceLock::new());
 
         let stream = build_stream(
@@ -95,6 +95,10 @@ impl Capture {
             error,
         })
     }
+}
+
+fn ring_capacity(sample_rate: u32) -> usize {
+    MIN_RING_CAPACITY.max(fft_length(sample_rate))
 }
 
 fn build_stream(
@@ -144,7 +148,7 @@ fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl Iterator<Item = 
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureError, first_channel};
+    use super::{CaptureError, first_channel, ring_capacity};
     use cpal::{Sample, SampleFormat};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Consumer, Producer, Split};
@@ -192,6 +196,13 @@ mod tests {
         let mut out = [0.0f32; 8];
         let n = consumer.pop_slice(&mut out);
         assert_eq!(&out[..n], &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn ring_capacity_holds_a_full_window_above_the_16k_floor() {
+        assert_eq!(ring_capacity(48_000), 16_384);
+        assert_eq!(ring_capacity(192_000), 16_384);
+        assert_eq!(ring_capacity(384_000), 32_768);
     }
 
     #[test]
