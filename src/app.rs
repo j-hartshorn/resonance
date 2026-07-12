@@ -416,7 +416,11 @@ mod tests {
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Amplitude);
         app.frame(WIDE);
-        assert_eq!(app.levels.len(), WIDE, "amplitude returns exactly width levels");
+        assert_eq!(
+            app.levels.len(),
+            WIDE,
+            "amplitude returns exactly width levels"
+        );
 
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Spectrum);
@@ -453,7 +457,10 @@ mod tests {
                 let key = KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::NONE, kind);
                 let outcome = app.on_key(key);
                 assert_eq!(outcome, Outcome::Continue);
-                assert_eq!(app.view, start, "{kind:?} from {start:?} must not change view");
+                assert_eq!(
+                    app.view, start,
+                    "{kind:?} from {start:?} must not change view"
+                );
                 assert_eq!(
                     app.mode,
                     VisualMode::Spectrum,
@@ -479,7 +486,11 @@ mod tests {
         let frozen = app.levels.clone();
 
         app.on_key(press(KeyCode::Char(',')));
-        assert_eq!(app.view, View::Settings, "the view still opens after the latch");
+        assert_eq!(
+            app.view,
+            View::Settings,
+            "the view still opens after the latch"
+        );
 
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::tuning::{AMPLITUDE_GAIN, AMPLITUDE_GAMMA, VISUAL_CONTENT_CAP};
+use crate::tuning::{AMPLITUDE_FLOOR, AMPLITUDE_GAIN, AMPLITUDE_GAMMA, VISUAL_CONTENT_CAP};
 
 pub struct AmplitudeMeter {
     sum_sq: f64,
@@ -46,7 +46,8 @@ impl crate::dsp::Visualiser for AmplitudeMeter {
         self.sum_sq = 0.0;
         self.count = 0;
 
-        let level = (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0);
+        let raw_mapped = (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0);
+        let level = ((raw_mapped - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR)).clamp(0.0, 1.0);
         if self.history.len() == VISUAL_CONTENT_CAP {
             self.history.pop_front();
         }
@@ -66,10 +67,35 @@ impl crate::dsp::Visualiser for AmplitudeMeter {
 mod tests {
     use super::AmplitudeMeter;
     use crate::dsp::Visualiser;
-    use crate::tuning::{AMPLITUDE_GAIN, AMPLITUDE_GAMMA, VISUAL_CONTENT_CAP};
+    use crate::tuning::{AMPLITUDE_FLOOR, AMPLITUDE_GAIN, AMPLITUDE_GAMMA, VISUAL_CONTENT_CAP};
 
     fn level_for_rms(rms: f32) -> f32 {
-        (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0)
+        let raw_mapped = (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0);
+        ((raw_mapped - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR)).clamp(0.0, 1.0)
+    }
+
+    fn rms_for_mapped(mapped: f32) -> f32 {
+        (mapped / AMPLITUDE_GAIN).powf(1.0 / AMPLITUDE_GAMMA)
+    }
+
+    #[test]
+    fn floor_gates_low_levels_then_rescales_smoothly() {
+        let below = rms_for_mapped(AMPLITUDE_FLOOR * 0.5);
+        let at = rms_for_mapped(AMPLITUDE_FLOOR);
+        let above = rms_for_mapped(0.55);
+
+        let mut meter = AmplitudeMeter::new();
+
+        Visualiser::push_samples(&mut meter, &vec![below; 256]);
+        assert!(Visualiser::tick(&mut meter, 1)[0].abs() < 1e-6);
+
+        Visualiser::push_samples(&mut meter, &vec![at; 256]);
+        assert!(Visualiser::tick(&mut meter, 1)[0].abs() < 1e-6);
+
+        Visualiser::push_samples(&mut meter, &vec![above; 256]);
+        let expected = (0.55 - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR);
+        let out = Visualiser::tick(&mut meter, 1);
+        assert!((out[0] - expected).abs() < 1e-6, "{} vs {expected}", out[0]);
     }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
@@ -91,7 +117,11 @@ mod tests {
         Visualiser::push_samples(&mut meter, &vec![rms; 512]);
         let levels = Visualiser::tick(&mut meter, 1);
         assert_eq!(levels.len(), 1);
-        assert!((levels[0] - expected).abs() < 1e-6, "{} vs {expected}", levels[0]);
+        assert!(
+            (levels[0] - expected).abs() < 1e-6,
+            "{} vs {expected}",
+            levels[0]
+        );
         assert!(
             levels[0] > 0.0 && levels[0] < 1.0,
             "expected mid-range, got {}",
@@ -168,7 +198,7 @@ mod tests {
     #[test]
     fn history_caps_at_visual_content_cap_evicting_oldest() {
         let total = VISUAL_CONTENT_CAP + 10;
-        let rms_at = |i: usize| (i as f32 + 1.0) * 1e-5;
+        let rms_at = |i: usize| 0.001 + (i as f32) * 8e-5;
         let mut meter = AmplitudeMeter::new();
         for i in 0..total - 1 {
             Visualiser::push_samples(&mut meter, &vec![rms_at(i); 64]);

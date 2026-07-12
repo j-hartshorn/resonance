@@ -113,7 +113,7 @@ Where a task has no new behavioural test (3, the rename; 8, calibration), the di
 
 **Changes**
 - `AmplitudeMeter` implementing `Visualiser` per the spec's amplitude adapter section: O(1) state with O(samples) sum-of-squares work on push; per-tick RMS mapped by `(AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0)`; history capped at `VISUAL_CONTENT_CAP` with oldest evicted; `tick(width)` returns exactly `width` levels zero-padded at the oldest end; `tick(0)` leaves accumulator and history untouched.
-- `AMPLITUDE_GAIN` / `AMPLITUDE_GAMMA` in `src/tuning.rs`, documented in the existing knob style. Provisional values; calibrated in Task 8.
+- `AMPLITUDE_GAIN` / `AMPLITUDE_GAMMA` in `src/tuning.rs`, documented in the existing knob style. Provisional values; calibrated in Task 8. The user-approved Task 8 acceptance adjustment adds `AMPLITUDE_FLOOR` and smooth subtract/rescale mapping after the raw gain/gamma mapping.
 - Not yet reachable from the UI — acceptable within the single PR; it compiles and is fully tested through the trait.
 
 **Tests** (`src/dsp/amplitude.rs`, unit, through the trait)
@@ -165,12 +165,20 @@ Where a task has no new behavioural test (3, the rename; 8, calibration), the di
 
 **Files**
 - Modify: `src/tuning.rs`
+- Modify: `src/dsp/amplitude.rs`
+- Modify: `src/app.rs` (rustfmt-only)
+- Modify: `docs/2026-07-12_scrolling-amplitude-view/spec.md`
+- Modify: `docs/2026-07-12_scrolling-amplitude-view/plan.md`
 
 **Changes**
 - Calibrate `AMPLITUDE_GAIN` / `AMPLITUDE_GAMMA` against real speech and land the chosen values. Calibrated means: normal speech at a typical mic distance produces visibly varying columns in the mid range — neither blank nor pinned at full height. Visual inspection during the manual run decides; the PTY/block-glyph measurement harness (`docs/2026-07-10_tui-mic-spectrum/post-implementation-notes.md:24-26`) is the fallback if inspection is inconclusive.
+- Live acceptance kept `AMPLITUDE_GAIN = 3.5` and `AMPLITUDE_GAMMA = 0.5`. At the user's request, add the approved smooth mapped-level floor at `AMPLITUDE_FLOOR = 0.10`: levels at or below the floor become zero; higher levels subtract the floor and rescale continuously to `0..1`.
+- Record that the 120-column/s scroll was accepted for this slice but observed as too fast and stuttery; a decoupled scroll-rate accumulator remains follow-up work.
+- Apply rustfmt's pending assertion-only formatting from Tasks 5 and 7 so the required formatting gate passes.
 
 **Tests**
-- None new — meter tests derive expectations from the constants (`docs/2026-07-10_tui-mic-spectrum/post-implementation-notes.md`, "tests derive from tuning.rs"), so retuning must not break them.
+- Meter expectations continue to derive from tuning constants (`docs/2026-07-10_tui-mic-spectrum/post-implementation-notes.md`, "tests derive from tuning.rs"), so retuning must not break them.
+- Through `Visualiser`, values below and at the floor map to zero, while a value above it follows the smooth subtract/rescale formula rather than a hard gate.
 
 **Verification**
 - `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` — clean.

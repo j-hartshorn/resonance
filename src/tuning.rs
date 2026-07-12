@@ -23,10 +23,12 @@ pub const GAIN: f32 = 40.0;
 pub const GAMMA: f32 = 0.5;
 /// Treble tilt (f/F_LOW)^EQ_EXP so high buckets aren't dwarfed; 0 = flat, higher = brighter.
 pub const EQ_EXP: f32 = 0.85;
-/// Amplitude-mode height multiplier applied after AMPLITUDE_GAMMA; provisional, calibrated against real speech in Task 8.
+/// Amplitude-mode height multiplier applied after AMPLITUDE_GAMMA; raise if bars sit too low.
 pub const AMPLITUDE_GAIN: f32 = 3.5;
-/// Amplitude-mode exponent on per-tick RMS: 1.0 = linear, 0.5 = square-root compression; provisional, calibrated in Task 8.
+/// Amplitude-mode exponent on per-tick RMS: 1.0 = linear, 0.5 = square-root compression.
 pub const AMPLITUDE_GAMMA: f32 = 0.5;
+/// Mapped-level floor: raw levels at or below this map to 0, above it rescale continuously to 0..1.
+pub const AMPLITUDE_FLOOR: f32 = 0.10;
 /// Seconds for a bar to release to 10% after the signal stops; attack is instant.
 pub const DECAY_S: f32 = 1.0;
 /// Render/analysis ticks per second; also paces the envelope release.
