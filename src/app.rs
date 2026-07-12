@@ -421,6 +421,11 @@ mod tests {
             WIDE,
             "amplitude returns exactly width levels"
         );
+        assert!(app.levels.iter().all(|&l| l == 0.0));
+
+        producer.push_slice(&vec![0.2f32; WINDOW]);
+        app.frame(WIDE);
+        assert!(app.levels.iter().any(|&l| l > 0.0));
 
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Spectrum);
@@ -429,6 +434,14 @@ mod tests {
         assert!(
             app.levels.iter().all(|&l| l == 0.0),
             "a fresh cold spectrum adapter with no samples must be all zero"
+        );
+
+        app.on_key(press(KeyCode::Char('v')));
+        app.frame(WIDE);
+        assert_eq!(app.levels.len(), WIDE);
+        assert!(
+            app.levels.iter().all(|&l| l == 0.0),
+            "a fresh amplitude adapter must have empty history"
         );
     }
 
