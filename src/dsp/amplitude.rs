@@ -130,9 +130,14 @@ mod tests {
 
     #[test]
     fn silence_maps_to_zero() {
+        let audible = 0.02;
         let mut meter = AmplitudeMeter::new();
+        Visualiser::push_samples(&mut meter, &vec![audible; 512]);
+        let prior = Visualiser::tick(&mut meter, 1)[0];
+        assert!(prior > 0.0);
+
         Visualiser::push_samples(&mut meter, &vec![0.0; 512]);
-        assert_eq!(Visualiser::tick(&mut meter, 1), &[0.0]);
+        assert_eq!(Visualiser::tick(&mut meter, 2), &[prior, 0.0]);
     }
 
     #[test]
