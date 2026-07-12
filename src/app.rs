@@ -126,6 +126,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
                     ui::render(
                         frame,
                         &app.levels,
+                        app.mode,
                         &device_name,
                         app.mic_error(),
                         app.show_settings(),

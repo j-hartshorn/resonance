@@ -3,27 +3,35 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Widget};
 
+use crate::dsp::VisualMode;
+
 const FULL: &str = "█";
 const CAPS: [&str; 8] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇"];
 
 pub struct Visual<'a> {
     levels: &'a [f32],
+    mode: VisualMode,
     mic_error: bool,
 }
 
 impl<'a> Visual<'a> {
-    pub fn new(levels: &'a [f32], mic_error: bool) -> Self {
-        Self { levels, mic_error }
+    pub fn new(levels: &'a [f32], mode: VisualMode, mic_error: bool) -> Self {
+        Self {
+            levels,
+            mode,
+            mic_error,
+        }
     }
 }
 
 impl Widget for Visual<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let content = super::layout::visual_content(area);
-        let title = if self.mic_error {
-            " Spectrum (mic error) "
-        } else {
-            " Spectrum "
+        let title = match (self.mode, self.mic_error) {
+            (VisualMode::Spectrum, false) => " Spectrum ",
+            (VisualMode::Spectrum, true) => " Spectrum (mic error) ",
+            (VisualMode::Amplitude, false) => " Amplitude ",
+            (VisualMode::Amplitude, true) => " Amplitude (mic error) ",
         };
         Block::bordered().title(title).render(area, buf);
         VisualWidget::new(self.levels).render(content, buf);
@@ -66,7 +74,8 @@ impl Widget for VisualWidget<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::VisualWidget;
+    use super::{Visual, VisualWidget};
+    use crate::dsp::VisualMode;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::widgets::Widget;
@@ -76,6 +85,54 @@ mod tests {
         let mut buf = Buffer::empty(area);
         VisualWidget::new(levels).render(area, &mut buf);
         buf
+    }
+
+    fn title_row(mode: VisualMode, mic_error: bool) -> String {
+        let width = 40;
+        let area = Rect::new(0, 0, width, 3);
+        let mut buf = Buffer::empty(area);
+        Visual::new(&[], mode, mic_error).render(area, &mut buf);
+        (0..width)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol().to_string())
+            .collect()
+    }
+
+    fn expected_row(title: &str) -> String {
+        let width = 40usize;
+        let dashes = width - 2 - title.chars().count();
+        format!("┌{title}{}┐", "─".repeat(dashes))
+    }
+
+    #[test]
+    fn spectrum_title() {
+        assert_eq!(
+            title_row(VisualMode::Spectrum, false),
+            expected_row(" Spectrum ")
+        );
+    }
+
+    #[test]
+    fn spectrum_mic_error_title() {
+        assert_eq!(
+            title_row(VisualMode::Spectrum, true),
+            expected_row(" Spectrum (mic error) ")
+        );
+    }
+
+    #[test]
+    fn amplitude_title() {
+        assert_eq!(
+            title_row(VisualMode::Amplitude, false),
+            expected_row(" Amplitude ")
+        );
+    }
+
+    #[test]
+    fn amplitude_mic_error_title() {
+        assert_eq!(
+            title_row(VisualMode::Amplitude, true),
+            expected_row(" Amplitude (mic error) ")
+        );
     }
 
     #[test]

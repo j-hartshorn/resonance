@@ -6,6 +6,7 @@ use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
+use crate::dsp::VisualMode;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
@@ -90,6 +91,7 @@ pub fn visual_content(panel: Rect) -> Rect {
 pub fn render(
     frame: &mut Frame,
     levels: &[f32],
+    mode: VisualMode,
     device: &str,
     mic_error: bool,
     show_settings: bool,
@@ -99,7 +101,7 @@ pub fn render(
         return;
     }
     let p = panels(area);
-    frame.render_widget(Visual::new(levels, mic_error), p.visual);
+    frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
     frame.render_widget(Participants, p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device), p.right);
@@ -110,7 +112,7 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_wide, panels, render, visual_content};
+    use super::{VisualMode, is_wide, panels, render, visual_content};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -127,7 +129,16 @@ mod tests {
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, &levels, "Test Microphone", mic_error, show_settings))
+            .draw(|frame| {
+                render(
+                    frame,
+                    &levels,
+                    VisualMode::Spectrum,
+                    "Test Microphone",
+                    mic_error,
+                    show_settings,
+                )
+            })
             .unwrap();
         terminal
     }
