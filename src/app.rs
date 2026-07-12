@@ -11,6 +11,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::audio::capture::{Capture, RingConsumer};
 use crate::dsp::spectrum::SpectrumAnalyser;
+use crate::dsp::{VisualMode, Visualiser};
 use crate::tuning::FPS;
 use crate::ui;
 
@@ -31,7 +32,9 @@ enum Outcome {
 }
 
 struct App {
-    analyser: SpectrumAnalyser,
+    mode: VisualMode,
+    visualiser: Box<dyn Visualiser>,
+    sample_rate: u32,
     consumer: RingConsumer,
     levels: Vec<f32>,
     error: Arc<OnceLock<String>>,
@@ -42,7 +45,9 @@ struct App {
 impl App {
     fn new(consumer: RingConsumer, sample_rate: u32, error: Arc<OnceLock<String>>) -> Self {
         Self {
-            analyser: SpectrumAnalyser::new(sample_rate, 1),
+            mode: VisualMode::default(),
+            visualiser: Box::new(SpectrumAnalyser::new(sample_rate, 1)),
+            sample_rate,
             consumer,
             levels: Vec::new(),
             error,
@@ -85,21 +90,15 @@ impl App {
         if self.frozen {
             return;
         }
-        if bucket_width > 0 {
-            self.analyser.resize_to(bucket_width);
-        }
         let mut buf = [0.0f32; DRAIN_BUF];
         loop {
             let n = self.consumer.pop_slice(&mut buf);
             if n == 0 {
                 break;
             }
-            self.analyser.push_samples(&buf[..n]);
+            self.visualiser.push_samples(&buf[..n]);
         }
-        if bucket_width == 0 {
-            return;
-        }
-        self.levels = self.analyser.tick().to_vec();
+        self.levels = self.visualiser.tick(bucket_width).to_vec();
     }
 }
 
@@ -149,6 +148,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::{App, Outcome, View};
+    use crate::dsp::VisualMode;
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
@@ -176,6 +176,13 @@ mod tests {
         let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
         let app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
         assert_eq!(app.view, View::Controls);
+    }
+
+    #[test]
+    fn default_mode_is_spectrum() {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        assert_eq!(app.mode, VisualMode::Spectrum);
     }
 
     #[test]

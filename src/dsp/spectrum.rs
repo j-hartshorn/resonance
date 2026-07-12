@@ -107,15 +107,6 @@ impl SpectrumAnalyser {
         }
         &self.display
     }
-
-    pub fn resize_to(&mut self, width: usize) -> bool {
-        let effective = effective_buckets(width, self.sample_rate);
-        if effective == self.buckets() {
-            return false;
-        }
-        *self = SpectrumAnalyser::new(self.sample_rate, effective);
-        true
-    }
 }
 
 impl crate::dsp::Visualiser for SpectrumAnalyser {
