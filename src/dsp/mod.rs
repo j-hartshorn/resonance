@@ -1,3 +1,4 @@
+pub mod amplitude;
 pub mod spectrum;
 
 pub trait Visualiser {
