@@ -110,7 +110,8 @@ pub fn render(
         return;
     }
     let p = panels(area);
-    frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
+    let output: Option<&[f32]> = playback.map(|_| &[][..]);
+    frame.render_widget(Visual::new(levels, output, mode, mic_error), p.visual);
     frame.render_widget(Participants, p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback), p.right);
