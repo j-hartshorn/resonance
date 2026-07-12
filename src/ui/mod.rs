@@ -2,6 +2,6 @@ mod controls;
 mod layout;
 mod participants;
 mod settings;
-mod spectrum;
+mod visual;
 
-pub use layout::{panels, render, spectrum_content};
+pub use layout::{panels, render, visual_content};

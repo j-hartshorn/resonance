@@ -5,7 +5,7 @@ use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
 use crate::tuning::{
-    DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, SPECTRUM_CONTENT_CAP, fft_length,
+    DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, VISUAL_CONTENT_CAP, fft_length,
 };
 
 pub struct SpectrumAnalyser {
@@ -133,7 +133,7 @@ pub fn effective_buckets(width: usize, sample_rate: u32) -> usize {
     let f_high = F_HIGH.min(nyquist);
     let min_bw = sample_rate as f32 / fft_length(sample_rate) as f32;
     let cap = ((f_high - F_LOW) / min_bw).floor() as usize;
-    width.min(cap).min(SPECTRUM_CONTENT_CAP)
+    width.min(cap).min(VISUAL_CONTENT_CAP)
 }
 
 fn bucket_edges(sample_rate: u32, buckets: usize) -> Vec<f32> {
@@ -158,7 +158,7 @@ fn bucket_edges(sample_rate: u32, buckets: usize) -> Vec<f32> {
 mod tests {
     use super::{SpectrumAnalyser, bucket_edges, effective_buckets};
     use crate::tuning::{
-        DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, SPECTRUM_CONTENT_CAP, fft_length,
+        DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, VISUAL_CONTENT_CAP, fft_length,
     };
 
     const RATE: u32 = 48_000;
@@ -491,11 +491,11 @@ mod tests {
 
     #[test]
     fn display_buckets_hard_cap_at_846() {
-        assert_eq!(effective_buckets(1_000_000, 44_100), SPECTRUM_CONTENT_CAP);
+        assert_eq!(effective_buckets(1_000_000, 44_100), VISUAL_CONTENT_CAP);
         assert_eq!(effective_buckets(500, 44_100), 500);
         assert_eq!(
-            effective_buckets(SPECTRUM_CONTENT_CAP + 200, 44_100),
-            SPECTRUM_CONTENT_CAP
+            effective_buckets(VISUAL_CONTENT_CAP + 200, 44_100),
+            VISUAL_CONTENT_CAP
         );
     }
 
@@ -504,7 +504,7 @@ mod tests {
         let rate = 192_000;
         assert_eq!(fft_length(rate), 16_384);
         let cap = effective_buckets(1_000_000, rate);
-        assert_eq!(cap, SPECTRUM_CONTENT_CAP);
+        assert_eq!(cap, VISUAL_CONTENT_CAP);
 
         let edges = bucket_edges(rate, cap);
         let min_bw = rate as f32 / 16_384.0;
