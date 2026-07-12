@@ -51,7 +51,7 @@ mod tests {
             VisualMode::Spectrum,
         )
         .render(area, &mut buf);
-        assert!(row(&buf, 1).starts_with("│ device: Extremely"));
+        assert_eq!(row(&buf, 1), "│ device: Extremely Long Mic │");
         assert_eq!(row(&buf, 2), "│ [v] visual: spectrum       │");
     }
 
