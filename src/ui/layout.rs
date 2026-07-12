@@ -104,7 +104,7 @@ pub fn render(
     frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
     frame.render_widget(Participants, p.participants);
     if show_settings {
-        frame.render_widget(Settings::new(device), p.right);
+        frame.render_widget(Settings::new(device, mode), p.right);
     } else {
         frame.render_widget(Controls, p.right);
     }
@@ -121,6 +121,7 @@ mod tests {
     fn draw(
         width: u16,
         height: u16,
+        mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
     ) -> Terminal<TestBackend> {
@@ -133,7 +134,7 @@ mod tests {
                 render(
                     frame,
                     &levels,
-                    VisualMode::Spectrum,
+                    mode,
                     "Test Microphone",
                     mic_error,
                     show_settings,
@@ -184,10 +185,7 @@ mod tests {
         assert_eq!(p.visual.width, 848);
         assert_eq!(p.participants.width, 284);
         assert_eq!(p.right.width, 283);
-        assert_eq!(
-            p.visual.width + p.participants.width + p.right.width,
-            1415
-        );
+        assert_eq!(p.visual.width + p.participants.width + p.right.width, 1415);
     }
 
     #[test]
@@ -200,43 +198,53 @@ mod tests {
 
     #[test]
     fn wide_controls_layout() {
-        insta::assert_snapshot!(draw(100, 30, false, false).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn stacked_controls_layout() {
-        insta::assert_snapshot!(draw(81, 54, false, false).backend());
+        insta::assert_snapshot!(draw(81, 54, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn wide_controls_mic_error_layout() {
-        insta::assert_snapshot!(draw(100, 30, true, false).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, true, false).backend());
     }
 
     #[test]
     fn wide_settings_layout() {
-        insta::assert_snapshot!(draw(100, 30, false, true).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, false, true).backend());
     }
 
     #[test]
     fn stacked_settings_layout() {
-        insta::assert_snapshot!(draw(81, 54, false, true).backend());
+        insta::assert_snapshot!(draw(81, 54, VisualMode::Spectrum, false, true).backend());
+    }
+
+    #[test]
+    fn wide_amplitude_settings_layout() {
+        insta::assert_snapshot!(draw(125, 30, VisualMode::Amplitude, false, true).backend());
+    }
+
+    #[test]
+    fn wide_amplitude_mic_error_layout() {
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Amplitude, true, true).backend());
     }
 
     #[test]
     fn small_wide_layout() {
-        insta::assert_snapshot!(draw(40, 12, false, false).backend());
+        insta::assert_snapshot!(draw(40, 12, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn small_stacked_layout() {
-        insta::assert_snapshot!(draw(20, 14, false, false).backend());
+        insta::assert_snapshot!(draw(20, 14, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn tiny_sizes_do_not_panic() {
-        draw(1, 1, false, false);
-        draw(0, 0, false, false);
+        draw(1, 1, VisualMode::Spectrum, false, false);
+        draw(0, 0, VisualMode::Spectrum, false, false);
         assert_eq!(visual_content(panels(Rect::ZERO).visual), Rect::ZERO);
     }
 }

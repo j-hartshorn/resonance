@@ -1,6 +1,6 @@
 ---
 source: src/ui/layout.rs
-expression: "draw(81, 54, false, true).backend()"
+expression: "draw(81, 54, VisualMode::Spectrum, false, true).backend()"
 ---
 "┌ Spectrum ─────────────────────────────────────────────────────────────────────┐"
 "│     ▅                          ▂                                             █│"
@@ -42,7 +42,7 @@ expression: "draw(81, 54, false, true).backend()"
 "└───────────────────────────────────────────────────────────────────────────────┘"
 "┌ Participants ─────────────────────────┐┌ Settings ────────────────────────────┐"
 "│ ◉ you                                 ││ device: Test Microphone              │"
-"│                                       ││                                      │"
+"│                                       ││ [v] visual: spectrum                 │"
 "│                                       ││                                      │"
 "│                                       ││                                      │"
 "│                                       ││                                      │"
