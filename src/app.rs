@@ -10,6 +10,7 @@ use ringbuf::traits::Consumer;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::audio::capture::{Capture, RingConsumer};
+use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::tuning::FPS;
@@ -44,15 +45,23 @@ struct App {
 
 impl App {
     fn new(consumer: RingConsumer, sample_rate: u32, error: Arc<OnceLock<String>>) -> Self {
+        let mode = VisualMode::default();
         Self {
-            mode: VisualMode::default(),
-            visualiser: Box::new(SpectrumAnalyser::new(sample_rate, 1)),
+            visualiser: Self::adapter(mode, sample_rate),
+            mode,
             sample_rate,
             consumer,
             levels: Vec::new(),
             error,
             frozen: false,
             view: View::default(),
+        }
+    }
+
+    fn adapter(mode: VisualMode, sample_rate: u32) -> Box<dyn Visualiser> {
+        match mode {
+            VisualMode::Spectrum => Box::new(SpectrumAnalyser::new(sample_rate, 1)),
+            VisualMode::Amplitude => Box::new(AmplitudeMeter::new()),
         }
     }
 
@@ -78,6 +87,16 @@ impl App {
             }
             KeyCode::Esc => {
                 self.view = View::Controls;
+                Outcome::Continue
+            }
+            KeyCode::Char('v') => {
+                if self.view == View::Settings && !self.frozen {
+                    self.mode = match self.mode {
+                        VisualMode::Spectrum => VisualMode::Amplitude,
+                        VisualMode::Amplitude => VisualMode::Spectrum,
+                    };
+                    self.visualiser = Self::adapter(self.mode, self.sample_rate);
+                }
                 Outcome::Continue
             }
             KeyCode::Char('q') => Outcome::Quit,
@@ -150,6 +169,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
 mod tests {
     use super::{App, Outcome, View};
     use crate::dsp::VisualMode;
+    use crate::dsp::spectrum::effective_buckets;
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
@@ -358,5 +378,169 @@ mod tests {
                 "a frozen app must not drain the ring"
             );
         }
+    }
+
+    #[test]
+    fn settings_v_toggles_mode_both_directions() {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        app.view = View::Settings;
+
+        assert_eq!(app.mode, VisualMode::Spectrum);
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Amplitude);
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Spectrum);
+    }
+
+    #[test]
+    fn settings_v_swaps_adapter_behaviourally() {
+        const WIDE: usize = 900;
+        assert!(
+            WIDE > effective_buckets(WIDE, RATE),
+            "width must exceed the spectrum cap"
+        );
+
+        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
+        producer.push_slice(&bin_sine(21, WINDOW));
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        app.view = View::Settings;
+
+        app.frame(WIDE);
+        assert_eq!(app.levels.len(), effective_buckets(WIDE, RATE));
+        assert!(
+            app.levels.iter().cloned().fold(0.0f32, f32::max) > 0.0,
+            "spectrum must attack the pushed signal"
+        );
+
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Amplitude);
+        app.frame(WIDE);
+        assert_eq!(app.levels.len(), WIDE, "amplitude returns exactly width levels");
+
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Spectrum);
+        app.frame(WIDE);
+        assert_eq!(app.levels.len(), effective_buckets(WIDE, RATE));
+        assert!(
+            app.levels.iter().all(|&l| l == 0.0),
+            "a fresh cold spectrum adapter with no samples must be all zero"
+        );
+    }
+
+    #[test]
+    fn v_in_controls_is_inert() {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+
+        let outcome = app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(outcome, Outcome::Continue);
+        assert_eq!(app.view, View::Controls);
+        assert_eq!(
+            app.mode,
+            VisualMode::Spectrum,
+            "v in Controls must not toggle mode"
+        );
+    }
+
+    #[test]
+    fn v_repeat_and_release_are_inert_in_both_views() {
+        for start in [View::Controls, View::Settings] {
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+                let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+                app.view = start;
+                let key = KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::NONE, kind);
+                let outcome = app.on_key(key);
+                assert_eq!(outcome, Outcome::Continue);
+                assert_eq!(app.view, start, "{kind:?} from {start:?} must not change view");
+                assert_eq!(
+                    app.mode,
+                    VisualMode::Spectrum,
+                    "{kind:?} from {start:?} must not toggle mode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v_after_latch_is_inert() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
+        producer.push_slice(&bin_sine(21, WINDOW));
+        let error = Arc::new(OnceLock::new());
+        let mut app = App::new(consumer, RATE, error.clone());
+
+        app.frame(WIDTH);
+        assert!(app.levels.iter().any(|&l| l > 0.0));
+
+        error.set("stream died".to_string()).unwrap();
+        app.frame(WIDTH);
+        assert!(app.frozen);
+        let frozen = app.levels.clone();
+
+        app.on_key(press(KeyCode::Char(',')));
+        assert_eq!(app.view, View::Settings, "the view still opens after the latch");
+
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(
+            app.mode,
+            VisualMode::Spectrum,
+            "v must not toggle mode once frozen"
+        );
+        app.frame(WIDTH);
+        assert_eq!(
+            app.levels, frozen,
+            "frozen levels and adapter state must remain latched"
+        );
+    }
+
+    #[test]
+    fn frozen_amplitude_mode_neither_drains_nor_ticks() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(8 * WINDOW).split();
+        let error = Arc::new(OnceLock::new());
+        let mut app = App::new(consumer, RATE, error.clone());
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Amplitude);
+
+        producer.push_slice(&vec![0.05f32; WINDOW]);
+        app.frame(WIDTH);
+        assert!(
+            app.levels.iter().any(|&l| l > 0.0),
+            "amplitude levels must be non-zero before the freeze"
+        );
+        let frozen = app.levels.clone();
+
+        error.set("stream died".to_string()).unwrap();
+        assert_eq!(producer.push_slice(&vec![0.9f32; WINDOW]), WINDOW);
+        let backlog = app.consumer.occupied_len();
+        app.frame(WIDTH);
+        assert!(app.frozen);
+        assert_eq!(
+            app.levels, frozen,
+            "amplitude levels must be bit-identical after the freeze"
+        );
+        assert_eq!(
+            app.consumer.occupied_len(),
+            backlog,
+            "a frozen amplitude app must not drain the ring"
+        );
+    }
+
+    #[test]
+    fn amplitude_mode_frame_drains_whole_backlog() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(8 * WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('v')));
+        assert_eq!(app.mode, VisualMode::Amplitude);
+
+        producer.push_slice(&vec![0.3f32; 3 * WINDOW]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.consumer.occupied_len(),
+            0,
+            "an amplitude-mode frame must drain the whole backlog"
+        );
     }
 }
