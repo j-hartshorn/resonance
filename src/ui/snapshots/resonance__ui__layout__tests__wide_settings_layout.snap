@@ -1,10 +1,10 @@
 ---
 source: src/ui/layout.rs
-expression: "draw(100, 30, false, true).backend()"
+expression: "draw(100, 30, VisualMode::Spectrum, false, true).backend()"
 ---
 "┌ Spectrum ────────────────────────────────────────────────┐┌ Participants ────┐┌ Settings ────────┐"
 "│     ▆                          ▃                         ││ ◉ you            ││ device: Test Mic │"
-"│     █       ▅                  █       ▂                 ││                  ││                  │"
+"│     █       ▅                  █       ▂                 ││                  ││ [v] visual: spec │"
 "│     █       █       ▄          █       █       ▁         ││                  ││                  │"
 "│  ▅  █       █       █       ▃  █       █       █         ││                  ││                  │"
 "│  █  █    ▄  █       █       █  █    ▂  █       █       █ ││                  ││                  │"

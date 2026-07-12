@@ -1,6 +1,6 @@
 ---
 source: src/ui/layout.rs
-expression: "draw(20, 14, false, false).backend()"
+expression: "draw(20, 14, VisualMode::Spectrum, false, false).backend()"
 ---
 "┌ Spectrum ────────┐"
 "│     ▇       ▅    │"

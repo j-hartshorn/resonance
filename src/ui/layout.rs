@@ -5,13 +5,14 @@ use ratatui::widgets::Block;
 use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
-use super::spectrum::Spectrum;
-use crate::tuning::SPECTRUM_CONTENT_CAP;
+use super::visual::Visual;
+use crate::dsp::VisualMode;
+use crate::tuning::VISUAL_CONTENT_CAP;
 
-const BORDERED_SPECTRUM_CAP: u16 = SPECTRUM_CONTENT_CAP as u16 + 2;
+const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
 
 pub struct Panels {
-    pub spectrum: Rect,
+    pub visual: Rect,
     pub participants: Rect,
     pub right: Rect,
 }
@@ -29,23 +30,23 @@ pub fn panels(area: Rect) -> Panels {
 }
 
 fn wide_panels(area: Rect) -> Panels {
-    let [spectrum, participants, right] = Layout::horizontal([
+    let [visual, participants, right] = Layout::horizontal([
         Constraint::Percentage(60),
         Constraint::Percentage(20),
         Constraint::Percentage(20),
     ])
     .areas(area);
-    if spectrum.width < BORDERED_SPECTRUM_CAP {
+    if visual.width < BORDERED_VISUAL_CAP {
         return Panels {
-            spectrum,
+            visual,
             participants,
             right,
         };
     }
-    let remainder = area.width - BORDERED_SPECTRUM_CAP;
+    let remainder = area.width - BORDERED_VISUAL_CAP;
     let participants_width = remainder.div_ceil(2);
-    let spectrum = Rect::new(area.x, area.y, BORDERED_SPECTRUM_CAP, area.height);
-    let participants = Rect::new(spectrum.right(), area.y, participants_width, area.height);
+    let visual = Rect::new(area.x, area.y, BORDERED_VISUAL_CAP, area.height);
+    let participants = Rect::new(visual.right(), area.y, participants_width, area.height);
     let right = Rect::new(
         participants.right(),
         area.y,
@@ -53,14 +54,14 @@ fn wide_panels(area: Rect) -> Panels {
         area.height,
     );
     Panels {
-        spectrum,
+        visual,
         participants,
         right,
     }
 }
 
 fn stacked_panels(area: Rect) -> Panels {
-    let [spectrum, bottom] =
+    let [visual, bottom] =
         Layout::vertical([Constraint::Percentage(70), Constraint::Percentage(30)]).areas(area);
     let participants_width = bottom.width.div_ceil(2);
     let participants = Rect::new(bottom.x, bottom.y, participants_width, bottom.height);
@@ -71,15 +72,15 @@ fn stacked_panels(area: Rect) -> Panels {
         bottom.height,
     );
     Panels {
-        spectrum,
+        visual,
         participants,
         right,
     }
 }
 
-pub fn spectrum_content(panel: Rect) -> Rect {
+pub fn visual_content(panel: Rect) -> Rect {
     let inner = Block::bordered().inner(panel);
-    let cap = SPECTRUM_CONTENT_CAP as u16;
+    let cap = VISUAL_CONTENT_CAP as u16;
     if inner.width <= cap {
         return inner;
     }
@@ -90,6 +91,7 @@ pub fn spectrum_content(panel: Rect) -> Rect {
 pub fn render(
     frame: &mut Frame,
     levels: &[f32],
+    mode: VisualMode,
     device: &str,
     mic_error: bool,
     show_settings: bool,
@@ -99,10 +101,10 @@ pub fn render(
         return;
     }
     let p = panels(area);
-    frame.render_widget(Spectrum::new(levels, mic_error), p.spectrum);
+    frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
     frame.render_widget(Participants, p.participants);
     if show_settings {
-        frame.render_widget(Settings::new(device), p.right);
+        frame.render_widget(Settings::new(device, mode), p.right);
     } else {
         frame.render_widget(Controls, p.right);
     }
@@ -110,7 +112,7 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_wide, panels, render, spectrum_content};
+    use super::{VisualMode, is_wide, panels, render, visual_content};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -119,6 +121,7 @@ mod tests {
     fn draw(
         width: u16,
         height: u16,
+        mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
     ) -> Terminal<TestBackend> {
@@ -127,7 +130,16 @@ mod tests {
             .collect();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render(frame, &levels, "Test Microphone", mic_error, show_settings))
+            .draw(|frame| {
+                render(
+                    frame,
+                    &levels,
+                    mode,
+                    "Test Microphone",
+                    mic_error,
+                    show_settings,
+                )
+            })
             .unwrap();
         terminal
     }
@@ -146,7 +158,7 @@ mod tests {
     #[test]
     fn stacked_lower_row_splits_with_participants_taking_odd_cell() {
         let p = panels(Rect::new(0, 0, 81, 54));
-        assert_eq!(p.spectrum.width, 81);
+        assert_eq!(p.visual.width, 81);
         assert_eq!(p.participants.width, 41);
         assert_eq!(p.right.width, 40);
     }
@@ -154,15 +166,15 @@ mod tests {
     #[test]
     fn wide_uses_percentages_below_cap() {
         let p = panels(Rect::new(0, 0, 1412, 24));
-        assert_eq!(p.spectrum.width, 847);
+        assert_eq!(p.visual.width, 847);
         assert_eq!(p.participants.width, 283);
         assert_eq!(p.right.width, 282);
     }
 
     #[test]
-    fn wide_caps_spectrum_and_splits_remainder() {
+    fn wide_caps_visual_and_splits_remainder() {
         let p = panels(Rect::new(0, 0, 1413, 24));
-        assert_eq!(p.spectrum.width, 848);
+        assert_eq!(p.visual.width, 848);
         assert_eq!(p.participants.width, 283);
         assert_eq!(p.right.width, 282);
     }
@@ -170,62 +182,69 @@ mod tests {
     #[test]
     fn capped_odd_remainder_gives_extra_cell_to_participants() {
         let p = panels(Rect::new(0, 0, 1415, 24));
-        assert_eq!(p.spectrum.width, 848);
+        assert_eq!(p.visual.width, 848);
         assert_eq!(p.participants.width, 284);
         assert_eq!(p.right.width, 283);
-        assert_eq!(
-            p.spectrum.width + p.participants.width + p.right.width,
-            1415
-        );
+        assert_eq!(p.visual.width + p.participants.width + p.right.width, 1415);
     }
 
     #[test]
-    fn very_wide_stacked_spectrum_centres_capped_content() {
+    fn very_wide_stacked_visual_centres_capped_content() {
         let p = panels(Rect::new(0, 0, 849, 566));
-        assert_eq!(p.spectrum.width, 849);
-        assert_eq!(Block::bordered().inner(p.spectrum).width, 847);
-        assert_eq!(spectrum_content(p.spectrum), Rect::new(1, 1, 846, 394));
+        assert_eq!(p.visual.width, 849);
+        assert_eq!(Block::bordered().inner(p.visual).width, 847);
+        assert_eq!(visual_content(p.visual), Rect::new(1, 1, 846, 394));
     }
 
     #[test]
     fn wide_controls_layout() {
-        insta::assert_snapshot!(draw(100, 30, false, false).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn stacked_controls_layout() {
-        insta::assert_snapshot!(draw(81, 54, false, false).backend());
+        insta::assert_snapshot!(draw(81, 54, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn wide_controls_mic_error_layout() {
-        insta::assert_snapshot!(draw(100, 30, true, false).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, true, false).backend());
     }
 
     #[test]
     fn wide_settings_layout() {
-        insta::assert_snapshot!(draw(100, 30, false, true).backend());
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, false, true).backend());
     }
 
     #[test]
     fn stacked_settings_layout() {
-        insta::assert_snapshot!(draw(81, 54, false, true).backend());
+        insta::assert_snapshot!(draw(81, 54, VisualMode::Spectrum, false, true).backend());
+    }
+
+    #[test]
+    fn wide_amplitude_settings_layout() {
+        insta::assert_snapshot!(draw(125, 30, VisualMode::Amplitude, false, true).backend());
+    }
+
+    #[test]
+    fn wide_amplitude_mic_error_layout() {
+        insta::assert_snapshot!(draw(100, 30, VisualMode::Amplitude, true, true).backend());
     }
 
     #[test]
     fn small_wide_layout() {
-        insta::assert_snapshot!(draw(40, 12, false, false).backend());
+        insta::assert_snapshot!(draw(40, 12, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn small_stacked_layout() {
-        insta::assert_snapshot!(draw(20, 14, false, false).backend());
+        insta::assert_snapshot!(draw(20, 14, VisualMode::Spectrum, false, false).backend());
     }
 
     #[test]
     fn tiny_sizes_do_not_panic() {
-        draw(1, 1, false, false);
-        draw(0, 0, false, false);
-        assert_eq!(spectrum_content(panels(Rect::ZERO).spectrum), Rect::ZERO);
+        draw(1, 1, VisualMode::Spectrum, false, false);
+        draw(0, 0, VisualMode::Spectrum, false, false);
+        assert_eq!(visual_content(panels(Rect::ZERO).visual), Rect::ZERO);
     }
 }

@@ -6,8 +6,8 @@ Lessons and load-bearing facts from implementing this spec (branch `tui-mic-spec
 
 - **The capture callback is push-only.** No locks, no allocation, no logging - ever. The error path is *set a OnceLock, nothing else*. This is the spec's CoreAudio constraint, not a style choice.
 - **Freeze semantics are latch-based**: one observation per tick drives both the Input title and the freeze. Don't read the error slot "live" in render code - that reintroduces a race where the error title appears alongside levels updated in the same tick.
-- **`ui::panels` / `ui::input_inner` are the single source of truth for geometry.** The app's bucket-width query and the widget's render both go through them; don't duplicate the border maths anywhere.
-- **`resize_to` before drain** in `App::frame()` - a rebuild zero-fills the analyser window, and this ordering refills it from the same frame's backlog. Reordering looks harmless and isn't.
+- **`ui::panels` / `ui::visual_content` are the single source of truth for geometry.** The app's visual-width query and the widget's render both go through them; don't duplicate the border maths anywhere.
+- **Superseded by the scrolling-amplitude slice:** resize once happened before drain because rebuilds zero-filled the analyser window. Resize now lives in `Visualiser::tick(width)` after drain, and the spectrum adapter preserves its sample window across rebuilds.
 - **Ring drains even below the minimum terminal size** (only the tick idles). Stopping the drain leaves the ring full during a long resize, so the first frame back analyses ~340 ms-stale audio.
 - **Periodic Hann, not symmetric.** The test derivations (peak bin compensates to A², adjacent bins to A²/4, exactly zero beyond) are only exact for the periodic form (`2πi/N`).
 - **Tests derive from `tuning.rs`.** The decay tick budget comes from `FPS × DECAY_S`, energy expectations include `GAIN`/`GAMMA`. Turning knobs shouldn't break tests - if the sine test's mid-range guard trips, lower its test amplitude, don't loosen the guard.

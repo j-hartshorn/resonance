@@ -1,7 +1,7 @@
 const MIN_FFT_LENGTH: usize = 4096;
 const BASELINE_SAMPLE_RATE: u32 = 48_000;
-/// Hard cap on spectrum content columns; the analyser and UI never exceed this width.
-pub const SPECTRUM_CONTENT_CAP: usize = 846;
+/// Hard cap on visual content columns; the analyser and UI never exceed this width.
+pub const VISUAL_CONTENT_CAP: usize = 846;
 
 /// Returns the smallest power-of-two FFT length that preserves baseline bin width.
 pub const fn fft_length(sample_rate: u32) -> usize {
@@ -23,6 +23,12 @@ pub const GAIN: f32 = 40.0;
 pub const GAMMA: f32 = 0.5;
 /// Treble tilt (f/F_LOW)^EQ_EXP so high buckets aren't dwarfed; 0 = flat, higher = brighter.
 pub const EQ_EXP: f32 = 0.85;
+/// Amplitude-mode height multiplier applied after AMPLITUDE_GAMMA; raise if bars sit too low.
+pub const AMPLITUDE_GAIN: f32 = 3.5;
+/// Amplitude-mode exponent on per-tick RMS: 1.0 = linear, 0.5 = square-root compression.
+pub const AMPLITUDE_GAMMA: f32 = 0.5;
+/// Mapped-level floor: raw levels at or below this map to 0, above it rescale continuously to 0..1.
+pub const AMPLITUDE_FLOOR: f32 = 0.10;
 /// Seconds for a bar to release to 10% after the signal stops; attack is instant.
 pub const DECAY_S: f32 = 1.0;
 /// Render/analysis ticks per second; also paces the envelope release.
