@@ -4,4 +4,4 @@ mod participants;
 mod settings;
 mod visual;
 
-pub use layout::{panels, render, visual_content};
+pub use layout::{PlaybackView, panels, render, visual_content};

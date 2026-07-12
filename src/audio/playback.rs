@@ -150,6 +150,7 @@ impl Playback {
 pub(crate) struct PlaybackHandle {
     shared: Arc<Shared>,
     visual: VisualConsumer,
+    #[allow(dead_code)]
     output_rate: u32,
     output_device: String,
     file_name: String,
@@ -191,6 +192,7 @@ impl PlaybackHandle {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn output_rate(&self) -> u32 {
         self.output_rate
     }
@@ -203,6 +205,7 @@ impl PlaybackHandle {
         &self.file_name
     }
 
+    #[allow(dead_code)]
     pub(crate) fn drain_visual(&mut self, out: &mut [f32]) -> usize {
         self.visual.pop_slice(out)
     }
@@ -391,6 +394,8 @@ pub(crate) fn test_playback(
     device_channels: usize,
     output_rate: u32,
     visual_capacity: usize,
+    output_device: &str,
+    file_name: &str,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
@@ -408,8 +413,8 @@ pub(crate) fn test_playback(
         shared,
         visual: consumer,
         output_rate,
-        output_device: "test output".to_string(),
-        file_name: "test.wav".to_string(),
+        output_device: output_device.to_string(),
+        file_name: file_name.to_string(),
     };
     (handle, renderer)
 }
@@ -437,6 +442,8 @@ mod tests {
             device_channels,
             48_000,
             visual_capacity,
+            "test output",
+            "test.wav",
         )
     }
 
@@ -758,6 +765,18 @@ mod tests {
                 .starts_with("Could not start the output stream: ")
         );
         assert!(play.message().ends_with('.'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basename_renders_non_utf8_path_lossily() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        let path = Path::new(OsStr::from_bytes(b"reson\xffance.wav"));
+        let name = super::basename(path);
+        assert!(name.contains('\u{fffd}'), "display basename must be lossy");
+        assert!(name.ends_with("ance.wav"));
     }
 
     #[test]

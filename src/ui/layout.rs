@@ -6,10 +6,18 @@ use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
+use crate::audio::playback::PlaybackState;
 use crate::dsp::VisualMode;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
+
+#[derive(Clone, Copy)]
+pub struct PlaybackView<'a> {
+    pub state: PlaybackState,
+    pub output_device: &'a str,
+    pub file_name: &'a str,
+}
 
 pub struct Panels {
     pub visual: Rect,
@@ -95,6 +103,7 @@ pub fn render(
     device: &str,
     mic_error: bool,
     show_settings: bool,
+    playback: Option<PlaybackView>,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -104,15 +113,16 @@ pub fn render(
     frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
     frame.render_widget(Participants, p.participants);
     if show_settings {
-        frame.render_widget(Settings::new(device, mode), p.right);
+        frame.render_widget(Settings::new(device, mode, playback), p.right);
     } else {
-        frame.render_widget(Controls, p.right);
+        frame.render_widget(Controls::new(playback.map(|v| v.state)), p.right);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{VisualMode, is_wide, panels, render, visual_content};
+    use super::{PlaybackView, VisualMode, is_wide, panels, render, visual_content};
+    use crate::audio::playback::PlaybackState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -124,6 +134,17 @@ mod tests {
         mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
+    ) -> Terminal<TestBackend> {
+        draw_with(width, height, mode, mic_error, show_settings, None)
+    }
+
+    fn draw_with(
+        width: u16,
+        height: u16,
+        mode: VisualMode,
+        mic_error: bool,
+        show_settings: bool,
+        playback: Option<PlaybackView>,
     ) -> Terminal<TestBackend> {
         let levels: Vec<f32> = (0..900)
             .map(|i: usize| ((i * 37 + 13) % 100) as f32 / 99.0)
@@ -138,10 +159,19 @@ mod tests {
                     "Test Microphone",
                     mic_error,
                     show_settings,
+                    playback,
                 )
             })
             .unwrap();
         terminal
+    }
+
+    fn playback_view() -> PlaybackView<'static> {
+        PlaybackView {
+            state: PlaybackState::Ready,
+            output_device: "Test Speakers",
+            file_name: "song.wav",
+        }
     }
 
     #[test]
@@ -229,6 +259,36 @@ mod tests {
     #[test]
     fn wide_amplitude_mic_error_layout() {
         insta::assert_snapshot!(draw(100, 30, VisualMode::Amplitude, true, true).backend());
+    }
+
+    #[test]
+    fn wide_playback_controls_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                Some(playback_view())
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_settings_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                true,
+                Some(playback_view())
+            )
+            .backend()
+        );
     }
 
     #[test]

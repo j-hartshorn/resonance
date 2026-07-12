@@ -10,6 +10,7 @@ use ringbuf::traits::Consumer;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::audio::capture::{Capture, RingConsumer};
+use crate::audio::playback::{Playback, PlaybackHandle};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
@@ -41,6 +42,7 @@ struct App {
     error: Arc<OnceLock<String>>,
     frozen: bool,
     view: View,
+    playback: Option<PlaybackHandle>,
 }
 
 impl App {
@@ -55,6 +57,7 @@ impl App {
             error,
             frozen: false,
             view: View::default(),
+            playback: None,
         }
     }
 
@@ -99,6 +102,12 @@ impl App {
                 }
                 Outcome::Continue
             }
+            KeyCode::Char('p') => {
+                if let Some(playback) = &self.playback {
+                    playback.request_play();
+                }
+                Outcome::Continue
+            }
             KeyCode::Char('q') => Outcome::Quit,
             _ => Outcome::Continue,
         }
@@ -121,7 +130,11 @@ impl App {
     }
 }
 
-pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> {
+pub async fn run(
+    mut terminal: DefaultTerminal,
+    capture: Capture,
+    playback: Option<Playback>,
+) -> Result<()> {
     let Capture {
         stream: _stream,
         consumer,
@@ -129,7 +142,12 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
         device_name,
         error,
     } = capture;
+    let (_playback_stream, playback_handle) = match playback {
+        Some(Playback { stream, handle }) => (Some(stream), Some(handle)),
+        None => (None, None),
+    };
     let mut app = App::new(consumer, sample_rate, error);
+    app.playback = playback_handle;
     let mut ticker = interval(FRAME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut events = EventStream::new();
@@ -141,6 +159,11 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
                 let area = Rect::new(0, 0, size.width, size.height);
                 let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
                 app.frame(bucket_width);
+                let playback = app.playback.as_ref().map(|handle| ui::PlaybackView {
+                    state: handle.state(),
+                    output_device: handle.output_device(),
+                    file_name: handle.file_name(),
+                });
                 terminal.draw(|frame| {
                     ui::render(
                         frame,
@@ -149,6 +172,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
                         &device_name,
                         app.mic_error(),
                         app.show_settings(),
+                        playback,
                     )
                 })?;
             }
@@ -168,6 +192,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::{App, Outcome, View};
+    use crate::audio::playback::{PlaybackHandle, PlaybackState, Renderer, test_playback};
     use crate::dsp::VisualMode;
     use crate::dsp::spectrum::effective_buckets;
     use crate::tuning::{DECAY_S, FPS, fft_length};
@@ -574,5 +599,85 @@ mod tests {
             0,
             "an amplitude-mode frame must drain the whole backlog"
         );
+    }
+
+    fn playback_handle(samples: Vec<f32>) -> (PlaybackHandle, Renderer) {
+        test_playback(samples, 1, 1, 48_000, 4096, "Speakers", "song.wav")
+    }
+
+    fn app_with_playback(samples: Vec<f32>) -> (App, Renderer) {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (handle, renderer) = playback_handle(samples);
+        app.playback = Some(handle);
+        (app, renderer)
+    }
+
+    fn state(app: &App) -> PlaybackState {
+        app.playback.as_ref().unwrap().state()
+    }
+
+    #[test]
+    fn p_from_controls_requests_playback() {
+        let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        app.view = View::Controls;
+        assert_eq!(state(&app), PlaybackState::Ready);
+
+        assert_eq!(app.on_key(press(KeyCode::Char('p'))), Outcome::Continue);
+        let mut out = [0.0f32; 3];
+        renderer.render(&mut out);
+        assert_eq!(state(&app), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn p_from_settings_requests_playback() {
+        let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        app.view = View::Settings;
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = [0.0f32; 3];
+        renderer.render(&mut out);
+        assert_eq!(state(&app), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn p_without_a_file_is_inert() {
+        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
+        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        assert_eq!(app.on_key(press(KeyCode::Char('p'))), Outcome::Continue);
+        assert!(app.playback.is_none());
+    }
+
+    #[test]
+    fn p_while_already_playing_does_not_restart() {
+        let samples = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let (mut app, mut renderer) = app_with_playback(samples.clone());
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut first = [0.0f32; 3];
+        renderer.render(&mut first);
+        assert_eq!(state(&app), PlaybackState::Playing);
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut second = [0.0f32; 3];
+        renderer.render(&mut second);
+        assert_eq!(second.to_vec(), samples[3..6].to_vec());
+        assert_eq!(state(&app), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn p_repeat_and_release_do_not_request_playback() {
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+            let key = KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::NONE, kind);
+            assert_eq!(app.on_key(key), Outcome::Continue);
+            let mut out = [0.0f32; 3];
+            renderer.render(&mut out);
+            assert_eq!(
+                state(&app),
+                PlaybackState::Ready,
+                "{kind:?} must not request playback"
+            );
+        }
     }
 }
