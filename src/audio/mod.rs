@@ -1,3 +1,4 @@
 pub mod capture;
-#[allow(dead_code)]
 mod clip;
+#[allow(dead_code)]
+pub mod playback;

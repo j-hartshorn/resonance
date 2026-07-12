@@ -2,11 +2,13 @@
 
 How we verify the app end to end. This sits on top of, not instead of, unit tests and tests at the seams of deep modules - those cover the internals; this doc covers the outside.
 
-Testability here is an architecture decision: three seams - each adopted by the first rung that touches it - make every slice verifiable from the outside.
+Testability here is an architecture decision: three seams - each arriving when a rung needs it, not necessarily the first rung that touches it - make every slice verifiable from the outside.
 
 ## The three seams
 
 1. **Audio source/sink as traits.** The pipeline reads from an `AudioSource` (live mic, or a WAV file paced in real time by the sample clock) and writes to an `AudioSink` (output device, or a WAV file capturing exactly what would have hit the headphones). Tests inject known audio and capture real output; CI needs no audio hardware.
+
+   The local WAV-playback rung deliberately does *not* adopt these general traits yet. Live mic capture is callback-pushed while file playback is output-callback-pulled, and forcing both timing models through one public trait is premature. Instead it verifies the output path through a timing-specific, hardware-free renderer seam in `audio::playback`: the exact callback core, driven directly by tests with no CPAL stream. General `AudioSource`/`AudioSink` ports move to the later client-core/headless/network rung that actually needs interchangeable sources and sinks.
 2. **Headless mode.** The client runs without the TUI, driven by CLI flags, emitting the join link on stdout. The TUI is just one frontend over the same core.
 3. **Structured event log.** JSON-lines (`peer_connected`, `seat_assigned`, `link_minted`, latency/underrun stats). Tests assert on events, never scrape the TUI.
 
@@ -59,4 +61,4 @@ One long-running layer 2 test (hours): no underruns, no drift-induced latency cr
 
 ## Implication for the tracer bullets
 
-The two-client test above is a milestone, not the first slice - per AGENTS.md, we climb to it in fine-grained rungs (binary runs → local audio in → local audio out → loopback pair). The seams matter early though: `--headless`, file source/sink, and the event log are the product's spine, and each rung should adopt the ones it touches so every slice stays verifiable from the outside.
+The two-client test above is a milestone, not the first slice - per AGENTS.md, we climb to it in fine-grained rungs (binary runs → local audio in → local audio out → loopback pair). The seams matter early though: `--headless`, file source/sink, and the event log are the product's spine, and each rung should adopt the ones it touches so every slice stays verifiable from the outside. Local WAV playback is the exception noted above - it proves the output path with a hardware-free renderer seam and leaves the general file source/sink ports to the later client-core/headless/network rung.
