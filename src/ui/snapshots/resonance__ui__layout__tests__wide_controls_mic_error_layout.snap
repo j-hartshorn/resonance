@@ -1,6 +1,6 @@
 ---
 source: src/ui/layout.rs
-expression: "draw(100, 30, true, false).backend()"
+expression: "draw(100, 30, VisualMode::Spectrum, true, false).backend()"
 ---
 "┌ Spectrum (mic error) ────────────────────────────────────┐┌ Participants ────┐┌ Controls ────────┐"
 "│     ▆                          ▃                         ││ ◉ you            ││ [,] settings     │"
