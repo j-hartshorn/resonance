@@ -4,7 +4,9 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use crate::tuning::{DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, WINDOW};
+use crate::tuning::{
+    DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, SPECTRUM_CONTENT_CAP, fft_length,
+};
 
 pub struct SpectrumAnalyser {
     sample_rate: u32,
@@ -22,19 +24,20 @@ pub struct SpectrumAnalyser {
 
 impl SpectrumAnalyser {
     pub fn new(sample_rate: u32, buckets: usize) -> Self {
+        let window_len = fft_length(sample_rate);
         let buckets = effective_buckets(buckets, sample_rate);
-        let hann: Vec<f32> = (0..WINDOW)
-            .map(|i| 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()))
+        let hann: Vec<f32> = (0..window_len)
+            .map(|i| 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / window_len as f32).cos()))
             .collect();
         let hann_sum: f32 = hann.iter().sum();
         let power_comp = (2.0 / hann_sum).powi(2);
 
         let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(WINDOW);
+        let fft = planner.plan_fft_forward(window_len);
         let scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
 
         let edges = bucket_edges(sample_rate, buckets);
-        let bin_hz = sample_rate as f32 / WINDOW as f32;
+        let bin_hz = sample_rate as f32 / window_len as f32;
         let bins: Vec<Range<usize>> = (0..buckets)
             .map(|b| {
                 let lo = (edges[b] / bin_hz).ceil() as usize;
@@ -49,10 +52,10 @@ impl SpectrumAnalyser {
 
         Self {
             sample_rate,
-            window: vec![0.0; WINDOW],
+            window: vec![0.0; window_len],
             hann,
             fft,
-            buffer: vec![Complex::default(); WINDOW],
+            buffer: vec![Complex::default(); window_len],
             scratch,
             power_comp,
             bins,
@@ -67,12 +70,13 @@ impl SpectrumAnalyser {
     }
 
     pub fn push_samples(&mut self, samples: &[f32]) {
+        let window_len = self.window.len();
         let n = samples.len();
-        if n >= WINDOW {
-            self.window.copy_from_slice(&samples[n - WINDOW..]);
+        if n >= window_len {
+            self.window.copy_from_slice(&samples[n - window_len..]);
         } else if n > 0 {
             self.window.copy_within(n.., 0);
-            self.window[WINDOW - n..].copy_from_slice(samples);
+            self.window[window_len - n..].copy_from_slice(samples);
         }
     }
 
@@ -117,15 +121,15 @@ impl SpectrumAnalyser {
 pub fn effective_buckets(width: usize, sample_rate: u32) -> usize {
     let nyquist = sample_rate as f32 / 2.0;
     let f_high = F_HIGH.min(nyquist);
-    let min_bw = sample_rate as f32 / WINDOW as f32;
+    let min_bw = sample_rate as f32 / fft_length(sample_rate) as f32;
     let cap = ((f_high - F_LOW) / min_bw).floor() as usize;
-    width.min(cap)
+    width.min(cap).min(SPECTRUM_CONTENT_CAP)
 }
 
 fn bucket_edges(sample_rate: u32, buckets: usize) -> Vec<f32> {
     let nyquist = sample_rate as f32 / 2.0;
     let f_high = F_HIGH.min(nyquist);
-    let min_bw = sample_rate as f32 / WINDOW as f32;
+    let min_bw = sample_rate as f32 / fft_length(sample_rate) as f32;
     let ratio = f_high / F_LOW;
 
     let mut edges: Vec<f32> = (0..=buckets)
@@ -143,29 +147,34 @@ fn bucket_edges(sample_rate: u32, buckets: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::{SpectrumAnalyser, bucket_edges, effective_buckets};
-    use crate::tuning::{DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, WINDOW};
+    use crate::tuning::{
+        DECAY_S, EQ_EXP, F_HIGH, F_LOW, FPS, GAIN, GAMMA, SPECTRUM_CONTENT_CAP, fft_length,
+    };
 
     const RATE: u32 = 48_000;
+    const WINDOW: usize = fft_length(RATE);
 
-    fn bin_centred_sine(k: usize, amplitude: f32) -> Vec<f32> {
-        (0..WINDOW)
-            .map(|i| {
-                amplitude * (std::f32::consts::TAU * k as f32 * i as f32 / WINDOW as f32).sin()
-            })
+    fn bin_centred_sine_len(k: usize, amplitude: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| amplitude * (std::f32::consts::TAU * k as f32 * i as f32 / len as f32).sin())
             .collect()
     }
 
-    #[test]
-    fn bin_centred_sine_peaks_at_computed_energy() {
+    fn bin_centred_sine(k: usize, amplitude: f32) -> Vec<f32> {
+        bin_centred_sine_len(k, amplitude, WINDOW)
+    }
+
+    fn assert_sine_peaks_at_computed_energy(rate: u32) {
+        let window = fft_length(rate);
         let k0 = 21;
         let amplitude = 0.005;
         let buckets = 24;
-        let mut analyser = SpectrumAnalyser::new(RATE, buckets);
-        analyser.push_samples(&bin_centred_sine(k0, amplitude));
+        let mut analyser = SpectrumAnalyser::new(rate, buckets);
+        analyser.push_samples(&bin_centred_sine_len(k0, amplitude, window));
         let levels = analyser.tick().to_vec();
 
-        let edges = bucket_edges(RATE, buckets);
-        let bin_hz = RATE as f32 / WINDOW as f32;
+        let edges = bucket_edges(rate, buckets);
+        let bin_hz = rate as f32 / window as f32;
         let f0 = k0 as f32 * bin_hz;
         let target = (0..buckets)
             .find(|&b| edges[b] <= f0 && f0 < edges[b + 1])
@@ -173,7 +182,7 @@ mod tests {
 
         let mut power_sum = 0.0f32;
         let mut bin_count = 0usize;
-        for k in 0..=WINDOW / 2 {
+        for k in 0..=window / 2 {
             let fk = k as f32 * bin_hz;
             if edges[target] <= fk && fk < edges[target + 1] {
                 bin_count += 1;
@@ -208,6 +217,16 @@ mod tests {
             "level {} vs expected {expected}",
             levels[target]
         );
+    }
+
+    #[test]
+    fn bin_centred_sine_peaks_at_computed_energy() {
+        assert_sine_peaks_at_computed_energy(RATE);
+    }
+
+    #[test]
+    fn high_rate_sine_peaks_at_computed_energy() {
+        assert_sine_peaks_at_computed_energy(96_000);
     }
 
     #[test]
@@ -339,5 +358,57 @@ mod tests {
         assert_eq!(analyser.buckets(), cap);
         assert!(!analyser.resize_to(900_000));
         assert_eq!(analyser.buckets(), cap);
+    }
+
+    #[test]
+    fn fft_length_matches_rate_bands_and_bounds_bin_width() {
+        let baseline = 48_000.0 / 4096.0;
+        for (rate, expected) in [
+            (44_100u32, 4_096usize),
+            (48_000, 4_096),
+            (88_200, 8_192),
+            (96_000, 8_192),
+            (176_400, 16_384),
+            (192_000, 16_384),
+            (352_800, 32_768),
+            (384_000, 32_768),
+        ] {
+            assert_eq!(fft_length(rate), expected, "rate {rate}");
+            assert!(
+                rate as f32 / expected as f32 <= baseline,
+                "bin width at {rate} exceeds baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn display_buckets_hard_cap_at_846() {
+        assert_eq!(effective_buckets(1_000_000, 44_100), SPECTRUM_CONTENT_CAP);
+        assert_eq!(effective_buckets(500, 44_100), 500);
+        assert_eq!(
+            effective_buckets(SPECTRUM_CONTENT_CAP + 200, 44_100),
+            SPECTRUM_CONTENT_CAP
+        );
+    }
+
+    #[test]
+    fn high_rate_caps_display_and_uses_resolved_resolution() {
+        let rate = 192_000;
+        assert_eq!(fft_length(rate), 16_384);
+        let cap = effective_buckets(1_000_000, rate);
+        assert_eq!(cap, SPECTRUM_CONTENT_CAP);
+
+        let edges = bucket_edges(rate, cap);
+        let min_bw = rate as f32 / 16_384.0;
+        assert!(
+            (edges[edges.len() - 1] - F_HIGH).abs() < 1e-2,
+            "top edge must retain 10 kHz"
+        );
+        for pair in edges.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= min_bw - 1e-3,
+                "{pair:?} closer than resolved min bandwidth {min_bw}"
+            );
+        }
     }
 }

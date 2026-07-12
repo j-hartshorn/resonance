@@ -104,12 +104,13 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::App;
-    use crate::tuning::{DECAY_S, FPS, WINDOW};
+    use crate::tuning::{DECAY_S, FPS, fft_length};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
     use std::sync::{Arc, OnceLock};
 
     const RATE: u32 = 48_000;
+    const WINDOW: usize = fft_length(RATE);
     const WIDTH: usize = 24;
 
     fn bin_sine(k: usize, n: usize) -> Vec<f32> {

@@ -1,5 +1,19 @@
-/// FFT size in samples; larger = finer frequency detail, smearier in time (bin width = rate / WINDOW).
-pub const WINDOW: usize = 4096;
+/// Minimum FFT length and 48 kHz baseline for frequency resolution.
+pub const MIN_FFT_LENGTH: usize = 4096;
+const BASELINE_SAMPLE_RATE: u32 = 48_000;
+/// Hard cap on spectrum content columns; the analyser and UI never exceed this width.
+pub const SPECTRUM_CONTENT_CAP: usize = 846;
+
+/// Returns the smallest power-of-two FFT length that preserves baseline bin width.
+pub const fn fft_length(sample_rate: u32) -> usize {
+    let mut length = MIN_FFT_LENGTH;
+    while (sample_rate as u64) * (MIN_FFT_LENGTH as u64)
+        > (BASELINE_SAMPLE_RATE as u64) * (length as u64)
+    {
+        length *= 2;
+    }
+    length
+}
 /// Bottom of the displayed range in Hz; first bucket starts here.
 pub const F_LOW: f32 = 75.0;
 /// Top of the displayed range in Hz; clamped to Nyquist on low-rate devices.
@@ -14,5 +28,5 @@ pub const EQ_EXP: f32 = 0.85;
 pub const DECAY_S: f32 = 1.0;
 /// Render/analysis ticks per second; also paces the envelope release.
 pub const FPS: u32 = 120;
-/// Mic ring buffer in samples (~340 ms at 48 kHz); overflow drops the newest samples.
-pub const RING_CAPACITY: usize = 16_384;
+/// Minimum mic ring capacity in samples; overflow drops the newest samples.
+pub const MIN_RING_CAPACITY: usize = 16_384;
