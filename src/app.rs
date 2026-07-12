@@ -449,14 +449,17 @@ mod tests {
     fn v_in_controls_is_inert() {
         let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
         let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('v')));
+        app.view = View::Controls;
 
         let outcome = app.on_key(press(KeyCode::Char('v')));
         assert_eq!(outcome, Outcome::Continue);
         assert_eq!(app.view, View::Controls);
         assert_eq!(
             app.mode,
-            VisualMode::Spectrum,
-            "v in Controls must not toggle mode"
+            VisualMode::Amplitude,
+            "v in Controls must not reset mode"
         );
     }
 
@@ -466,6 +469,8 @@ mod tests {
             for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
                 let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
                 let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+                app.view = View::Settings;
+                app.on_key(press(KeyCode::Char('v')));
                 app.view = start;
                 let key = KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::NONE, kind);
                 let outcome = app.on_key(key);
@@ -476,8 +481,8 @@ mod tests {
                 );
                 assert_eq!(
                     app.mode,
-                    VisualMode::Spectrum,
-                    "{kind:?} from {start:?} must not toggle mode"
+                    VisualMode::Amplitude,
+                    "{kind:?} from {start:?} must not reset mode"
                 );
             }
         }
@@ -489,6 +494,9 @@ mod tests {
         producer.push_slice(&bin_sine(21, WINDOW));
         let error = Arc::new(OnceLock::new());
         let mut app = App::new(consumer, RATE, error.clone());
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('v')));
+        app.view = View::Controls;
 
         app.frame(WIDTH);
         assert!(app.levels.iter().any(|&l| l > 0.0));
@@ -508,8 +516,8 @@ mod tests {
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(
             app.mode,
-            VisualMode::Spectrum,
-            "v must not toggle mode once frozen"
+            VisualMode::Amplitude,
+            "v must not reset mode once frozen"
         );
         app.frame(WIDTH);
         assert_eq!(
