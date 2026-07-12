@@ -367,8 +367,20 @@ mod tests {
         let cap = effective_buckets(1_000_000, RATE);
         Visualiser::tick(&mut analyser, 1_000_000);
         assert_eq!(analyser.buckets(), cap);
-        Visualiser::tick(&mut analyser, 900_000);
+
+        Visualiser::push_samples(&mut analyser, &bin_centred_sine(21, 0.7));
+        let attacked = Visualiser::tick(&mut analyser, 1_000_000).to_vec();
+        Visualiser::push_samples(&mut analyser, &vec![0.0; WINDOW]);
+        let decayed = Visualiser::tick(&mut analyser, 900_000).to_vec();
+        let alpha = 0.1f32.powf(1.0 / (FPS as f32 * DECAY_S));
+
         assert_eq!(analyser.buckets(), cap);
+        for (i, (&actual, &before)) in decayed.iter().zip(attacked.iter()).enumerate() {
+            assert!(
+                (actual - alpha * before).abs() < 1e-5,
+                "bucket {i}: effective-count-preserving resize rebuilt the envelope"
+            );
+        }
     }
 
     #[test]
