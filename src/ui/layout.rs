@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Block;
 
 use super::controls::Controls;
 use super::participants::Participants;
@@ -8,9 +8,6 @@ use super::settings::Settings;
 use super::spectrum::Spectrum;
 use crate::tuning::SPECTRUM_CONTENT_CAP;
 
-const MIN_WIDTH: u16 = 80;
-const MIN_HEIGHT: u16 = 24;
-const TOO_SMALL: &str = "terminal too small (min 80×24)";
 const BORDERED_SPECTRUM_CAP: u16 = SPECTRUM_CONTENT_CAP as u16 + 2;
 
 pub struct Panels {
@@ -23,15 +20,12 @@ fn is_wide(area: Rect) -> bool {
     2 * u32::from(area.width) > 3 * u32::from(area.height)
 }
 
-pub fn panels(area: Rect) -> Option<Panels> {
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        return None;
-    }
-    Some(if is_wide(area) {
+pub fn panels(area: Rect) -> Panels {
+    if is_wide(area) {
         wide_panels(area)
     } else {
         stacked_panels(area)
-    })
+    }
 }
 
 fn wide_panels(area: Rect) -> Panels {
@@ -104,12 +98,7 @@ pub fn render(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let Some(p) = panels(area) else {
-        let line = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
-        frame.render_widget(Paragraph::new(TOO_SMALL).centered(), line);
-        return;
-    };
-
+    let p = panels(area);
     frame.render_widget(Spectrum::new(levels, mic_error), p.spectrum);
     frame.render_widget(Participants, p.participants);
     if show_settings {
@@ -156,7 +145,7 @@ mod tests {
 
     #[test]
     fn stacked_lower_row_splits_with_participants_taking_odd_cell() {
-        let p = panels(Rect::new(0, 0, 81, 54)).unwrap();
+        let p = panels(Rect::new(0, 0, 81, 54));
         assert_eq!(p.spectrum.width, 81);
         assert_eq!(p.participants.width, 41);
         assert_eq!(p.right.width, 40);
@@ -164,7 +153,7 @@ mod tests {
 
     #[test]
     fn wide_uses_percentages_below_cap() {
-        let p = panels(Rect::new(0, 0, 1412, 24)).unwrap();
+        let p = panels(Rect::new(0, 0, 1412, 24));
         assert_eq!(p.spectrum.width, 847);
         assert_eq!(p.participants.width, 283);
         assert_eq!(p.right.width, 282);
@@ -172,7 +161,7 @@ mod tests {
 
     #[test]
     fn wide_caps_spectrum_and_splits_remainder() {
-        let p = panels(Rect::new(0, 0, 1413, 24)).unwrap();
+        let p = panels(Rect::new(0, 0, 1413, 24));
         assert_eq!(p.spectrum.width, 848);
         assert_eq!(p.participants.width, 283);
         assert_eq!(p.right.width, 282);
@@ -180,7 +169,7 @@ mod tests {
 
     #[test]
     fn capped_odd_remainder_gives_extra_cell_to_participants() {
-        let p = panels(Rect::new(0, 0, 1415, 24)).unwrap();
+        let p = panels(Rect::new(0, 0, 1415, 24));
         assert_eq!(p.spectrum.width, 848);
         assert_eq!(p.participants.width, 284);
         assert_eq!(p.right.width, 283);
@@ -192,7 +181,7 @@ mod tests {
 
     #[test]
     fn very_wide_stacked_spectrum_centres_capped_content() {
-        let p = panels(Rect::new(0, 0, 849, 566)).unwrap();
+        let p = panels(Rect::new(0, 0, 849, 566));
         assert_eq!(p.spectrum.width, 849);
         assert_eq!(Block::bordered().inner(p.spectrum).width, 847);
         assert_eq!(spectrum_content(p.spectrum), Rect::new(1, 1, 846, 394));
@@ -214,11 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn minimum_controls_layout() {
-        insta::assert_snapshot!(draw(80, 24, false, false).backend());
-    }
-
-    #[test]
     fn wide_settings_layout() {
         insta::assert_snapshot!(draw(100, 30, false, true).backend());
     }
@@ -229,17 +213,19 @@ mod tests {
     }
 
     #[test]
-    fn too_small_width() {
-        insta::assert_snapshot!(draw(79, 24, false, false).backend());
+    fn small_wide_layout() {
+        insta::assert_snapshot!(draw(40, 12, false, false).backend());
     }
 
     #[test]
-    fn too_small_height() {
-        insta::assert_snapshot!(draw(80, 23, false, false).backend());
+    fn small_stacked_layout() {
+        insta::assert_snapshot!(draw(20, 14, false, false).backend());
     }
 
     #[test]
-    fn zero_size_does_not_panic() {
+    fn tiny_sizes_do_not_panic() {
+        draw(1, 1, false, false);
         draw(0, 0, false, false);
+        assert_eq!(spectrum_content(panels(Rect::ZERO).spectrum), Rect::ZERO);
     }
 }

@@ -121,8 +121,7 @@ pub async fn run(mut terminal: DefaultTerminal, capture: Capture) -> Result<()> 
             _ = ticker.tick() => {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
-                let bucket_width = ui::panels(area)
-                    .map_or(0, |p| ui::spectrum_content(p.spectrum).width as usize);
+                let bucket_width = ui::spectrum_content(ui::panels(area).spectrum).width as usize;
                 app.frame(bucket_width);
                 terminal.draw(|frame| {
                     ui::render(

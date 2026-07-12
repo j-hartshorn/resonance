@@ -83,3 +83,24 @@
 - `cargo test --all-targets ui::settings::tests` — Settings clipping passes.
 - `cargo test --all-targets ui::spectrum::tests` — the retained bar-rendering contract passes.
 - `cargo run` with a working default microphone — resizing from about 100×30 to 81×54 switches side-by-side to stacked and resumes the live spectrum at its new width without a sustained blank/stale region; `,` toggles both ways, `Esc` restores Controls, and `q` exits cleanly from either view.
+
+## Implementation notes
+
+The tasks above preserve the approved implementation plan as a historical reference. These notes record what actually landed and later product changes; where they differ, the current spec and code define behaviour.
+
+### Initial implementation
+
+- Task 1 landed in `ef55819`. The rate policy is the overflow-safe integer `fft_length()` in `src/tuning.rs`; the analyser resolves it from sample rate, and capture privately allocates `max(16,384, fft_length)` before stream construction.
+- Task 2 landed in `ae3c9b2`. `ui::panels()` owns structural geometry and `ui::spectrum_content()` is shared by analyser sizing and rendering. The old Room, Call, and Input modules became Participants, Controls, and the bordered Spectrum widget.
+- Ratatui 0.30.2 gives the last uncapped 1412-column layout `847/283/282`. At 1413 columns its native allocation is `848/282/283`, so the explicit capped branch deliberately changes this to `848/283/282` to give the odd remainder to Participants.
+- The private app state defaults to Controls. Only Crossterm events reported as `Press` act; explicit Repeat and Release events for comma, Escape, and `q` remain inert.
+- Two whole-branch reviews returned `SHIP` with no must-fix or should-fix findings. Follow-up review commits `6e9d43d` and `4b0086d` narrowed internal visibility and refreshed retained snapshot metadata.
+- Automated validation passed 57 tests, Clippy with warnings denied, formatting, and diff checks. PTY acceptance against the real 48 kHz default input exercised wide Controls, wide Settings, stacked resize recovery, Escape, comma, clean exit from both views, and terminal restoration.
+- The 32,768-sample FFT cost at 384 kHz remains unmeasured. The capture ring follows the specified sample-count rule, so retained time falls from about 341 ms at 48 kHz to about 85 ms at 384 kHz.
+
+### Follow-up: remove the terminal minimum
+
+- A post-implementation product decision removed the 80×24 minimum and the `terminal too small` fallback. Every non-zero terminal now renders the responsive panels and relies on Ratatui clipping; a zero-size frame remains a no-op.
+- `ui::panels()` now returns `Panels` directly instead of encoding the removed fallback as `Option<Panels>`. The app still derives analyser width from `ui::spectrum_content()` and therefore naturally idles analysis when a tiny Spectrum has no inner columns.
+- The 80×24 minimum snapshot and 79×24/80×23 fallback snapshots were replaced by naturally clipped 40×12 wide and 20×14 stacked snapshots. A 1×1 render is covered as a no-panic case.
+- Follow-up validation passed 56 tests, Clippy with warnings denied, formatting, snapshot checks, and diff checks. A real-PTY smoke test rendered clipped panels at 40×12, resized to 20×14 with live spectrum blocks, then exited with terminal restoration.
