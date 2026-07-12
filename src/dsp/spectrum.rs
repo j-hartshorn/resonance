@@ -118,6 +118,25 @@ impl SpectrumAnalyser {
     }
 }
 
+impl crate::dsp::Visualiser for SpectrumAnalyser {
+    fn push_samples(&mut self, samples: &[f32]) {
+        SpectrumAnalyser::push_samples(self, samples);
+    }
+
+    fn tick(&mut self, width: usize) -> &[f32] {
+        if width == 0 {
+            return &[];
+        }
+        let effective = effective_buckets(width, self.sample_rate);
+        if effective != self.buckets() {
+            let window = std::mem::take(&mut self.window);
+            *self = SpectrumAnalyser::new(self.sample_rate, effective);
+            self.window = window;
+        }
+        SpectrumAnalyser::tick(self)
+    }
+}
+
 pub fn effective_buckets(width: usize, sample_rate: u32) -> usize {
     let nyquist = sample_rate as f32 / 2.0;
     let f_high = F_HIGH.min(nyquist);
@@ -347,17 +366,115 @@ mod tests {
     }
 
     #[test]
-    fn resize_rebuilds_only_on_count_change() {
+    fn tick_rebuilds_only_on_count_change() {
+        use crate::dsp::Visualiser;
         let mut analyser = SpectrumAnalyser::new(RATE, effective_buckets(30, RATE));
         assert_eq!(analyser.buckets(), 30);
-        assert!(!analyser.resize_to(30));
+        Visualiser::tick(&mut analyser, 30);
         assert_eq!(analyser.buckets(), 30);
 
         let cap = effective_buckets(1_000_000, RATE);
-        assert!(analyser.resize_to(1_000_000));
+        Visualiser::tick(&mut analyser, 1_000_000);
         assert_eq!(analyser.buckets(), cap);
-        assert!(!analyser.resize_to(900_000));
+        Visualiser::tick(&mut analyser, 900_000);
         assert_eq!(analyser.buckets(), cap);
+    }
+
+    #[test]
+    fn tick_preserves_window_across_width_change() {
+        use crate::dsp::Visualiser;
+        let signal = bin_centred_sine(21, 0.7);
+        let start = effective_buckets(30, RATE);
+        let target = effective_buckets(60, RATE);
+        assert_ne!(start, target);
+
+        let mut analyser = SpectrumAnalyser::new(RATE, start);
+        Visualiser::push_samples(&mut analyser, &signal);
+        let levels = Visualiser::tick(&mut analyser, 60).to_vec();
+        assert_eq!(analyser.buckets(), target, "width change should rebuild");
+
+        let mut fresh = SpectrumAnalyser::new(RATE, target);
+        Visualiser::push_samples(&mut fresh, &signal);
+        let expected = Visualiser::tick(&mut fresh, 60).to_vec();
+
+        assert_eq!(levels, expected, "window must survive the rebuild");
+        assert!(levels.iter().cloned().fold(0.0f32, f32::max) > 0.0);
+    }
+
+    #[test]
+    fn unchanged_width_preserves_decay_state() {
+        use crate::dsp::Visualiser;
+        let mut analyser = SpectrumAnalyser::new(RATE, effective_buckets(24, RATE));
+        Visualiser::push_samples(&mut analyser, &bin_centred_sine(21, 0.7));
+        let peak = Visualiser::tick(&mut analyser, 24)
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.0);
+
+        Visualiser::push_samples(&mut analyser, &vec![0.0; WINDOW]);
+        let decayed = Visualiser::tick(&mut analyser, 24)
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        assert!(
+            decayed > 0.0 && decayed < peak,
+            "unchanged width must not rebuild: decay {decayed} vs {peak}"
+        );
+    }
+
+    #[test]
+    fn zero_width_tick_idles_then_recovers() {
+        use crate::dsp::Visualiser;
+        let alpha = 0.1f32.powf(1.0 / (FPS as f32 * DECAY_S));
+        let mut analyser = SpectrumAnalyser::new(RATE, effective_buckets(24, RATE));
+
+        Visualiser::push_samples(&mut analyser, &bin_centred_sine(21, 0.7));
+        let attacked = Visualiser::tick(&mut analyser, 24).to_vec();
+        let peak = attacked.iter().cloned().fold(0.0f32, f32::max);
+        assert!(peak > 0.0, "attack must establish a non-zero display");
+
+        Visualiser::push_samples(&mut analyser, &vec![0.0; WINDOW]);
+
+        assert!(Visualiser::tick(&mut analyser, 0).is_empty());
+        assert_eq!(analyser.buckets(), 24, "zero-width tick must not resize");
+
+        let decayed = Visualiser::tick(&mut analyser, 24).to_vec();
+        for (i, (&d, &a)) in decayed.iter().zip(attacked.iter()).enumerate() {
+            assert!(
+                (d - alpha * a).abs() < 1e-5,
+                "bucket {i}: zero tick advanced envelope: {d} vs one step {}",
+                alpha * a
+            );
+        }
+        assert!(
+            decayed.iter().cloned().fold(0.0f32, f32::max) < peak,
+            "window and envelope must survive the zero tick"
+        );
+    }
+
+    #[test]
+    fn zero_width_tick_retains_pushed_window() {
+        use crate::dsp::Visualiser;
+        let signal = bin_centred_sine(21, 0.7);
+
+        let mut analyser = SpectrumAnalyser::new(RATE, effective_buckets(24, RATE));
+        Visualiser::push_samples(&mut analyser, &signal);
+        assert!(Visualiser::tick(&mut analyser, 0).is_empty());
+        let recovered = Visualiser::tick(&mut analyser, 24).to_vec();
+
+        let mut fresh = SpectrumAnalyser::new(RATE, effective_buckets(24, RATE));
+        Visualiser::push_samples(&mut fresh, &signal);
+        let expected = Visualiser::tick(&mut fresh, 24).to_vec();
+
+        assert_eq!(
+            recovered, expected,
+            "zero-width tick must not clear the pushed sample window"
+        );
+        assert!(
+            recovered.iter().cloned().fold(0.0f32, f32::max) > 0.0,
+            "retained window must produce a non-zero display"
+        );
     }
 
     #[test]
