@@ -1,5 +1,4 @@
-/// Minimum FFT length and 48 kHz baseline for frequency resolution.
-pub const MIN_FFT_LENGTH: usize = 4096;
+const MIN_FFT_LENGTH: usize = 4096;
 const BASELINE_SAMPLE_RATE: u32 = 48_000;
 /// Hard cap on spectrum content columns; the analyser and UI never exceed this width.
 pub const SPECTRUM_CONTENT_CAP: usize = 846;

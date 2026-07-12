@@ -30,12 +30,12 @@ impl Widget for Spectrum<'_> {
     }
 }
 
-pub struct SpectrumWidget<'a> {
+struct SpectrumWidget<'a> {
     levels: &'a [f32],
 }
 
 impl<'a> SpectrumWidget<'a> {
-    pub fn new(levels: &'a [f32]) -> Self {
+    fn new(levels: &'a [f32]) -> Self {
         Self { levels }
     }
 }
