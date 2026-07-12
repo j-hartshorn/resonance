@@ -38,16 +38,15 @@ impl crate::dsp::Visualiser for AmplitudeMeter {
         if width == 0 {
             return &[];
         }
-        let rms = if self.count == 0 {
-            0.0
+        let level = if self.count == 0 {
+            self.history.back().copied().unwrap_or(0.0)
         } else {
-            (self.sum_sq / self.count as f64).sqrt() as f32
+            let rms = (self.sum_sq / self.count as f64).sqrt() as f32;
+            let raw_mapped = (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0);
+            ((raw_mapped - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR)).clamp(0.0, 1.0)
         };
         self.sum_sq = 0.0;
         self.count = 0;
-
-        let raw_mapped = (AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0);
-        let level = ((raw_mapped - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR)).clamp(0.0, 1.0);
         if self.history.len() == VISUAL_CONTENT_CAP {
             self.history.pop_front();
         }
@@ -134,6 +133,17 @@ mod tests {
         let mut meter = AmplitudeMeter::new();
         Visualiser::push_samples(&mut meter, &vec![0.0; 512]);
         assert_eq!(Visualiser::tick(&mut meter, 1), &[0.0]);
+    }
+
+    #[test]
+    fn tick_without_samples_repeats_the_last_level() {
+        let rms = 0.02;
+        let level = level_for_rms(rms);
+        let mut meter = AmplitudeMeter::new();
+
+        Visualiser::push_samples(&mut meter, &vec![rms; 256]);
+        assert_close(Visualiser::tick(&mut meter, 2), &[0.0, level]);
+        assert_close(Visualiser::tick(&mut meter, 2), &[level, level]);
     }
 
     #[test]

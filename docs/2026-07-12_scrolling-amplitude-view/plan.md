@@ -112,12 +112,12 @@ Where a task has no new behavioural test (3, the rename; 8, calibration), the di
 - Modify: `src/tuning.rs`
 
 **Changes**
-- `AmplitudeMeter` implementing `Visualiser` per the spec's amplitude adapter section: O(1) state with O(samples) sum-of-squares work on push; per-tick RMS mapped by `(AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0)`; history capped at `VISUAL_CONTENT_CAP` with oldest evicted; `tick(width)` returns exactly `width` levels zero-padded at the oldest end; `tick(0)` leaves accumulator and history untouched.
+- `AmplitudeMeter` implementing `Visualiser` per the spec's amplitude adapter section: O(1) state with O(samples) sum-of-squares work on push; per-tick RMS mapped by `(AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0)`; a tick with no newly pushed samples repeats the previous level rather than inserting false silence between capture callbacks; history capped at `VISUAL_CONTENT_CAP` with oldest evicted; `tick(width)` returns exactly `width` levels zero-padded at the oldest end; `tick(0)` leaves accumulator and history untouched.
 - `AMPLITUDE_GAIN` / `AMPLITUDE_GAMMA` in `src/tuning.rs`, documented in the existing knob style. Provisional values; calibrated in Task 8. The user-approved Task 8 acceptance adjustment adds `AMPLITUDE_FLOOR` and smooth subtract/rescale mapping after the raw gain/gamma mapping.
 - Not yet reachable from the UI — acceptable within the single PR; it compiles and is fully tested through the trait.
 
 **Tests** (`src/dsp/amplitude.rs`, unit, through the trait)
-- A constant known signal maps to the derivable level; silence gives zero; chunked pushes match a single push.
+- A constant known signal maps to the derivable level; pushed silence gives zero; a tick with no new samples repeats the previous level; chunked pushes match a single push.
 - Two ticks over different slices produce two history entries in order, newest at the last index; shrinking the width returns the newest suffix; widening reveals retained older entries behind the zero-padding; exact-width zero-padded return below and at the cap; eviction beyond the cap.
 - `tick(0)` returns empty, preserves the accumulator (the next non-zero tick's RMS spans the gap), and does not advance history.
 
