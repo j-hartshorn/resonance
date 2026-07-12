@@ -15,6 +15,7 @@ pub struct Visual<'a> {
     output: Option<&'a [f32]>,
     mode: VisualMode,
     mic_error: bool,
+    output_error: bool,
 }
 
 impl<'a> Visual<'a> {
@@ -23,12 +24,14 @@ impl<'a> Visual<'a> {
         output: Option<&'a [f32]>,
         mode: VisualMode,
         mic_error: bool,
+        output_error: bool,
     ) -> Self {
         Self {
             input,
             output,
             mode,
             mic_error,
+            output_error,
         }
     }
 }
@@ -36,12 +39,17 @@ impl<'a> Visual<'a> {
 impl Widget for Visual<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let content = super::layout::visual_content(area);
-        let title = match (self.mode, self.mic_error) {
-            (VisualMode::Spectrum, false) => " Spectrum ",
-            (VisualMode::Spectrum, true) => " Spectrum (mic error) ",
-            (VisualMode::Amplitude, false) => " Amplitude ",
-            (VisualMode::Amplitude, true) => " Amplitude (mic error) ",
+        let name = match self.mode {
+            VisualMode::Spectrum => "Spectrum",
+            VisualMode::Amplitude => "Amplitude",
         };
+        let suffix = match (self.mic_error, self.output_error) {
+            (false, false) => "",
+            (true, false) => " (mic error)",
+            (false, true) => " (output error)",
+            (true, true) => " (mic error, output error)",
+        };
+        let title = format!(" {name}{suffix} ");
         let mut block = Block::bordered().title(title);
         if self.output.is_some() {
             block = block.title_bottom(legend());
@@ -154,7 +162,17 @@ mod tests {
         let width = 40;
         let area = Rect::new(0, 0, width, 3);
         let mut buf = Buffer::empty(area);
-        Visual::new(&[], None, mode, mic_error).render(area, &mut buf);
+        Visual::new(&[], None, mode, mic_error, false).render(area, &mut buf);
+        (0..width)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol().to_string())
+            .collect()
+    }
+
+    fn overlay_title_row(mode: VisualMode, mic_error: bool, output_error: bool) -> String {
+        let width = 40;
+        let area = Rect::new(0, 0, width, 3);
+        let mut buf = Buffer::empty(area);
+        Visual::new(&[], Some(&[]), mode, mic_error, output_error).render(area, &mut buf);
         (0..width)
             .map(|x| buf.cell((x, 0)).unwrap().symbol().to_string())
             .collect()
@@ -195,6 +213,54 @@ mod tests {
         assert_eq!(
             title_row(VisualMode::Amplitude, true),
             expected_row(" Amplitude (mic error) ")
+        );
+    }
+
+    #[test]
+    fn overlay_no_error_title() {
+        assert_eq!(
+            overlay_title_row(VisualMode::Spectrum, false, false),
+            expected_row(" Spectrum ")
+        );
+        assert_eq!(
+            overlay_title_row(VisualMode::Amplitude, false, false),
+            expected_row(" Amplitude ")
+        );
+    }
+
+    #[test]
+    fn overlay_mic_error_title() {
+        assert_eq!(
+            overlay_title_row(VisualMode::Spectrum, true, false),
+            expected_row(" Spectrum (mic error) ")
+        );
+        assert_eq!(
+            overlay_title_row(VisualMode::Amplitude, true, false),
+            expected_row(" Amplitude (mic error) ")
+        );
+    }
+
+    #[test]
+    fn overlay_output_error_title() {
+        assert_eq!(
+            overlay_title_row(VisualMode::Spectrum, false, true),
+            expected_row(" Spectrum (output error) ")
+        );
+        assert_eq!(
+            overlay_title_row(VisualMode::Amplitude, false, true),
+            expected_row(" Amplitude (output error) ")
+        );
+    }
+
+    #[test]
+    fn overlay_both_errors_title() {
+        assert_eq!(
+            overlay_title_row(VisualMode::Spectrum, true, true),
+            expected_row(" Spectrum (mic error, output error) ")
+        );
+        assert_eq!(
+            overlay_title_row(VisualMode::Amplitude, true, true),
+            expected_row(" Amplitude (mic error, output error) ")
         );
     }
 
@@ -354,7 +420,7 @@ mod tests {
     fn overlay_visual(width: u16, height: u16) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
-        Visual::new(&[], Some(&[]), VisualMode::Spectrum, false).render(area, &mut buf);
+        Visual::new(&[], Some(&[]), VisualMode::Spectrum, false, false).render(area, &mut buf);
         buf
     }
 
@@ -391,7 +457,8 @@ mod tests {
                 let outer = Rect::new(0, 0, width + 2, height + 2);
                 let inner = Rect::new(1, 1, width, height);
                 let mut buf = Buffer::empty(outer);
-                Visual::new(&[], Some(&[]), VisualMode::Spectrum, false).render(inner, &mut buf);
+                Visual::new(&[], Some(&[]), VisualMode::Spectrum, false, false)
+                    .render(inner, &mut buf);
 
                 for y in 0..outer.height {
                     for x in 0..outer.width {

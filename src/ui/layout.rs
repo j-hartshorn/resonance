@@ -17,6 +17,7 @@ pub struct PlaybackView<'a> {
     pub state: PlaybackState,
     pub output_device: &'a str,
     pub file_name: &'a str,
+    pub output_levels: &'a [f32],
 }
 
 pub struct Panels {
@@ -110,8 +111,12 @@ pub fn render(
         return;
     }
     let p = panels(area);
-    let output: Option<&[f32]> = playback.map(|_| &[][..]);
-    frame.render_widget(Visual::new(levels, output, mode, mic_error), p.visual);
+    let output = playback.map(|v| v.output_levels);
+    let output_error = playback.is_some_and(|v| v.state == PlaybackState::Error);
+    frame.render_widget(
+        Visual::new(levels, output, mode, mic_error, output_error),
+        p.visual,
+    );
     frame.render_widget(Participants, p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback), p.right);
@@ -129,6 +134,18 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::widgets::Block;
 
+    fn input_levels() -> Vec<f32> {
+        (0..900)
+            .map(|i: usize| ((i * 37 + 13) % 100) as f32 / 99.0)
+            .collect()
+    }
+
+    fn output_levels() -> Vec<f32> {
+        (0..900)
+            .map(|i: usize| ((i * 53 + 29) % 100) as f32 / 99.0)
+            .collect()
+    }
+
     fn draw(
         width: u16,
         height: u16,
@@ -145,11 +162,16 @@ mod tests {
         mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
-        playback: Option<PlaybackView>,
+        playback: Option<PlaybackState>,
     ) -> Terminal<TestBackend> {
-        let levels: Vec<f32> = (0..900)
-            .map(|i: usize| ((i * 37 + 13) % 100) as f32 / 99.0)
-            .collect();
+        let levels = input_levels();
+        let output = output_levels();
+        let view = playback.map(|state| PlaybackView {
+            state,
+            output_device: "Test Speakers",
+            file_name: "song.wav",
+            output_levels: &output,
+        });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -160,19 +182,11 @@ mod tests {
                     "Test Microphone",
                     mic_error,
                     show_settings,
-                    playback,
+                    view,
                 )
             })
             .unwrap();
         terminal
-    }
-
-    fn playback_view() -> PlaybackView<'static> {
-        PlaybackView {
-            state: PlaybackState::Ready,
-            output_device: "Test Speakers",
-            file_name: "song.wav",
-        }
     }
 
     #[test]
@@ -271,7 +285,7 @@ mod tests {
                 VisualMode::Spectrum,
                 false,
                 false,
-                Some(playback_view())
+                Some(PlaybackState::Ready)
             )
             .backend()
         );
@@ -286,9 +300,136 @@ mod tests {
                 VisualMode::Spectrum,
                 false,
                 true,
-                Some(playback_view())
+                Some(PlaybackState::Ready)
             )
             .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_mic_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                true,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_output_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_both_errors_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                true,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                false,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_mic_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                true,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_output_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                false,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_both_errors_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                true,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn error_state_drives_both_title_and_controls() {
+        let terminal = draw_with(
+            100,
+            30,
+            VisualMode::Spectrum,
+            false,
+            false,
+            Some(PlaybackState::Error),
+        );
+        let rendered = format!("{}", terminal.backend());
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(
+            lines[0].contains("(output error)"),
+            "title must carry the output-error suffix"
+        );
+        assert!(
+            lines[1..].iter().any(|l| l.contains("output error")),
+            "controls must read `output error` from the same state, not `[p] play`"
         );
     }
 

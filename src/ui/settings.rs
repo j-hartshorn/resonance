@@ -59,6 +59,7 @@ mod tests {
             state: PlaybackState::Ready,
             output_device,
             file_name,
+            output_levels: &[],
         }
     }
 

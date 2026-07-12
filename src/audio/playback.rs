@@ -150,7 +150,6 @@ impl Playback {
 pub(crate) struct PlaybackHandle {
     shared: Arc<Shared>,
     visual: VisualConsumer,
-    #[allow(dead_code)]
     output_rate: u32,
     output_device: String,
     file_name: String,
@@ -192,7 +191,6 @@ impl PlaybackHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn output_rate(&self) -> u32 {
         self.output_rate
     }
@@ -205,7 +203,6 @@ impl PlaybackHandle {
         &self.file_name
     }
 
-    #[allow(dead_code)]
     pub(crate) fn drain_visual(&mut self, out: &mut [f32]) -> usize {
         self.visual.pop_slice(out)
     }
