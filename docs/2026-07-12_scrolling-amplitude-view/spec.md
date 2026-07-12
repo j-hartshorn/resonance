@@ -64,7 +64,7 @@ A `VisualMode` enum (`Spectrum` default, `Amplitude`) lives alongside the trait.
 A new `AmplitudeMeter` in `src/dsp/amplitude.rs`:
 
 - `push_samples` accumulates a running sum of squares and a sample count — O(1) memory, no buffering.
-- `tick(width)` computes `rms = sqrt(sum_sq / n)` (0.0 when no samples arrived), resets the accumulator, maps it to a display level, and appends it to a history capped at `SPECTRUM_CONTENT_CAP` entries (oldest evicted). `tick(0)` leaves the accumulator and history untouched; the next non-zero tick's slice simply spans the gap.
+- `tick(width)` computes `rms = sqrt(sum_sq / n)` (0.0 when no samples arrived), resets the accumulator, maps it to a display level, and appends it to a history capped at `VISUAL_CONTENT_CAP` entries (oldest evicted). `tick(0)` leaves the accumulator and history untouched; the next non-zero tick's slice simply spans the gap.
 - The raw mapping mirrors the spectrum's shape: `(AMPLITUDE_GAIN * rms.powf(AMPLITUDE_GAMMA)).clamp(0.0, 1.0)`. A smooth mapped-level floor then applies `((raw - AMPLITUDE_FLOOR) / (1.0 - AMPLITUDE_FLOOR)).clamp(0.0, 1.0)`, leaving quiet input blank without a discontinuous jump. All three constants live in `src/tuning.rs` and are tuned manually against real speech during implementation.
 - `tick` returns exactly `width` levels: the most recent history entries, zero-padded at the oldest end. Zero means "silence before launch", which is honest, and it puts the newest value at the right edge with no scroll logic in the widget. Widening the panel reveals retained older history up to the cap.
 
