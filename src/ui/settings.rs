@@ -22,3 +22,24 @@ impl Widget for Settings<'_> {
             .render(area, buf);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Widget;
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn long_device_label_clips_on_one_line_without_wrapping() {
+        let area = Rect::new(0, 0, 18, 5);
+        let mut buf = Buffer::empty(area);
+        Settings::new("Extremely Long Microphone Device Label").render(area, &mut buf);
+        assert!(row(&buf, 1).starts_with("│ device: "));
+        assert_eq!(row(&buf, 2), "│                │");
+    }
+}

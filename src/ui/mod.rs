@@ -1,8 +1,7 @@
-mod input_panel;
+mod controls;
 mod layout;
-mod menu;
-mod room;
+mod participants;
 mod settings;
 mod spectrum;
 
-pub use layout::{input_inner, panels, render};
+pub use layout::{panels, render, spectrum_content};
