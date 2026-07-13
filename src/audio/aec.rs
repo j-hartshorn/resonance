@@ -148,7 +148,7 @@ impl Session {
         &mut self,
         frames: &[[f32; 2]],
         attribution: Option<(&BatchMeta, usize)>,
-    ) {
+    ) -> bool {
         match attribution {
             Some((meta, offset)) if !meta.discontinuity => {
                 self.bypass = false;
@@ -158,11 +158,17 @@ impl Session {
                     len: frames.len(),
                 });
                 self.reference.extend_from_slice(frames);
-                if self.reference.len() > REFERENCE_BACKLOG_FRAMES * self.render_frame_len {
+                let faulted =
+                    self.reference.len() > REFERENCE_BACKLOG_FRAMES * self.render_frame_len;
+                if faulted {
                     self.reference_fault();
                 }
+                faulted
             }
-            _ => self.reference_fault(),
+            _ => {
+                self.reference_fault();
+                true
+            }
         }
     }
 
@@ -584,7 +590,8 @@ mod tests {
     fn a_reference_backlog_resets_and_bypasses_byte_identically() {
         let mut session = Session::playback(RATE, RATE, 2);
         let r = meta(Instant::now(), Duration::ZERO, 2000);
-        session.push_reference(&[[0.1, 0.1]; 2000], Some((&r, 0)));
+        let faulted = session.push_reference(&[[0.1, 0.1]; 2000], Some((&r, 0)));
+        assert!(faulted, "a backlog fault must be reported to the caller");
         assert_eq!(
             session.staged_reference_len(),
             0,
@@ -599,7 +606,8 @@ mod tests {
         assert_eq!(session.processed_frames(), 0);
 
         let r2 = meta(Instant::now(), Duration::ZERO, 480);
-        session.push_reference(&[[0.1, 0.1]; 480], Some((&r2, 0)));
+        let clean = session.push_reference(&[[0.1, 0.1]; 480], Some((&r2, 0)));
+        assert!(!clean, "a clean push must not report a fault");
         let c2 = meta(Instant::now(), Duration::ZERO, 480);
         session.push_capture(&capture, Some((&c2, 0)), &mut out);
         assert_eq!(
@@ -614,7 +622,11 @@ mod tests {
         let mut session = Session::playback(RATE, RATE, 2);
         let mut flagged = meta(Instant::now(), Duration::ZERO, 480);
         flagged.discontinuity = true;
-        session.push_reference(&[[0.1, 0.1]; 480], Some((&flagged, 0)));
+        let faulted = session.push_reference(&[[0.1, 0.1]; 480], Some((&flagged, 0)));
+        assert!(
+            faulted,
+            "a discontinuity fault must be reported to the caller"
+        );
         assert_eq!(session.staged_reference_len(), 0);
 
         let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
@@ -628,7 +640,8 @@ mod tests {
     #[test]
     fn orphan_reference_frames_reset_and_bypass() {
         let mut session = Session::playback(RATE, RATE, 2);
-        session.push_reference(&[[0.1, 0.1]; 100], None);
+        let faulted = session.push_reference(&[[0.1, 0.1]; 100], None);
+        assert!(faulted, "an orphan fault must be reported to the caller");
 
         let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
         let mut out = Vec::new();

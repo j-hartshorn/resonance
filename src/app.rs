@@ -271,10 +271,18 @@ impl App {
             .map(|aec| &mut aec.session);
         match session {
             Some(session) => {
+                // A fault must keep this frame's capture bypassed: a later clean
+                // chunk in the same drain would un-latch it, so stop feeding and
+                // drain the rest to discard.
+                let mut faulted = false;
                 self.reference_pairing.drain(
                     &mut playback.reference_meta,
                     &mut playback.reference,
-                    |chunk, attribution| session.push_reference(chunk, attribution),
+                    |chunk, attribution| {
+                        if !faulted {
+                            faulted = session.push_reference(chunk, attribution);
+                        }
+                    },
                 );
             }
             None => {
@@ -1778,6 +1786,40 @@ mod tests {
             app.aec.as_ref().unwrap().session.processed_frames(),
             1,
             "processing resumes on the next clean input"
+        );
+    }
+
+    #[test]
+    fn a_mid_drain_reference_fault_bypasses_that_frames_capture() {
+        let (mut app, mut mic, mut renderer, _error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 16 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+
+        // Five queued callbacks: the fourth chunk trips the backlog valve mid-drain,
+        // the fifth is clean and must not un-latch the bypass within the same frame.
+        for _ in 0..5 {
+            let mut out = [0.0f32; 512];
+            renderer.render(&mut out);
+        }
+        let capture = ramp(480);
+        push_mic(&mut mic, &capture);
+        app.frame(WIDTH);
+        assert_eq!(
+            tap.borrow().as_slice(),
+            capture.as_slice(),
+            "a mid-backlog fault must still bypass this frame's capture byte-identically"
+        );
+        assert_eq!(app.aec.as_ref().unwrap().session.processed_frames(), 0);
+
+        let mut out = [0.0f32; 512];
+        renderer.render(&mut out);
+        push_mic(&mut mic, &vec![0.1f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.aec.as_ref().unwrap().session.processed_frames(),
+            1,
+            "processing resumes on the next frame's clean reference"
         );
     }
 
