@@ -33,5 +33,5 @@ Lessons and load-bearing facts from implementing this spec (branch `tui-mic-spec
 
 ## Next rungs
 
-- Adopt seams on arrival per `docs/testing.md`: `AudioSource` trait with the file-playback rung, headless mode and the event log with theirs. Resist adding early.
+- Adopt seams on arrival per `docs/testing.md`, but not before a rung needs them. The local WAV-playback rung superseded the original plan here: instead of an `AudioSource` trait it verifies output through a hardware-free renderer seam in `audio::playback`, and general file source/sink ports are deferred to the later client-core/headless rung. Headless mode and the event log still arrive with theirs.
 - Consecutive frames overlap heavily at high FPS (window 21 ms vs 8.3 ms ticks), which is where the visual smoothness comes from - a future FPS reduction will also change the feel, not just the cost.

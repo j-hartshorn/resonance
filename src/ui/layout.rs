@@ -6,10 +6,19 @@ use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
+use crate::audio::playback::PlaybackState;
 use crate::dsp::VisualMode;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
+
+#[derive(Clone, Copy)]
+pub struct PlaybackView<'a> {
+    pub state: PlaybackState,
+    pub output_device: &'a str,
+    pub file_name: &'a str,
+    pub output_levels: &'a [f32],
+}
 
 pub struct Panels {
     pub visual: Rect,
@@ -95,28 +104,47 @@ pub fn render(
     device: &str,
     mic_error: bool,
     show_settings: bool,
+    playback: Option<PlaybackView>,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
     }
     let p = panels(area);
-    frame.render_widget(Visual::new(levels, mode, mic_error), p.visual);
+    let output = playback.map(|v| v.output_levels);
+    let output_error = playback.is_some_and(|v| v.state == PlaybackState::Error);
+    frame.render_widget(
+        Visual::new(levels, output, mode, mic_error, output_error),
+        p.visual,
+    );
     frame.render_widget(Participants, p.participants);
     if show_settings {
-        frame.render_widget(Settings::new(device, mode), p.right);
+        frame.render_widget(Settings::new(device, mode, playback), p.right);
     } else {
-        frame.render_widget(Controls, p.right);
+        frame.render_widget(Controls::new(playback.map(|v| v.state)), p.right);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{VisualMode, is_wide, panels, render, visual_content};
+    use super::{PlaybackView, VisualMode, is_wide, panels, render, visual_content};
+    use crate::audio::playback::PlaybackState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::widgets::Block;
+
+    fn input_levels() -> Vec<f32> {
+        (0..900)
+            .map(|i: usize| ((i * 37 + 13) % 100) as f32 / 99.0)
+            .collect()
+    }
+
+    fn output_levels() -> Vec<f32> {
+        (0..900)
+            .map(|i: usize| ((i * 53 + 29) % 100) as f32 / 99.0)
+            .collect()
+    }
 
     fn draw(
         width: u16,
@@ -125,9 +153,25 @@ mod tests {
         mic_error: bool,
         show_settings: bool,
     ) -> Terminal<TestBackend> {
-        let levels: Vec<f32> = (0..900)
-            .map(|i: usize| ((i * 37 + 13) % 100) as f32 / 99.0)
-            .collect();
+        draw_with(width, height, mode, mic_error, show_settings, None)
+    }
+
+    fn draw_with(
+        width: u16,
+        height: u16,
+        mode: VisualMode,
+        mic_error: bool,
+        show_settings: bool,
+        playback: Option<PlaybackState>,
+    ) -> Terminal<TestBackend> {
+        let levels = input_levels();
+        let output = output_levels();
+        let view = playback.map(|state| PlaybackView {
+            state,
+            output_device: "Test Speakers",
+            file_name: "song.wav",
+            output_levels: &output,
+        });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -138,6 +182,7 @@ mod tests {
                     "Test Microphone",
                     mic_error,
                     show_settings,
+                    view,
                 )
             })
             .unwrap();
@@ -229,6 +274,163 @@ mod tests {
     #[test]
     fn wide_amplitude_mic_error_layout() {
         insta::assert_snapshot!(draw(100, 30, VisualMode::Amplitude, true, true).backend());
+    }
+
+    #[test]
+    fn wide_playback_controls_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_settings_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                true,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_mic_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                true,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_output_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_playback_both_errors_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                100,
+                30,
+                VisualMode::Spectrum,
+                true,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                false,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_mic_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                true,
+                false,
+                Some(PlaybackState::Ready)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_output_error_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                false,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn stacked_playback_amplitude_both_errors_layout() {
+        insta::assert_snapshot!(
+            draw_with(
+                81,
+                54,
+                VisualMode::Amplitude,
+                true,
+                false,
+                Some(PlaybackState::Error)
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn error_state_drives_both_title_and_controls() {
+        let terminal = draw_with(
+            100,
+            30,
+            VisualMode::Spectrum,
+            false,
+            false,
+            Some(PlaybackState::Error),
+        );
+        let rendered = format!("{}", terminal.backend());
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(
+            lines[0].contains("(output error)"),
+            "title must carry the output-error suffix"
+        );
+        assert!(
+            lines[1..].iter().any(|l| l.contains("output error")),
+            "controls must read `output error` from the same state, not `[p] play`"
+        );
     }
 
     #[test]
