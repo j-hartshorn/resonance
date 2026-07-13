@@ -1,17 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Producer, Split};
 
+use super::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
 use super::clip::{ClipError, PreparedClip};
 use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 
 type VisualProducer = ringbuf::HeapProd<f32>;
 type VisualConsumer = ringbuf::HeapCons<f32>;
+pub(crate) type ReferenceConsumer = ringbuf::HeapCons<[f32; 2]>;
 
 #[derive(Debug)]
 pub(crate) enum PlaybackError {
@@ -86,9 +89,12 @@ impl State {
     }
 }
 
+const LATENCY_UNSET: u64 = u64::MAX;
+
 struct Shared {
     state: AtomicU8,
     failed: AtomicBool,
+    latency_ns: AtomicU64,
 }
 
 impl Shared {
@@ -96,8 +102,25 @@ impl Shared {
         Shared {
             state: AtomicU8::new(State::Ready.as_u8()),
             failed: AtomicBool::new(false),
+            latency_ns: AtomicU64::new(LATENCY_UNSET),
         }
     }
+
+    fn publish_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(LATENCY_UNSET - 1);
+        self.latency_ns.store(nanos, Ordering::Release);
+    }
+
+    fn latency(&self) -> Option<Duration> {
+        match self.latency_ns.load(Ordering::Acquire) {
+            LATENCY_UNSET => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
+    }
+}
+
+fn device_latency(timestamp: cpal::OutputStreamTimestamp) -> Duration {
+    timestamp.playback.duration_since(timestamp.callback)
 }
 
 pub(crate) struct Playback {
@@ -131,7 +154,17 @@ impl Playback {
 
         let shared = Arc::new(Shared::new());
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(output_rate)).split();
-        let renderer = Renderer::new(clip, device_channels, shared.clone(), producer);
+        let (reference_producer, reference) =
+            HeapRb::<[f32; 2]>::new(ring_capacity(output_rate)).split();
+        let (reference_meta_producer, reference_meta) =
+            HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+        let renderer = Renderer::new(
+            clip,
+            device_channels,
+            shared.clone(),
+            producer,
+            Feed::new(reference_producer, reference_meta_producer),
+        );
 
         let stream = build_stream(&device, config, format, renderer, shared.clone())?;
         stream.play().map_err(PlaybackError::PlayStream)?;
@@ -139,6 +172,9 @@ impl Playback {
         let handle = PlaybackHandle {
             shared,
             visual: consumer,
+            reference,
+            reference_meta,
+            reference_channels: device_channels.min(2),
             output_rate,
             output_device,
             file_name: basename(path),
@@ -150,6 +186,9 @@ impl Playback {
 pub(crate) struct PlaybackHandle {
     shared: Arc<Shared>,
     visual: VisualConsumer,
+    pub(crate) reference: ReferenceConsumer,
+    pub(crate) reference_meta: MetaConsumer,
+    reference_channels: usize,
     output_rate: u32,
     output_device: String,
     file_name: String,
@@ -207,9 +246,22 @@ impl PlaybackHandle {
         self.visual.pop_slice(out)
     }
 
+    pub(crate) fn output_latency(&self) -> Option<Duration> {
+        self.shared.latency()
+    }
+
+    pub(crate) fn reference_channels(&self) -> usize {
+        self.reference_channels
+    }
+
     #[cfg(test)]
     pub(crate) fn fail(&self) {
         self.shared.failed.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_output_latency(&self, latency: Duration) {
+        self.shared.publish_latency(latency);
     }
 }
 
@@ -221,6 +273,7 @@ pub(crate) struct Renderer {
     playhead: usize,
     shared: Arc<Shared>,
     tap: VisualProducer,
+    reference: Feed<[f32; 2]>,
 }
 
 impl Renderer {
@@ -229,6 +282,7 @@ impl Renderer {
         device_channels: usize,
         shared: Arc<Shared>,
         tap: VisualProducer,
+        reference: Feed<[f32; 2]>,
     ) -> Renderer {
         let file_channels = clip.channels() as usize;
         let frames = clip.frames();
@@ -240,55 +294,82 @@ impl Renderer {
             playhead: 0,
             shared,
             tap,
+            reference,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn render<T>(&mut self, output: &mut [T])
     where
         T: SizedSample + FromSample<f32>,
     {
-        if self.shared.failed.load(Ordering::Acquire) {
-            self.fill_silence(output);
-            return;
-        }
-        let mut state = State::from_u8(self.shared.state.load(Ordering::Acquire));
-        if state == State::StartRequested {
-            self.playhead = 0;
-            state = State::Playing;
-            self.shared
-                .state
-                .store(State::Playing.as_u8(), Ordering::Release);
-        }
-        if state != State::Playing {
-            self.fill_silence(output);
-            return;
-        }
+        self.render_at(output, Instant::now(), Duration::ZERO);
+    }
+
+    pub(crate) fn render_at<T>(&mut self, output: &mut [T], instant: Instant, latency: Duration)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let (offered, admitted) = if self.shared.failed.load(Ordering::Acquire) {
+            self.fill_silence(output)
+        } else {
+            let mut state = State::from_u8(self.shared.state.load(Ordering::Acquire));
+            if state == State::StartRequested {
+                self.playhead = 0;
+                state = State::Playing;
+                self.shared
+                    .state
+                    .store(State::Playing.as_u8(), Ordering::Release);
+            }
+            if state == State::Playing {
+                self.render_playing(output)
+            } else {
+                self.fill_silence(output)
+            }
+        };
+        self.reference.commit(offered, admitted, instant, latency);
+    }
+
+    fn render_playing<T>(&mut self, output: &mut [T]) -> (usize, usize)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
         let file_channels = self.file_channels;
         let device_channels = self.device_channels;
         let frames = self.frames;
+        let mut offered = 0;
+        let mut admitted = 0;
         for frame in output.chunks_mut(device_channels) {
-            if self.playhead < frames {
+            let (pair, mono) = if self.playhead < frames {
                 let base = self.playhead * file_channels;
-                let mono = write_frame(frame, &self.samples, base, file_channels, device_channels);
-                let _ = self.tap.try_push(mono);
                 self.playhead += 1;
+                write_frame(frame, &self.samples, base, file_channels, device_channels)
             } else {
                 write_silence(frame);
-                let _ = self.tap.try_push(0.0);
-            }
+                ([0.0, 0.0], 0.0)
+            };
+            let _ = self.tap.try_push(mono);
+            offered += 1;
+            admitted += usize::from(self.reference.samples.try_push(pair).is_ok());
         }
         if self.playhead >= frames {
             self.shared
                 .state
                 .store(State::Ended.as_u8(), Ordering::Release);
         }
+        (offered, admitted)
     }
 
-    fn fill_silence<T: Sample>(&mut self, output: &mut [T]) {
+    fn fill_silence<T: Sample>(&mut self, output: &mut [T]) -> (usize, usize) {
+        let mut offered = 0;
+        let mut admitted = 0;
         for frame in output.chunks_mut(self.device_channels) {
             write_silence(frame);
             let _ = self.tap.try_push(0.0);
+            offered += 1;
+            admitted += usize::from(self.reference.samples.try_push([0.0, 0.0]).is_ok());
         }
+        (offered, admitted)
     }
 }
 
@@ -298,7 +379,7 @@ fn write_frame<T>(
     base: usize,
     file_channels: usize,
     device_channels: usize,
-) -> f32
+) -> ([f32; 2], f32)
 where
     T: Sample + FromSample<f32>,
 {
@@ -307,21 +388,27 @@ where
         for slot in frame.iter_mut() {
             *slot = T::from_sample(sample);
         }
-        sample
+        let pair = if device_channels == 1 {
+            [sample, 0.0]
+        } else {
+            [sample, sample]
+        };
+        (pair, sample)
     } else {
         let left = samples[base];
         let right = samples[base + 1];
         let mono = 0.5 * (left + right);
         if device_channels == 1 {
             frame[0] = T::from_sample(mono);
+            ([mono, 0.0], mono)
         } else {
             frame[0] = T::from_sample(left);
             frame[1] = T::from_sample(right);
             for slot in frame[2..].iter_mut() {
                 *slot = T::EQUILIBRIUM;
             }
+            ([left, right], mono)
         }
-        mono
     }
 }
 
@@ -343,12 +430,12 @@ fn build_stream(
     config: cpal::StreamConfig,
     format: SampleFormat,
     renderer: Renderer,
-    error: Arc<Shared>,
+    shared: Arc<Shared>,
 ) -> Result<Stream, PlaybackError> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, renderer, error),
-        SampleFormat::I16 => build_typed::<i16>(device, config, renderer, error),
-        SampleFormat::U16 => build_typed::<u16>(device, config, renderer, error),
+        SampleFormat::F32 => build_typed::<f32>(device, config, renderer, shared),
+        SampleFormat::I16 => build_typed::<i16>(device, config, renderer, shared),
+        SampleFormat::U16 => build_typed::<u16>(device, config, renderer, shared),
         other => Err(PlaybackError::UnsupportedFormat(other)),
     }
 }
@@ -357,16 +444,19 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut renderer: Renderer,
-    error: Arc<Shared>,
+    shared: Arc<Shared>,
 ) -> Result<Stream, PlaybackError>
 where
     T: SizedSample + FromSample<f32>,
 {
+    let error = shared.clone();
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                renderer.render(data);
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let latency = device_latency(info.timestamp());
+                shared.publish_latency(latency);
+                renderer.render_at(data, Instant::now(), latency);
             },
             move |_err| {
                 error.failed.store(true, Ordering::Release);
@@ -387,17 +477,22 @@ fn basename(path: &Path) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn test_playback(
     samples: Vec<f32>,
     file_channels: usize,
     device_channels: usize,
     output_rate: u32,
     visual_capacity: usize,
+    reference_capacity: usize,
     output_device: &str,
     file_name: &str,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
+    let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
+    let (reference_meta_producer, reference_meta) =
+        HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let frames = samples.len() / file_channels;
     let renderer = Renderer {
         samples,
@@ -407,10 +502,14 @@ pub(crate) fn test_playback(
         playhead: 0,
         shared: shared.clone(),
         tap: producer,
+        reference: Feed::new(reference_producer, reference_meta_producer),
     };
     let handle = PlaybackHandle {
         shared,
         visual: consumer,
+        reference,
+        reference_meta,
+        reference_channels: device_channels.min(2),
         output_rate,
         output_device: output_device.to_string(),
         file_name: file_name.to_string(),
@@ -426,8 +525,10 @@ mod tests {
     };
     use crate::audio::clip::ClipError;
     use cpal::SampleFormat;
+    use ringbuf::traits::Consumer;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn harness(
         samples: Vec<f32>,
@@ -435,15 +536,136 @@ mod tests {
         device_channels: usize,
         visual_capacity: usize,
     ) -> (PlaybackHandle, Renderer) {
+        harness_with_reference(
+            samples,
+            file_channels,
+            device_channels,
+            visual_capacity,
+            4096,
+        )
+    }
+
+    fn harness_with_reference(
+        samples: Vec<f32>,
+        file_channels: usize,
+        device_channels: usize,
+        visual_capacity: usize,
+        reference_capacity: usize,
+    ) -> (PlaybackHandle, Renderer) {
         test_playback(
             samples,
             file_channels,
             device_channels,
             48_000,
             visual_capacity,
+            reference_capacity,
             "test output",
             "test.wav",
         )
+    }
+
+    fn drain_reference(handle: &mut PlaybackHandle) -> Vec<[f32; 2]> {
+        let mut out = Vec::new();
+        while let Some(frame) = handle.reference.try_pop() {
+            out.push(frame);
+        }
+        out
+    }
+
+    #[test]
+    fn mono_file_on_a_stereo_device_taps_duplicated_reference() {
+        let (mut handle, mut renderer) = harness(vec![0.5f32, -0.25], 1, 2, 4096);
+        handle.request_play();
+        let mut out = [0.0f32; 4];
+        renderer.render(&mut out);
+        assert_eq!(
+            drain_reference(&mut handle),
+            vec![[0.5, 0.5], [-0.25, -0.25]]
+        );
+        assert_eq!(handle.reference_channels(), 2);
+    }
+
+    #[test]
+    fn stereo_file_taps_left_and_right_as_rendered() {
+        let (mut handle, mut renderer) = harness(vec![0.5f32, -0.5, 0.25, 0.75], 2, 2, 4096);
+        handle.request_play();
+        let mut out = [0.0f32; 4];
+        renderer.render(&mut out);
+        assert_eq!(
+            drain_reference(&mut handle),
+            vec![[0.5, -0.5], [0.25, 0.75]]
+        );
+    }
+
+    #[test]
+    fn stereo_file_on_a_mono_device_taps_the_average_with_one_channel() {
+        let (mut handle, mut renderer) = harness(vec![0.6f32, 0.2], 2, 1, 4096);
+        handle.request_play();
+        let mut out = [0.0f32; 1];
+        renderer.render(&mut out);
+        let reference = drain_reference(&mut handle);
+        assert_eq!(reference.len(), 1);
+        assert!((reference[0][0] - 0.4).abs() < 1e-6);
+        assert_eq!(reference[0][1], 0.0);
+        assert_eq!(handle.reference_channels(), 1);
+    }
+
+    #[test]
+    fn idle_and_eof_silence_tap_zero_reference() {
+        let (mut handle, mut renderer) = harness(vec![0.5f32], 1, 1, 4096);
+        let mut idle = [0.0f32; 2];
+        renderer.render(&mut idle);
+        assert_eq!(drain_reference(&mut handle), vec![[0.0, 0.0], [0.0, 0.0]]);
+
+        handle.request_play();
+        let mut ended = [0.0f32; 3];
+        renderer.render(&mut ended);
+        assert_eq!(
+            drain_reference(&mut handle),
+            vec![[0.5, 0.0], [0.0, 0.0], [0.0, 0.0]],
+            "the EOF pad taps the zeros the device renders"
+        );
+    }
+
+    #[test]
+    fn full_reference_ring_marks_discontinuity_without_touching_audio() {
+        let samples: Vec<f32> = (0..8).map(|i| (i as f32 + 1.0) / 16.0).collect();
+        let (mut handle, mut renderer) = harness_with_reference(samples.clone(), 1, 1, 4096, 2);
+        handle.request_play();
+        let mut out = [0.0f32; 4];
+        renderer.render(&mut out);
+        assert_eq!(out.to_vec(), samples[..4].to_vec(), "audio is unaffected");
+
+        let first = handle.reference_meta.try_pop().unwrap();
+        assert_eq!(first.admitted, 2, "a full ring admits fewer than offered");
+        assert!(!first.discontinuity);
+
+        assert_eq!(drain_reference(&mut handle).len(), 2);
+        let mut next = [0.0f32; 2];
+        renderer.render(&mut next);
+        assert_eq!(next.to_vec(), samples[4..6].to_vec());
+        let second = handle.reference_meta.try_pop().unwrap();
+        assert!(second.discontinuity, "the loss lands on the next entry");
+    }
+
+    #[test]
+    fn reference_metadata_carries_device_latency_and_totals() {
+        let (mut handle, mut renderer) = harness(vec![0.1f32; 8], 1, 1, 4096);
+        handle.request_play();
+        let instant = std::time::Instant::now();
+        let mut out = [0.0f32; 3];
+        renderer.render_at(&mut out, instant, Duration::from_millis(12));
+        let first = handle.reference_meta.try_pop().unwrap();
+        assert_eq!(first.instant, instant);
+        assert_eq!(first.device_latency, Duration::from_millis(12));
+        assert_eq!(first.admitted, 3);
+        assert_eq!(first.start_total, 0);
+
+        let mut more = [0.0f32; 2];
+        renderer.render_at(&mut more, std::time::Instant::now(), Duration::ZERO);
+        let second = handle.reference_meta.try_pop().unwrap();
+        assert_eq!(second.start_total, 3);
+        assert_eq!(second.admitted, 2);
     }
 
     fn drain(handle: &mut PlaybackHandle) -> Vec<f32> {
@@ -457,6 +679,42 @@ mod tests {
             out.extend_from_slice(&buf[..n]);
         }
         out
+    }
+
+    fn output_timestamp(callback_ms: u64, playback_ms: u64) -> cpal::OutputStreamTimestamp {
+        cpal::OutputStreamTimestamp {
+            callback: cpal::StreamInstant::from_millis(callback_ms),
+            playback: cpal::StreamInstant::from_millis(playback_ms),
+        }
+    }
+
+    #[test]
+    fn device_latency_is_playback_minus_callback() {
+        assert_eq!(
+            super::device_latency(output_timestamp(10, 22)),
+            Duration::from_millis(12)
+        );
+    }
+
+    #[test]
+    fn device_latency_saturates_when_playback_precedes_callback() {
+        assert_eq!(
+            super::device_latency(output_timestamp(22, 10)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn output_latency_is_none_until_first_publish() {
+        let (handle, _renderer) = harness(vec![0.0], 1, 1, 4096);
+        assert_eq!(handle.output_latency(), None);
+    }
+
+    #[test]
+    fn output_latency_returns_the_published_duration() {
+        let (handle, _renderer) = harness(vec![0.0], 1, 1, 4096);
+        handle.publish_output_latency(Duration::from_millis(12));
+        assert_eq!(handle.output_latency(), Some(Duration::from_millis(12)));
     }
 
     #[test]

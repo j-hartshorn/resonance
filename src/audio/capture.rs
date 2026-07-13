@@ -1,14 +1,19 @@
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, Stream};
 use ringbuf::HeapRb;
-use ringbuf::traits::{Producer, Split};
+use ringbuf::traits::Split;
 
+use crate::audio::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
 use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 
 pub type RingConsumer = ringbuf::HeapCons<f32>;
-type RingProducer = ringbuf::HeapProd<f32>;
+
+fn device_latency(timestamp: cpal::InputStreamTimestamp) -> Duration {
+    timestamp.callback.duration_since(timestamp.capture)
+}
 
 #[derive(Debug)]
 pub enum CaptureError {
@@ -50,6 +55,7 @@ impl CaptureError {
 pub struct Capture {
     pub stream: Stream,
     pub consumer: RingConsumer,
+    pub meta: MetaConsumer,
     pub device_name: String,
     pub sample_rate: u32,
     pub error: Arc<OnceLock<String>>,
@@ -75,6 +81,8 @@ impl Capture {
         let config = supported.config();
 
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(sample_rate)).split();
+        let (meta_producer, meta) = HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+        let feed: Feed<f32> = Feed::new(producer, meta_producer);
         let error = Arc::new(OnceLock::new());
 
         let stream = build_stream(
@@ -82,7 +90,7 @@ impl Capture {
             config,
             sample_format,
             channels,
-            producer,
+            feed,
             error.clone(),
         )?;
         stream.play().map_err(CaptureError::PlayStream)?;
@@ -90,6 +98,7 @@ impl Capture {
         Ok(Capture {
             stream,
             consumer,
+            meta,
             device_name,
             sample_rate,
             error,
@@ -106,13 +115,13 @@ fn build_stream(
     config: cpal::StreamConfig,
     format: SampleFormat,
     channels: usize,
-    producer: RingProducer,
+    feed: Feed<f32>,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, channels, producer, error),
-        SampleFormat::I16 => build_typed::<i16>(device, config, channels, producer, error),
-        SampleFormat::U16 => build_typed::<u16>(device, config, channels, producer, error),
+        SampleFormat::F32 => build_typed::<f32>(device, config, channels, feed, error),
+        SampleFormat::I16 => build_typed::<i16>(device, config, channels, feed, error),
+        SampleFormat::U16 => build_typed::<u16>(device, config, channels, feed, error),
         other => Err(CaptureError::UnsupportedFormat(other)),
     }
 }
@@ -121,7 +130,7 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    mut producer: RingProducer,
+    mut feed: Feed<f32>,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError>
 where
@@ -131,8 +140,13 @@ where
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
-                producer.push_iter(first_channel(data, channels).map(|s| f32::from_sample(s)));
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let latency = device_latency(info.timestamp());
+                feed.push(
+                    first_channel(data, channels).map(|s| f32::from_sample(s)),
+                    Instant::now(),
+                    latency,
+                );
             },
             move |err| {
                 let _ = error.set(err.to_string());
@@ -142,16 +156,36 @@ where
         .map_err(CaptureError::BuildStream)
 }
 
-fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl Iterator<Item = T> + '_ {
+fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl ExactSizeIterator<Item = T> + '_ {
     frame.iter().step_by(channels).copied()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureError, first_channel, ring_capacity};
-    use cpal::{Sample, SampleFormat};
+    use super::{CaptureError, device_latency, first_channel, ring_capacity};
+    use cpal::{InputCallbackInfo, InputStreamTimestamp, Sample, SampleFormat, StreamInstant};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Consumer, Producer, Split};
+    use std::time::Duration;
+
+    fn input_timestamp(capture_ms: u64, callback_ms: u64) -> InputStreamTimestamp {
+        InputStreamTimestamp {
+            callback: StreamInstant::from_millis(callback_ms),
+            capture: StreamInstant::from_millis(capture_ms),
+        }
+    }
+
+    #[test]
+    fn device_latency_is_callback_minus_capture() {
+        let info = InputCallbackInfo::new(input_timestamp(10, 22));
+        assert_eq!(device_latency(info.timestamp()), Duration::from_millis(12));
+    }
+
+    #[test]
+    fn device_latency_saturates_when_capture_is_later() {
+        let info = InputCallbackInfo::new(input_timestamp(22, 10));
+        assert_eq!(device_latency(info.timestamp()), Duration::ZERO);
+    }
 
     #[test]
     fn first_channel_of_mono_keeps_every_sample() {
