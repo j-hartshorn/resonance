@@ -67,29 +67,57 @@ struct Staged {
     len: usize,
 }
 
+const REFERENCE_BACKLOG_FRAMES: usize = 4;
+
 pub struct Session {
     processor: Processor,
     capture_rate: u32,
+    render_rate: u32,
+    render_channels: u16,
     capture_frame_len: usize,
+    render_frame_len: usize,
     staging: Vec<f32>,
     records: VecDeque<Staged>,
-    silence: Vec<f32>,
+    reference: Vec<[f32; 2]>,
+    reference_records: VecDeque<Staged>,
+    bypass: bool,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
     #[cfg(test)]
     last_delay: Option<Duration>,
+    #[cfg(test)]
+    processed_frames: usize,
 }
 
 impl Session {
     pub fn silence(capture_rate: u32) -> Session {
-        let capture_frame_len = capture_rate as usize / 100;
+        Session::new(capture_rate, capture_rate, 1)
+    }
+
+    pub fn playback(capture_rate: u32, render_rate: u32, render_channels: u16) -> Session {
+        Session::new(capture_rate, render_rate, render_channels)
+    }
+
+    fn new(capture_rate: u32, render_rate: u32, render_channels: u16) -> Session {
+        let render_frame_len = render_rate as usize / 100;
         Session {
-            processor: Processor::new(capture_rate, capture_rate, 1),
+            processor: Processor::new(capture_rate, render_rate, render_channels),
             capture_rate,
-            capture_frame_len,
+            render_rate,
+            render_channels,
+            capture_frame_len: capture_rate as usize / 100,
+            render_frame_len,
             staging: Vec::new(),
             records: VecDeque::new(),
-            silence: vec![0.0; capture_frame_len],
+            reference: Vec::new(),
+            reference_records: VecDeque::new(),
+            bypass: false,
+            scratch_left: vec![0.0; render_frame_len],
+            scratch_right: vec![0.0; render_frame_len],
             #[cfg(test)]
             last_delay: None,
+            #[cfg(test)]
+            processed_frames: 0,
         }
     }
 
@@ -116,18 +144,53 @@ impl Session {
         }
     }
 
+    pub fn push_reference(
+        &mut self,
+        frames: &[[f32; 2]],
+        attribution: Option<(&BatchMeta, usize)>,
+    ) {
+        match attribution {
+            Some((meta, offset)) if !meta.discontinuity => {
+                self.bypass = false;
+                self.reference_records.push_back(Staged {
+                    meta: *meta,
+                    offset,
+                    len: frames.len(),
+                });
+                self.reference.extend_from_slice(frames);
+                if self.reference.len() > REFERENCE_BACKLOG_FRAMES * self.render_frame_len {
+                    self.reference_fault();
+                }
+            }
+            _ => self.reference_fault(),
+        }
+    }
+
+    fn reference_fault(&mut self) {
+        self.reset();
+        self.reference.clear();
+        self.reference_records.clear();
+        self.bypass = true;
+    }
+
     fn process_ready(&mut self, out: &mut Vec<f32>) {
         let n = self.capture_frame_len;
         while self.staging.len() >= n {
-            let silence = std::mem::take(&mut self.silence);
-            self.processor.feed_render(&[&silence]);
-            self.silence = silence;
-
-            let delay = self.capture_delay();
+            if self.bypass {
+                out.extend_from_slice(&self.staging[..n]);
+                self.consume(n);
+                continue;
+            }
+            let now = Instant::now();
+            let render_term = self.feed_reference_frame(now);
+            let capture_term = self.capture_delay(now);
+            let delay_ns = render_term + capture_term.as_nanos() as i128;
+            let delay = Duration::from_nanos(delay_ns.max(0) as u64);
             self.processor.set_stream_delay(delay);
             #[cfg(test)]
             {
                 self.last_delay = Some(delay);
+                self.processed_frames += 1;
             }
 
             let start = out.len();
@@ -138,30 +201,52 @@ impl Session {
         }
     }
 
-    fn capture_delay(&self) -> Duration {
+    fn feed_reference_frame(&mut self, now: Instant) -> i128 {
+        let n = self.render_frame_len;
+        let available = self.reference.len().min(n);
+        let render_term = if available == 0 {
+            0
+        } else {
+            let front = self
+                .reference_records
+                .front()
+                .expect("records cover the reference staging");
+            let first_sample = front.meta.instant + sample_offset(front.offset, self.render_rate);
+            let age_ns = signed_since(now, first_sample);
+            front.meta.device_latency.as_nanos() as i128 - age_ns
+        };
+        for i in 0..available {
+            self.scratch_left[i] = self.reference[i][0];
+            self.scratch_right[i] = self.reference[i][1];
+        }
+        self.scratch_left[available..n].fill(0.0);
+        self.scratch_right[available..n].fill(0.0);
+        if available > 0 {
+            self.reference.drain(..available);
+            consume_records(&mut self.reference_records, available);
+        }
+        if self.render_channels > 1 {
+            self.processor
+                .feed_render(&[&self.scratch_left, &self.scratch_right]);
+        } else {
+            self.processor.feed_render(&[&self.scratch_left]);
+        }
+        render_term
+    }
+
+    fn capture_delay(&self, now: Instant) -> Duration {
         let front = self.records.front().expect("a full frame has a record");
         let first_sample = front.meta.instant + sample_offset(front.offset, self.capture_rate);
-        front.meta.device_latency + first_sample.elapsed()
+        front.meta.device_latency + now.saturating_duration_since(first_sample)
     }
 
     fn consume(&mut self, n: usize) {
         self.staging.drain(..n);
-        let mut remaining = n;
-        while remaining > 0 {
-            let front = self.records.front_mut().expect("records cover staging");
-            if front.len <= remaining {
-                remaining -= front.len;
-                self.records.pop_front();
-            } else {
-                front.len -= remaining;
-                front.offset += remaining;
-                remaining = 0;
-            }
-        }
+        consume_records(&mut self.records, n);
     }
 
     fn reset(&mut self) {
-        self.processor = Processor::new(self.capture_rate, self.capture_rate, 1);
+        self.processor = Processor::new(self.capture_rate, self.render_rate, self.render_channels);
         self.staging.clear();
         self.records.clear();
     }
@@ -170,10 +255,41 @@ impl Session {
     pub fn last_delay(&self) -> Option<Duration> {
         self.last_delay
     }
+
+    #[cfg(test)]
+    pub fn processed_frames(&self) -> usize {
+        self.processed_frames
+    }
+
+    #[cfg(test)]
+    pub fn staged_reference_len(&self) -> usize {
+        self.reference.len()
+    }
+}
+
+fn consume_records(records: &mut VecDeque<Staged>, mut n: usize) {
+    while n > 0 {
+        let front = records.front_mut().expect("records cover staging");
+        if front.len <= n {
+            n -= front.len;
+            records.pop_front();
+        } else {
+            front.len -= n;
+            front.offset += n;
+            n = 0;
+        }
+    }
 }
 
 fn sample_offset(samples: usize, rate: u32) -> Duration {
     Duration::from_nanos(samples as u64 * 1_000_000_000 / rate as u64)
+}
+
+fn signed_since(now: Instant, earlier: Instant) -> i128 {
+    match now.checked_duration_since(earlier) {
+        Some(age) => age.as_nanos() as i128,
+        None => -(earlier.duration_since(now).as_nanos() as i128),
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +498,226 @@ mod tests {
             session.last_delay(),
             Some(d),
             "a not-yet-elapsed timestamp contributes zero age, not underflow"
+        );
+    }
+
+    #[test]
+    fn one_render_frame_is_consumed_per_capture_frame() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let entry = meta(Instant::now(), Duration::ZERO, 960);
+        session.push_reference(&[[0.1, -0.1]; 960], Some((&entry, 0)));
+        assert_eq!(session.staged_reference_len(), 960);
+
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let c = meta(Instant::now(), Duration::ZERO, 480);
+            session.push_capture(&[0.0; 480], Some((&c, 0)), &mut out);
+        }
+        assert_eq!(session.staged_reference_len(), 0);
+        assert_eq!(out.len(), 1440, "a shortfall frame still processes");
+        assert_eq!(session.processed_frames(), 3);
+    }
+
+    #[test]
+    fn a_synthetic_start_contributes_a_zero_render_term() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let mut out = Vec::new();
+        let t_c = Instant::now() + Duration::from_millis(50);
+        let d_c = Duration::from_millis(7);
+        let c = meta(t_c, d_c, 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        assert_eq!(
+            session.last_delay(),
+            Some(d_c),
+            "with no staged reference the render term must be zero"
+        );
+    }
+
+    #[test]
+    fn the_combined_delay_sums_both_terms_deterministically() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let t_r = Instant::now();
+        let t_c = t_r - Duration::from_millis(10);
+        let r = meta(t_r, Duration::from_millis(50), 480);
+        session.push_reference(&[[0.1, 0.1]; 480], Some((&r, 0)));
+
+        let mut out = Vec::new();
+        let c = meta(t_c, Duration::from_millis(10), 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        // d_r − (now − t_r) + d_c + (now − t_c) = 50 + 10 + 10 ms, time-independent.
+        assert_eq!(session.last_delay(), Some(Duration::from_millis(70)));
+    }
+
+    #[test]
+    fn a_render_frame_split_across_batches_uses_the_older_offset_adjusted_meta() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let t_a = Instant::now() - Duration::from_millis(20);
+        let a = meta(t_a, Duration::from_millis(50), 340);
+        // Offset 240 into batch A: the first staged sample is 5 ms younger than t_a.
+        session.push_reference(&[[0.1, 0.1]; 100], Some((&a, 240)));
+        let b = meta(Instant::now(), Duration::from_millis(99), 380);
+        session.push_reference(&[[0.2, 0.2]; 380], Some((&b, 0)));
+
+        let mut out = Vec::new();
+        let c = meta(t_a, Duration::from_millis(10), 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        // d_r − (now − (t_a + 5 ms)) + d_c + (now − t_a) = 50 + 10 + 5 ms.
+        assert_eq!(session.last_delay(), Some(Duration::from_millis(65)));
+    }
+
+    #[test]
+    fn a_negative_render_term_floors_the_sum_at_zero() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let t_r = Instant::now() - Duration::from_millis(100);
+        let r = meta(t_r, Duration::from_millis(1), 480);
+        session.push_reference(&[[0.1, 0.1]; 480], Some((&r, 0)));
+
+        let mut out = Vec::new();
+        let t_c = Instant::now() + Duration::from_millis(50);
+        let c = meta(t_c, Duration::from_millis(2), 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        // Render term ≈ 1 − 100 ms; capture term 2 ms; the sum floors at zero.
+        assert_eq!(session.last_delay(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_reference_backlog_resets_and_bypasses_byte_identically() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let r = meta(Instant::now(), Duration::ZERO, 2000);
+        session.push_reference(&[[0.1, 0.1]; 2000], Some((&r, 0)));
+        assert_eq!(
+            session.staged_reference_len(),
+            0,
+            "a backlog beyond four render frames clears the staging"
+        );
+
+        let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
+        let mut out = Vec::new();
+        let c = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&capture, Some((&c, 0)), &mut out);
+        assert_eq!(out, capture, "the fault bypasses capture byte-identically");
+        assert_eq!(session.processed_frames(), 0);
+
+        let r2 = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_reference(&[[0.1, 0.1]; 480], Some((&r2, 0)));
+        let c2 = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&capture, Some((&c2, 0)), &mut out);
+        assert_eq!(
+            session.processed_frames(),
+            1,
+            "processing resumes after clean reference arrives"
+        );
+    }
+
+    #[test]
+    fn a_reference_discontinuity_resets_and_bypasses_byte_identically() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let mut flagged = meta(Instant::now(), Duration::ZERO, 480);
+        flagged.discontinuity = true;
+        session.push_reference(&[[0.1, 0.1]; 480], Some((&flagged, 0)));
+        assert_eq!(session.staged_reference_len(), 0);
+
+        let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
+        let mut out = Vec::new();
+        let c = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&capture, Some((&c, 0)), &mut out);
+        assert_eq!(out, capture);
+        assert_eq!(session.processed_frames(), 0);
+    }
+
+    #[test]
+    fn orphan_reference_frames_reset_and_bypass() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        session.push_reference(&[[0.1, 0.1]; 100], None);
+
+        let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
+        let mut out = Vec::new();
+        let c = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&capture, Some((&c, 0)), &mut out);
+        assert_eq!(out, capture);
+        assert_eq!(session.processed_frames(), 0);
+    }
+
+    #[test]
+    fn unequal_rates_frame_at_each_sides_own_rate() {
+        let mut session = Session::playback(48_000, 44_100, 2);
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            let r = meta(Instant::now(), Duration::ZERO, 441);
+            session.push_reference(&[[0.1, 0.1]; 100], Some((&r, 0)));
+            session.push_reference(&[[0.1, 0.1]; 341], Some((&r, 100)));
+            let c = meta(Instant::now(), Duration::ZERO, 480);
+            session.push_capture(&[0.1; 33], Some((&c, 0)), &mut out);
+            session.push_capture(&[0.1; 447], Some((&c, 33)), &mut out);
+        }
+        assert_eq!(
+            out.len(),
+            4800,
+            "each paired frame consumes 480 capture samples"
+        );
+        assert_eq!(
+            session.staged_reference_len(),
+            0,
+            "each paired frame consumes 441 reference frames"
+        );
+        assert_eq!(session.processed_frames(), 10);
+    }
+
+    fn run_cancellation(session: &mut Session, frames: usize) -> (f64, f64) {
+        let left = noise(frames * FRAME);
+        let capture = delayed_echo(&left);
+        let mut out_energy = 0.0;
+        let mut capture_energy = 0.0;
+        for i in 0..frames {
+            let reference: Vec<[f32; 2]> = left[i * FRAME..(i + 1) * FRAME]
+                .iter()
+                .map(|&l| [l, -l])
+                .collect();
+            let now = Instant::now();
+            let r = meta(now, Duration::from_millis(10), FRAME);
+            session.push_reference(&reference, Some((&r, 0)));
+            let frame = &capture[i * FRAME..(i + 1) * FRAME];
+            let c = meta(now, Duration::ZERO, FRAME);
+            let mut out = Vec::new();
+            session.push_capture(frame, Some((&c, 0)), &mut out);
+            assert_eq!(out.len(), FRAME);
+            if i >= frames - TAIL {
+                out_energy += energy(&out);
+                capture_energy += energy(frame);
+            }
+        }
+        (out_energy, capture_energy)
+    }
+
+    #[test]
+    fn anti_phase_stereo_cancellation_survives_the_session_path() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let (out, cap) = run_cancellation(&mut session, FRAMES_FED);
+        assert!(
+            out < 0.10 * cap,
+            "session framing must not break cancellation: out {out}, capture {cap}"
+        );
+    }
+
+    #[test]
+    fn cancellation_reconverges_after_a_reset() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        run_cancellation(&mut session, FRAMES_FED);
+
+        session.push_reference(&[[0.5, 0.5]; 10], None);
+        let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
+        let mut out = Vec::new();
+        let c = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&capture, Some((&c, 0)), &mut out);
+        assert_eq!(
+            out, capture,
+            "the fault bypasses while the processor restarts"
+        );
+
+        let (out, cap) = run_cancellation(&mut session, FRAMES_FED);
+        assert!(
+            out < 0.10 * cap,
+            "a rebuilt processor must reconverge: out {out}, capture {cap}"
         );
     }
 
