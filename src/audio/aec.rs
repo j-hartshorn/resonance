@@ -1,7 +1,10 @@
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
+
+use super::batch::BatchMeta;
 
 pub struct Processor {
     apm: AudioProcessing,
@@ -58,10 +61,126 @@ impl Processor {
     }
 }
 
+struct Staged {
+    meta: BatchMeta,
+    offset: usize,
+    len: usize,
+}
+
+pub struct Session {
+    processor: Processor,
+    capture_rate: u32,
+    capture_frame_len: usize,
+    staging: Vec<f32>,
+    records: VecDeque<Staged>,
+    silence: Vec<f32>,
+    #[cfg(test)]
+    last_delay: Option<Duration>,
+}
+
+impl Session {
+    pub fn silence(capture_rate: u32) -> Session {
+        let capture_frame_len = capture_rate as usize / 100;
+        Session {
+            processor: Processor::new(capture_rate, capture_rate, 1),
+            capture_rate,
+            capture_frame_len,
+            staging: Vec::new(),
+            records: VecDeque::new(),
+            silence: vec![0.0; capture_frame_len],
+            #[cfg(test)]
+            last_delay: None,
+        }
+    }
+
+    pub fn push_capture(
+        &mut self,
+        chunk: &[f32],
+        attribution: Option<(&BatchMeta, usize)>,
+        out: &mut Vec<f32>,
+    ) {
+        match attribution {
+            Some((meta, offset)) if !meta.discontinuity => {
+                self.records.push_back(Staged {
+                    meta: *meta,
+                    offset,
+                    len: chunk.len(),
+                });
+                self.staging.extend_from_slice(chunk);
+                self.process_ready(out);
+            }
+            _ => {
+                self.reset();
+                out.extend_from_slice(chunk);
+            }
+        }
+    }
+
+    fn process_ready(&mut self, out: &mut Vec<f32>) {
+        let n = self.capture_frame_len;
+        while self.staging.len() >= n {
+            let silence = std::mem::take(&mut self.silence);
+            self.processor.feed_render(&[&silence]);
+            self.silence = silence;
+
+            let delay = self.capture_delay();
+            self.processor.set_stream_delay(delay);
+            #[cfg(test)]
+            {
+                self.last_delay = Some(delay);
+            }
+
+            let start = out.len();
+            out.resize(start + n, 0.0);
+            self.processor
+                .process_capture(&self.staging[..n], &mut out[start..start + n]);
+            self.consume(n);
+        }
+    }
+
+    fn capture_delay(&self) -> Duration {
+        let front = self.records.front().expect("a full frame has a record");
+        let first_sample = front.meta.instant + sample_offset(front.offset, self.capture_rate);
+        front.meta.device_latency + first_sample.elapsed()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.staging.drain(..n);
+        let mut remaining = n;
+        while remaining > 0 {
+            let front = self.records.front_mut().expect("records cover staging");
+            if front.len <= remaining {
+                remaining -= front.len;
+                self.records.pop_front();
+            } else {
+                front.len -= remaining;
+                front.offset += remaining;
+                remaining = 0;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.processor = Processor::new(self.capture_rate, self.capture_rate, 1);
+        self.staging.clear();
+        self.records.clear();
+    }
+
+    #[cfg(test)]
+    pub fn last_delay(&self) -> Option<Duration> {
+        self.last_delay
+    }
+}
+
+fn sample_offset(samples: usize, rate: u32) -> Duration {
+    Duration::from_nanos(samples as u64 * 1_000_000_000 / rate as u64)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Processor;
-    use std::time::Duration;
+    use super::{Processor, Session};
+    use crate::audio::batch::BatchMeta;
+    use std::time::{Duration, Instant};
 
     const RATE: u32 = 48_000;
     const FRAME: usize = 480;
@@ -127,6 +246,143 @@ mod tests {
             }
         }
         (out_energy, capture_energy)
+    }
+
+    fn meta(instant: Instant, device_latency: Duration, admitted: usize) -> BatchMeta {
+        BatchMeta {
+            instant,
+            device_latency,
+            admitted,
+            start_total: 0,
+            discontinuity: false,
+        }
+    }
+
+    #[test]
+    fn a_partial_frame_is_held_until_completed() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let entry = meta(Instant::now(), Duration::ZERO, 513);
+        session.push_capture(&vec![0.1f32; 513], Some((&entry, 0)), &mut out);
+        assert_eq!(out.len(), 480, "one full frame processes, 33 held");
+
+        let next = meta(Instant::now(), Duration::ZERO, 447);
+        session.push_capture(&vec![0.1f32; 447], Some((&next, 0)), &mut out);
+        assert_eq!(out.len(), 960, "the remainder completes the next frame");
+    }
+
+    #[test]
+    fn a_held_remainder_gets_an_offset_adjusted_delay() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let t_a = Instant::now() - Duration::from_millis(100);
+        let d = Duration::from_millis(30);
+        let entry = meta(t_a, d, 513);
+        session.push_capture(&vec![0.1f32; 513], Some((&entry, 0)), &mut out);
+
+        let next = meta(Instant::now(), Duration::ZERO, 447);
+        let before = Instant::now();
+        session.push_capture(&vec![0.1f32; 447], Some((&next, 0)), &mut out);
+        let after = Instant::now();
+
+        let first_sample = t_a + Duration::from_millis(10);
+        let delay = session.last_delay().unwrap();
+        assert!(delay >= d + before.duration_since(first_sample));
+        assert!(delay <= d + after.duration_since(first_sample));
+    }
+
+    #[test]
+    fn a_frame_spanning_batches_attributes_its_first_sample_to_the_older_batch() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let t_a = Instant::now() - Duration::from_millis(100);
+        let d_a = Duration::from_millis(30);
+        let entry_a = meta(t_a, d_a, 100);
+        session.push_capture(&vec![0.1f32; 100], Some((&entry_a, 0)), &mut out);
+        assert!(out.is_empty(), "100 samples do not fill a frame");
+
+        let t_b = Instant::now();
+        let entry_b = meta(t_b, Duration::ZERO, 380);
+        let before = Instant::now();
+        session.push_capture(&vec![0.1f32; 380], Some((&entry_b, 0)), &mut out);
+        let after = Instant::now();
+
+        assert_eq!(out.len(), 480);
+        let delay = session.last_delay().unwrap();
+        assert!(delay >= d_a + before.duration_since(t_a));
+        assert!(delay <= d_a + after.duration_since(t_a));
+        assert!(
+            delay > after.duration_since(t_b),
+            "the newer batch's timestamp must not win"
+        );
+    }
+
+    #[test]
+    fn a_discontinuity_resets_and_passes_samples_through_unprocessed() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let entry = meta(Instant::now(), Duration::ZERO, 513);
+        session.push_capture(&vec![0.1f32; 513], Some((&entry, 0)), &mut out);
+        assert_eq!(out.len(), 480, "33 samples staged before the break");
+
+        let mut flagged = meta(Instant::now(), Duration::ZERO, 100);
+        flagged.discontinuity = true;
+        let bypass: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+        let mut bypass_out = Vec::new();
+        session.push_capture(&bypass, Some((&flagged, 0)), &mut bypass_out);
+        assert_eq!(
+            bypass_out, bypass,
+            "flagged samples pass through byte-identically"
+        );
+
+        let mut resumed = Vec::new();
+        let next = meta(Instant::now(), Duration::ZERO, 479);
+        session.push_capture(&vec![0.2f32; 479], Some((&next, 0)), &mut resumed);
+        assert!(
+            resumed.is_empty(),
+            "a surviving stale remainder would have completed a frame"
+        );
+
+        let last = meta(Instant::now(), Duration::ZERO, 1);
+        session.push_capture(&[0.2f32], Some((&last, 0)), &mut resumed);
+        assert_eq!(resumed.len(), 480, "processing resumes on clean input");
+    }
+
+    #[test]
+    fn orphan_chunks_reset_and_pass_through_unprocessed() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let orphans: Vec<f32> = (0..50).map(|i| i as f32 / 50.0).collect();
+        session.push_capture(&orphans, None, &mut out);
+        assert_eq!(out, orphans, "orphans pass through byte-identically");
+    }
+
+    #[test]
+    fn sample_counts_reconcile_across_many_pushes() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let mut pushed = 0;
+        for size in [513, 100, 380, 33, 1000, 7] {
+            let entry = meta(Instant::now(), Duration::ZERO, size);
+            session.push_capture(&vec![0.1f32; size], Some((&entry, 0)), &mut out);
+            pushed += size;
+        }
+        assert_eq!(out.len(), (pushed / 480) * 480);
+    }
+
+    #[test]
+    fn the_delay_never_goes_below_zero() {
+        let mut session = Session::silence(RATE);
+        let mut out = Vec::new();
+        let future = Instant::now() + Duration::from_millis(50);
+        let d = Duration::from_millis(3);
+        let entry = meta(future, d, 480);
+        session.push_capture(&vec![0.1f32; 480], Some((&entry, 0)), &mut out);
+        assert_eq!(
+            session.last_delay(),
+            Some(d),
+            "a not-yet-elapsed timestamp contributes zero age, not underflow"
+        );
     }
 
     #[test]
