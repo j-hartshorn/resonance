@@ -13,6 +13,7 @@ ratatui = "0.30.2"
 ringbuf = "0.5.0"
 rubato = "4.0.0"
 rustfft = "6.4.1"
+sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274", version = "0.1.0" }
 tokio = { version = "1.52.3", features = ["rt", "macros", "time"] }
 
 [dev-dependencies]

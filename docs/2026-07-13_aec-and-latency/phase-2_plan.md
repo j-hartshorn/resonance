@@ -38,6 +38,11 @@
 
 ### Task 1: Echo-cancelling processor wrapper proves sonora end to end
 
+**Implementation notes (post-hoc)** — three empirical findings changed details:
+- sonora 0.1.0 (crates.io) panics in `sonora-aec3`'s `AdaptiveFirFilter::update_size` whenever the adaptive filter shrinks (`zero_filter` slices `h[old..new]` with `old > new`). Sustained genuinely-stereo render content triggers it deterministically ~2 s in, when the multichannel content detector switches the AEC from its initial mono-downmix mode to true stereo processing. Upstream `main` already carries the fix (early-return guard in `zero_filter`), unreleased; the dependency is pinned to git rev `70c67360` instead of the crates.io release.
+- AEC3 engages true stereo processing only after 2 s of detected stereo content (`stereo_detection_hysteresis_seconds: 2.0`); the stereo convergence test feeds 6 s so the canceller can reconverge after the switchover.
+- With the high-pass override off, AEC3 still shaves ~12% of a 60 Hz tone's energy internally (bin 0 of the suppressor). The no-high-pass threshold is 80% retention, not the planned 90% - the enforced high-pass leaves under 1%, so the discrimination is unambiguous.
+
 **Changes** — `cargo add sonora`. New `src/audio/aec.rs` with a `Processor` wrapping `AudioProcessing`: echo canceller only (`enforce_high_pass_filtering: false`), `Rate48kHz`, `multi_channel_render` when the reference has two channels, capture `StreamConfig(mic_rate, 1)`, render `StreamConfig(ref_rate, ref_channels)`. Methods over 10 ms deinterleaved frames: feed a render frame, process a capture frame returning the processed samples, set the stream delay. This task retires the spec's headline risk - an unproven engine - before anything is built on it.
 
 **Tests** (`src/audio/aec.rs`, unit, red first) —
