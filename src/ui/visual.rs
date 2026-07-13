@@ -79,7 +79,13 @@ impl<'a> VisualWidget<'a> {
         Self { input, output }
     }
 
-    fn cell_style(&self, input_eighths: u16, output_eighths: u16, cell: u16) -> Style {
+    fn cell_style(
+        &self,
+        input_eighths: u16,
+        output_eighths: u16,
+        cell: u16,
+        fill_background: bool,
+    ) -> Style {
         if self.output.is_none() {
             return Style::default();
         }
@@ -89,7 +95,12 @@ impl<'a> VisualWidget<'a> {
             (false, true) => TIDE.output,
             _ => TIDE.input,
         };
-        Style::default().fg(color)
+        let style = Style::default().fg(color);
+        if fill_background {
+            style.bg(color)
+        } else {
+            style
+        }
     }
 }
 
@@ -116,11 +127,11 @@ impl Widget for VisualWidget<'_> {
             let cap = extent % 8;
             let x = area.x + offset;
             for cell in 0..full {
-                let style = self.cell_style(input_eighths, output_eighths, cell);
+                let style = self.cell_style(input_eighths, output_eighths, cell, true);
                 buf.set_string(x, bottom - cell, FULL, style);
             }
             if cap > 0 {
-                let style = self.cell_style(input_eighths, output_eighths, full);
+                let style = self.cell_style(input_eighths, output_eighths, full, false);
                 buf.set_string(x, bottom - full, CAPS[cap as usize], style);
             }
         }
@@ -156,6 +167,10 @@ mod tests {
 
     fn fg(buf: &Buffer, x: u16, y: u16) -> Color {
         buf.cell((x, y)).unwrap().fg
+    }
+
+    fn bg(buf: &Buffer, x: u16, y: u16) -> Color {
+        buf.cell((x, y)).unwrap().bg
     }
 
     fn title_row(mode: VisualMode, mic_error: bool) -> String {
@@ -342,6 +357,15 @@ mod tests {
         assert_eq!(sym(&buf, 0, 0), "█");
         assert_eq!(fg(&buf, 0, 1), TIDE.input);
         assert_eq!(fg(&buf, 0, 0), TIDE.input);
+    }
+
+    #[test]
+    fn overlay_full_cells_fill_their_background_but_caps_do_not() {
+        let buf = overlay(&[0.75], &[0.0], 1, 2);
+        assert_eq!(sym(&buf, 0, 1), "█");
+        assert_eq!(bg(&buf, 0, 1), TIDE.input);
+        assert_eq!(sym(&buf, 0, 0), "▄");
+        assert_eq!(bg(&buf, 0, 0), Color::Reset);
     }
 
     #[test]
