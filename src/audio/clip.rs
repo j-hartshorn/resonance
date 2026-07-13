@@ -7,6 +7,9 @@ use rubato::{Fft, FixedSync, Indexing, Resampler};
 
 const RESAMPLE_CHUNK_FRAMES: usize = 1024;
 
+// Bound pathological reduced blocks before Rubato allocates its FFT buffers.
+const MAX_RESAMPLE_FFT_FRAMES: usize = 1 << 20;
+
 #[derive(Debug)]
 pub(crate) enum ClipError {
     Read(std::io::Error),
@@ -93,8 +96,13 @@ impl PreparedClip {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn samples(&self) -> &[f32] {
         &self.samples
+    }
+
+    pub(crate) fn into_samples(self) -> Vec<f32> {
+        self.samples
     }
 
     pub(crate) fn channels(&self) -> u16 {
@@ -133,24 +141,49 @@ fn resample(
 ) -> Result<Vec<f32>, ClipError> {
     let channels = channels as usize;
     let input_frames = samples.len() / channels;
+
+    let divisor = gcd(source_rate, target_rate);
+    let min_chunk_in = (source_rate / divisor) as usize;
+    let min_chunk_out = (target_rate / divisor) as usize;
+    if min_chunk_in > MAX_RESAMPLE_FFT_FRAMES || min_chunk_out > MAX_RESAMPLE_FFT_FRAMES {
+        return Err(ClipError::Prepare(format!(
+            "resampling {source_rate} Hz to {target_rate} Hz needs an unsupported block size"
+        )));
+    }
+    // Short clips use one reduced input block instead of expanding Rubato's fixed 1,024 frames.
+    let chunk_frames = input_frames.clamp(min_chunk_in, RESAMPLE_CHUNK_FRAMES.max(min_chunk_in));
+
     let mut resampler = Fft::<f32>::new(
         source_rate as usize,
         target_rate as usize,
-        RESAMPLE_CHUNK_FRAMES,
+        chunk_frames,
         channels,
         FixedSync::Input,
     )
     .map_err(|err| ClipError::Prepare(err.to_string()))?;
 
+    let too_large = || ClipError::Prepare("the resampled output is too large".to_string());
     let output_delay = resampler.output_delay();
     let expected_frames =
-        ((target_rate as f64 / source_rate as f64) * input_frames as f64).ceil() as usize;
-    let needed_frames = output_delay + expected_frames;
-    let capacity_frames = needed_frames + resampler.output_frames_max();
+        usize::try_from((input_frames as u128 * target_rate as u128).div_ceil(source_rate as u128))
+            .map_err(|_| too_large())?;
+    let needed_frames = output_delay
+        .checked_add(expected_frames)
+        .ok_or_else(too_large)?;
+    let capacity_frames = needed_frames
+        .checked_add(resampler.output_frames_max())
+        .ok_or_else(too_large)?;
+    let output_len = capacity_frames
+        .checked_mul(channels)
+        .ok_or_else(too_large)?;
 
     let input = InterleavedSlice::new(samples, channels, input_frames)
         .expect("interleaved input length matches channel count");
-    let mut output = vec![0.0f32; capacity_frames * channels];
+    let mut output: Vec<f32> = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|_| too_large())?;
+    output.resize(output_len, 0.0);
     let mut output_buffer = InterleavedSlice::new_mut(&mut output, channels, capacity_frames)
         .expect("interleaved output length matches channel count");
 
@@ -162,6 +195,7 @@ fn resample(
     };
     let mut input_pos = 0;
     let mut output_pos = 0;
+    // Rubato 4.0 process_all mistrims delay for both short and long clips.
     while output_pos < needed_frames {
         let remaining = input_frames - input_pos;
         let chunk = resampler.input_frames_next();
@@ -189,6 +223,15 @@ fn resample(
     output.truncate(needed_frames * channels);
     output.drain(..output_delay * channels);
     Ok(output)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    let mut a = a;
+    let mut b = b;
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn map_hound(err: hound::Error) -> ClipError {
@@ -470,6 +513,36 @@ mod tests {
         let expected = ((48_000.0 / 44_100.0) * input_frames as f64).ceil() as usize;
         assert_eq!(clip.sample_rate(), 48_000);
         assert_eq!(clip.frames(), expected);
+    }
+
+    #[test]
+    fn one_hz_single_frame_upsamples_to_exact_target_frames() {
+        let clip = PreparedClip::from_reader(Cursor::new(float_wav(1, 1, &[0.5])), 48_000).unwrap();
+        assert_eq!(clip.sample_rate(), 48_000);
+        assert_eq!(clip.frames(), 48_000);
+    }
+
+    #[test]
+    fn pathological_rate_pair_is_rejected_before_construction() {
+        let err = PreparedClip::from_reader(
+            Cursor::new(int_wav(1, 5_000_011, 16, &[0, 0, 0, 0])),
+            48_000,
+        )
+        .unwrap_err();
+        let message = err.message(Path::new("clip.wav"));
+        assert!(
+            message.starts_with("Could not prepare input file 'clip.wav' for output: "),
+            "got: {message}"
+        );
+        assert!(message.ends_with('.'));
+    }
+
+    #[test]
+    fn into_samples_yields_decoded_buffer() {
+        let clip =
+            PreparedClip::from_reader(Cursor::new(int_wav(1, 8000, 16, &[16384, -32768])), 8000)
+                .unwrap();
+        assert_eq!(clip.into_samples(), vec![0.5, -1.0]);
     }
 
     #[test]

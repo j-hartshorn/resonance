@@ -131,7 +131,7 @@ impl Playback {
 
         let shared = Arc::new(Shared::new());
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(output_rate)).split();
-        let renderer = Renderer::new(&clip, device_channels, shared.clone(), producer);
+        let renderer = Renderer::new(clip, device_channels, shared.clone(), producer);
 
         let stream = build_stream(&device, config, format, renderer, shared.clone())?;
         stream.play().map_err(PlaybackError::PlayStream)?;
@@ -225,16 +225,18 @@ pub(crate) struct Renderer {
 
 impl Renderer {
     fn new(
-        clip: &PreparedClip,
+        clip: PreparedClip,
         device_channels: usize,
         shared: Arc<Shared>,
         tap: VisualProducer,
     ) -> Renderer {
+        let file_channels = clip.channels() as usize;
+        let frames = clip.frames();
         Renderer {
-            samples: clip.samples().to_vec(),
-            file_channels: clip.channels() as usize,
+            samples: clip.into_samples(),
+            file_channels,
             device_channels,
-            frames: clip.frames(),
+            frames,
             playhead: 0,
             shared,
             tap,
