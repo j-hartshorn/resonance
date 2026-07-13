@@ -1,4 +1,5 @@
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, Stream};
@@ -9,6 +10,64 @@ use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 
 pub type RingConsumer = ringbuf::HeapCons<f32>;
 type RingProducer = ringbuf::HeapProd<f32>;
+pub type MetaConsumer = ringbuf::HeapCons<BatchMeta>;
+pub type MetaProducer = ringbuf::HeapProd<BatchMeta>;
+
+const META_RING_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BatchMeta {
+    pub instant: Instant,
+    pub device_latency: Duration,
+    pub admitted: usize,
+    pub start_total: u64,
+    pub discontinuity: bool,
+}
+
+pub struct Feed {
+    pub samples: RingProducer,
+    pub meta: MetaProducer,
+    pub total: u64,
+    pending: bool,
+}
+
+impl Feed {
+    pub fn new(samples: RingProducer, meta: MetaProducer) -> Feed {
+        Feed {
+            samples,
+            meta,
+            total: 0,
+            pending: false,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        batch: impl ExactSizeIterator<Item = f32>,
+        instant: Instant,
+        device_latency: Duration,
+    ) {
+        let offered = batch.len();
+        let admitted = self.samples.push_iter(batch);
+        let entry = BatchMeta {
+            instant,
+            device_latency,
+            admitted,
+            start_total: self.total,
+            discontinuity: self.pending,
+        };
+        self.total += admitted as u64;
+        self.pending = if self.meta.try_push(entry).is_ok() {
+            admitted < offered
+        } else {
+            true
+        };
+    }
+}
+
+fn device_latency(timestamp: cpal::InputStreamTimestamp) -> Duration {
+    timestamp.callback.duration_since(timestamp.capture)
+}
 
 #[derive(Debug)]
 pub enum CaptureError {
@@ -50,6 +109,7 @@ impl CaptureError {
 pub struct Capture {
     pub stream: Stream,
     pub consumer: RingConsumer,
+    pub meta: MetaConsumer,
     pub device_name: String,
     pub sample_rate: u32,
     pub error: Arc<OnceLock<String>>,
@@ -75,6 +135,8 @@ impl Capture {
         let config = supported.config();
 
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(sample_rate)).split();
+        let (meta_producer, meta) = HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+        let feed = Feed::new(producer, meta_producer);
         let error = Arc::new(OnceLock::new());
 
         let stream = build_stream(
@@ -82,7 +144,7 @@ impl Capture {
             config,
             sample_format,
             channels,
-            producer,
+            feed,
             error.clone(),
         )?;
         stream.play().map_err(CaptureError::PlayStream)?;
@@ -90,6 +152,7 @@ impl Capture {
         Ok(Capture {
             stream,
             consumer,
+            meta,
             device_name,
             sample_rate,
             error,
@@ -106,13 +169,13 @@ fn build_stream(
     config: cpal::StreamConfig,
     format: SampleFormat,
     channels: usize,
-    producer: RingProducer,
+    feed: Feed,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, channels, producer, error),
-        SampleFormat::I16 => build_typed::<i16>(device, config, channels, producer, error),
-        SampleFormat::U16 => build_typed::<u16>(device, config, channels, producer, error),
+        SampleFormat::F32 => build_typed::<f32>(device, config, channels, feed, error),
+        SampleFormat::I16 => build_typed::<i16>(device, config, channels, feed, error),
+        SampleFormat::U16 => build_typed::<u16>(device, config, channels, feed, error),
         other => Err(CaptureError::UnsupportedFormat(other)),
     }
 }
@@ -121,7 +184,7 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    mut producer: RingProducer,
+    mut feed: Feed,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError>
 where
@@ -131,8 +194,13 @@ where
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
-                producer.push_iter(first_channel(data, channels).map(|s| f32::from_sample(s)));
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let latency = device_latency(info.timestamp());
+                feed.push(
+                    first_channel(data, channels).map(|s| f32::from_sample(s)),
+                    Instant::now(),
+                    latency,
+                );
             },
             move |err| {
                 let _ = error.set(err.to_string());
@@ -142,16 +210,103 @@ where
         .map_err(CaptureError::BuildStream)
 }
 
-fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl Iterator<Item = T> + '_ {
+fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl ExactSizeIterator<Item = T> + '_ {
     frame.iter().step_by(channels).copied()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureError, first_channel, ring_capacity};
-    use cpal::{Sample, SampleFormat};
+    use super::{BatchMeta, CaptureError, Feed, device_latency, first_channel, ring_capacity};
+    use cpal::{InputCallbackInfo, InputStreamTimestamp, Sample, SampleFormat, StreamInstant};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Consumer, Producer, Split};
+    use std::time::{Duration, Instant};
+
+    fn feed(
+        sample_cap: usize,
+        meta_cap: usize,
+    ) -> (Feed, super::RingConsumer, super::MetaConsumer) {
+        let (producer, consumer) = HeapRb::<f32>::new(sample_cap).split();
+        let (meta_producer, meta_consumer) = HeapRb::<BatchMeta>::new(meta_cap).split();
+        (Feed::new(producer, meta_producer), consumer, meta_consumer)
+    }
+
+    #[test]
+    fn full_push_records_admitted_equals_offered_without_discontinuity() {
+        let (mut feed, _samples, mut meta) = feed(8, 4);
+        let instant = Instant::now();
+        feed.push(
+            [1.0f32, 2.0, 3.0].into_iter(),
+            instant,
+            Duration::from_millis(5),
+        );
+        let entry = meta.try_pop().unwrap();
+        assert_eq!(entry.admitted, 3);
+        assert_eq!(entry.start_total, 0);
+        assert!(!entry.discontinuity);
+        assert_eq!(entry.instant, instant);
+        assert_eq!(entry.device_latency, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn cumulative_totals_accumulate_across_batches() {
+        let (mut feed, _samples, mut meta) = feed(16, 4);
+        feed.push([0.0f32; 3].into_iter(), Instant::now(), Duration::ZERO);
+        feed.push([0.0f32; 5].into_iter(), Instant::now(), Duration::ZERO);
+        assert_eq!(meta.try_pop().unwrap().start_total, 0);
+        let second = meta.try_pop().unwrap();
+        assert_eq!(second.start_total, 3);
+        assert_eq!(second.admitted, 5);
+    }
+
+    #[test]
+    fn partial_push_marks_the_next_entry_discontinuous() {
+        let (mut feed, _samples, mut meta) = feed(4, 4);
+        feed.push([0.5f32; 6].into_iter(), Instant::now(), Duration::ZERO);
+        feed.push([0.5f32; 2].into_iter(), Instant::now(), Duration::ZERO);
+        let first = meta.try_pop().unwrap();
+        assert_eq!(first.admitted, 4, "full ring must admit fewer than offered");
+        assert!(!first.discontinuity);
+        let second = meta.try_pop().unwrap();
+        assert!(second.discontinuity, "the loss lands on the next entry");
+        assert_eq!(second.start_total, 4);
+    }
+
+    #[test]
+    fn lost_metadata_carries_pending_discontinuity_into_next_entry() {
+        let (mut feed, _samples, mut meta) = feed(64, 1);
+        feed.push([0.1f32; 4].into_iter(), Instant::now(), Duration::ZERO);
+        feed.push([0.2f32; 4].into_iter(), Instant::now(), Duration::ZERO);
+        let first = meta.try_pop().unwrap();
+        assert!(!first.discontinuity);
+        feed.push([0.3f32; 4].into_iter(), Instant::now(), Duration::ZERO);
+        let third = meta.try_pop().unwrap();
+        assert!(third.discontinuity, "lost entry must flag the next one");
+        assert_eq!(
+            third.start_total, 8,
+            "totals must count samples admitted under the lost entry"
+        );
+        assert_eq!(third.admitted, 4);
+    }
+
+    fn input_timestamp(capture_ms: u64, callback_ms: u64) -> InputStreamTimestamp {
+        InputStreamTimestamp {
+            callback: StreamInstant::from_millis(callback_ms),
+            capture: StreamInstant::from_millis(capture_ms),
+        }
+    }
+
+    #[test]
+    fn device_latency_is_callback_minus_capture() {
+        let info = InputCallbackInfo::new(input_timestamp(10, 22));
+        assert_eq!(device_latency(info.timestamp()), Duration::from_millis(12));
+    }
+
+    #[test]
+    fn device_latency_saturates_when_capture_is_later() {
+        let info = InputCallbackInfo::new(input_timestamp(22, 10));
+        assert_eq!(device_latency(info.timestamp()), Duration::ZERO);
+    }
 
     #[test]
     fn first_channel_of_mono_keeps_every_sample() {

@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ringbuf::traits::Consumer;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::audio::capture::{Capture, RingConsumer};
+use crate::audio::capture::{BatchMeta, Capture, MetaConsumer, RingConsumer};
 use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
@@ -46,6 +46,9 @@ struct App {
     visualiser: Box<dyn Visualiser>,
     sample_rate: u32,
     consumer: RingConsumer,
+    meta: MetaConsumer,
+    popped_total: u64,
+    input_latency: Option<Duration>,
     levels: Vec<f32>,
     error: Arc<OnceLock<String>>,
     frozen: bool,
@@ -55,13 +58,21 @@ struct App {
 }
 
 impl App {
-    fn new(consumer: RingConsumer, sample_rate: u32, error: Arc<OnceLock<String>>) -> Self {
+    fn new(
+        consumer: RingConsumer,
+        meta: MetaConsumer,
+        sample_rate: u32,
+        error: Arc<OnceLock<String>>,
+    ) -> Self {
         let mode = VisualMode::default();
         Self {
             visualiser: Self::adapter(mode, sample_rate),
             mode,
             sample_rate,
             consumer,
+            meta,
+            popped_total: 0,
+            input_latency: None,
             levels: Vec::new(),
             error,
             frozen: false,
@@ -168,15 +179,10 @@ impl App {
 
     fn frame(&mut self, bucket_width: usize) {
         self.frozen = self.frozen || self.error.get().is_some();
-        if !self.frozen {
-            let mut buf = [0.0f32; DRAIN_BUF];
-            loop {
-                let n = self.consumer.pop_slice(&mut buf);
-                if n == 0 {
-                    break;
-                }
-                self.visualiser.push_samples(&buf[..n]);
-            }
+        if self.frozen {
+            self.input_latency = None;
+        } else {
+            self.drain_mic();
             self.levels = self.visualiser.tick(bucket_width).to_vec();
         }
         if let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) {
@@ -195,6 +201,50 @@ impl App {
             }
         }
     }
+
+    fn drain_mic(&mut self) {
+        let mut discontinuity = false;
+        let mut oldest: Option<BatchMeta> = None;
+        while let Some(entry) = self.meta.try_pop() {
+            discontinuity |= entry.discontinuity;
+            if entry.start_total > self.popped_total {
+                let orphans = entry.start_total - self.popped_total;
+                self.popped_total += drain_to(&mut self.consumer, &mut *self.visualiser, orphans);
+                discontinuity = true;
+            }
+            let drained = drain_to(
+                &mut self.consumer,
+                &mut *self.visualiser,
+                entry.admitted as u64,
+            );
+            self.popped_total += drained;
+            if drained < entry.admitted as u64 {
+                discontinuity = true;
+            } else if oldest.is_none() && entry.admitted > 0 {
+                oldest = Some(entry);
+            }
+        }
+        if discontinuity {
+            self.input_latency = None;
+        } else if let Some(entry) = oldest {
+            self.input_latency = Some(entry.device_latency + entry.instant.elapsed());
+        }
+    }
+}
+
+fn drain_to(consumer: &mut RingConsumer, visualiser: &mut dyn Visualiser, count: u64) -> u64 {
+    let mut buf = [0.0f32; DRAIN_BUF];
+    let mut remaining = count;
+    while remaining > 0 {
+        let want = remaining.min(DRAIN_BUF as u64) as usize;
+        let n = consumer.pop_slice(&mut buf[..want]);
+        if n == 0 {
+            break;
+        }
+        visualiser.push_samples(&buf[..n]);
+        remaining -= n as u64;
+    }
+    count - remaining
 }
 
 pub async fn run(
@@ -205,6 +255,7 @@ pub async fn run(
     let Capture {
         stream: _stream,
         consumer,
+        meta,
         sample_rate,
         device_name,
         error,
@@ -213,7 +264,7 @@ pub async fn run(
         Some(Playback { stream, handle }) => (Some(stream), Some(handle)),
         None => (None, None),
     };
-    let mut app = App::new(consumer, sample_rate, error);
+    let mut app = App::new(consumer, meta, sample_rate, error);
     if let Some(handle) = playback_handle {
         app.attach_playback(handle);
     }
@@ -259,6 +310,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::{App, Outcome, View};
+    use crate::audio::capture::{BatchMeta, Feed};
     use crate::audio::playback::{PlaybackHandle, PlaybackState, Renderer, test_playback};
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
@@ -267,14 +319,38 @@ mod tests {
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
     use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
 
     const RATE: u32 = 48_000;
     const WINDOW: usize = fft_length(RATE);
     const WIDTH: usize = 24;
+    const META_CAP: usize = 64;
+
+    fn mic_rig_with(
+        sample_cap: usize,
+        meta_cap: usize,
+        error: Arc<OnceLock<String>>,
+    ) -> (Feed, App) {
+        let (producer, consumer) = HeapRb::<f32>::new(sample_cap).split();
+        let (meta_producer, meta) = HeapRb::<BatchMeta>::new(meta_cap).split();
+        let app = App::new(consumer, meta, RATE, error);
+        (Feed::new(producer, meta_producer), app)
+    }
+
+    fn mic_rig(sample_cap: usize) -> (Feed, App) {
+        mic_rig_with(sample_cap, META_CAP, Arc::new(OnceLock::new()))
+    }
+
+    fn push_mic(feed: &mut Feed, samples: &[f32]) {
+        push_mic_at(feed, samples, Instant::now(), Duration::ZERO);
+    }
+
+    fn push_mic_at(feed: &mut Feed, samples: &[f32], instant: Instant, latency: Duration) {
+        feed.push(samples.iter().copied(), instant, latency);
+    }
 
     fn transition(start: View, key: KeyEvent) -> (View, Outcome) {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, mut app) = mic_rig(WINDOW);
         app.view = start;
         let outcome = app.on_key(key);
         (app.view, outcome)
@@ -286,15 +362,13 @@ mod tests {
 
     #[test]
     fn default_view_is_controls() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, app) = mic_rig(WINDOW);
         assert_eq!(app.view, View::Controls);
     }
 
     #[test]
     fn default_mode_is_spectrum() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, app) = mic_rig(WINDOW);
         assert_eq!(app.mode, VisualMode::Spectrum);
     }
 
@@ -379,19 +453,18 @@ mod tests {
     }
 
     fn fresh_peak(k: usize) -> usize {
-        let (mut producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        producer.push_slice(&bin_sine(k, WINDOW));
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (mut mic, mut app) = mic_rig(WINDOW);
+        push_mic(&mut mic, &bin_sine(k, WINDOW));
         app.frame(WIDTH);
         peak(&app.levels)
     }
 
     #[test]
     fn frame_drains_whole_backlog_then_holds_latest_window() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
-        assert_eq!(producer.push_slice(&bin_sine(21, 2 * WINDOW)), 2 * WINDOW);
-        assert_eq!(producer.push_slice(&bin_sine(50, WINDOW)), WINDOW);
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        push_mic(&mut mic, &bin_sine(21, 2 * WINDOW));
+        push_mic(&mut mic, &bin_sine(50, WINDOW));
+        assert_eq!(app.consumer.occupied_len(), 3 * WINDOW);
 
         app.frame(WIDTH);
         assert_eq!(
@@ -409,7 +482,7 @@ mod tests {
         let attacked = app.levels[bucket];
         assert!(attacked > 0.0);
 
-        producer.push_slice(&vec![0.0; WINDOW]);
+        push_mic(&mut mic, &vec![0.0; WINDOW]);
         app.frame(WIDTH);
         let decayed = app.levels[bucket];
         let alpha = 0.1f32.powf(1.0 / (FPS as f32 * DECAY_S));
@@ -421,9 +494,8 @@ mod tests {
 
     #[test]
     fn zero_width_frame_still_drains_the_ring() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(2 * WINDOW).split();
-        producer.push_slice(&bin_sine(21, WINDOW));
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (mut mic, mut app) = mic_rig(2 * WINDOW);
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
 
         app.frame(0);
         assert_eq!(app.consumer.occupied_len(), 0);
@@ -432,16 +504,15 @@ mod tests {
 
     #[test]
     fn error_slot_freezes_levels_and_stops_draining() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
-        producer.push_slice(&bin_sine(21, WINDOW));
         let error = Arc::new(OnceLock::new());
-        let mut app = App::new(consumer, RATE, error.clone());
+        let (mut mic, mut app) = mic_rig_with(4 * WINDOW, META_CAP, error.clone());
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
 
         app.frame(WIDTH);
         assert!(!app.mic_error());
         let attacked = app.levels.clone();
 
-        producer.push_slice(&vec![0.0; WINDOW]);
+        push_mic(&mut mic, &vec![0.0; WINDOW]);
         app.frame(WIDTH);
         let frozen = app.levels.clone();
         assert!(
@@ -456,7 +527,7 @@ mod tests {
         error.set("stream died".to_string()).unwrap();
 
         for _ in 0..2 {
-            assert_eq!(producer.push_slice(&bin_sine(50, WINDOW)), WINDOW);
+            push_mic(&mut mic, &bin_sine(50, WINDOW));
             let backlog = app.consumer.occupied_len();
             app.frame(WIDTH);
             assert!(app.mic_error());
@@ -474,8 +545,7 @@ mod tests {
 
     #[test]
     fn settings_v_toggles_mode_both_directions() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, mut app) = mic_rig(WINDOW);
         app.view = View::Settings;
 
         assert_eq!(app.mode, VisualMode::Spectrum);
@@ -493,9 +563,8 @@ mod tests {
             "width must exceed the spectrum cap"
         );
 
-        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
-        producer.push_slice(&bin_sine(21, WINDOW));
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         app.view = View::Settings;
 
         app.frame(WIDE);
@@ -515,7 +584,7 @@ mod tests {
         );
         assert!(app.levels.iter().all(|&l| l == 0.0));
 
-        producer.push_slice(&vec![0.2f32; WINDOW]);
+        push_mic(&mut mic, &vec![0.2f32; WINDOW]);
         app.frame(WIDE);
         assert!(app.levels.iter().any(|&l| l > 0.0));
 
@@ -539,8 +608,7 @@ mod tests {
 
     #[test]
     fn v_in_controls_is_inert() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, mut app) = mic_rig(WINDOW);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('v')));
         app.view = View::Controls;
@@ -559,8 +627,7 @@ mod tests {
     fn v_repeat_and_release_are_inert_in_both_views() {
         for start in [View::Controls, View::Settings] {
             for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-                let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+                let (_mic, mut app) = mic_rig(WINDOW);
                 app.view = View::Settings;
                 app.on_key(press(KeyCode::Char('v')));
                 app.view = start;
@@ -582,10 +649,9 @@ mod tests {
 
     #[test]
     fn v_after_latch_is_inert() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(4 * WINDOW).split();
-        producer.push_slice(&bin_sine(21, WINDOW));
         let error = Arc::new(OnceLock::new());
-        let mut app = App::new(consumer, RATE, error.clone());
+        let (mut mic, mut app) = mic_rig_with(4 * WINDOW, META_CAP, error.clone());
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('v')));
         app.view = View::Controls;
@@ -620,14 +686,13 @@ mod tests {
 
     #[test]
     fn frozen_amplitude_mode_neither_drains_nor_ticks() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(8 * WINDOW).split();
         let error = Arc::new(OnceLock::new());
-        let mut app = App::new(consumer, RATE, error.clone());
+        let (mut mic, mut app) = mic_rig_with(8 * WINDOW, META_CAP, error.clone());
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Amplitude);
 
-        producer.push_slice(&vec![0.05f32; WINDOW]);
+        push_mic(&mut mic, &vec![0.05f32; WINDOW]);
         app.frame(WIDTH);
         assert!(
             app.levels.iter().any(|&l| l > 0.0),
@@ -636,7 +701,7 @@ mod tests {
         let frozen = app.levels.clone();
 
         error.set("stream died".to_string()).unwrap();
-        assert_eq!(producer.push_slice(&vec![0.9f32; WINDOW]), WINDOW);
+        push_mic(&mut mic, &vec![0.9f32; WINDOW]);
         let backlog = app.consumer.occupied_len();
         app.frame(WIDTH);
         assert!(app.frozen);
@@ -653,13 +718,12 @@ mod tests {
 
     #[test]
     fn amplitude_mode_frame_drains_whole_backlog() {
-        let (mut producer, consumer) = HeapRb::<f32>::new(8 * WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (mut mic, mut app) = mic_rig(8 * WINDOW);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Amplitude);
 
-        producer.push_slice(&vec![0.3f32; 3 * WINDOW]);
+        push_mic(&mut mic, &vec![0.3f32; 3 * WINDOW]);
         app.frame(WIDTH);
         assert_eq!(
             app.consumer.occupied_len(),
@@ -673,8 +737,7 @@ mod tests {
     }
 
     fn app_with_playback(samples: Vec<f32>) -> (App, Renderer) {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, mut app) = mic_rig(WINDOW);
         let (handle, renderer) = playback_handle(samples);
         app.attach_playback(handle);
         (app, renderer)
@@ -709,8 +772,7 @@ mod tests {
 
     #[test]
     fn p_without_a_file_is_inert() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
-        let mut app = App::new(consumer, RATE, Arc::new(OnceLock::new()));
+        let (_mic, mut app) = mic_rig(WINDOW);
         assert_eq!(app.on_key(press(KeyCode::Char('p'))), Outcome::Continue);
         assert!(app.playback.is_none());
     }
@@ -752,10 +814,9 @@ mod tests {
         output_rate: u32,
         output_samples: Vec<f32>,
         visual_capacity: usize,
-    ) -> (App, ringbuf::HeapProd<f32>, Renderer, Arc<OnceLock<String>>) {
-        let (producer, consumer) = HeapRb::<f32>::new(8 * WINDOW).split();
+    ) -> (App, Feed, Renderer, Arc<OnceLock<String>>) {
         let error = Arc::new(OnceLock::new());
-        let mut app = App::new(consumer, RATE, error.clone());
+        let (feed, mut app) = mic_rig_with(8 * WINDOW, META_CAP, error.clone());
         let (handle, renderer) = test_playback(
             output_samples,
             1,
@@ -766,7 +827,7 @@ mod tests {
             "song.wav",
         );
         app.attach_playback(handle);
-        (app, producer, renderer, error)
+        (app, feed, renderer, error)
     }
 
     fn output_levels(app: &App) -> Vec<f32> {
@@ -800,7 +861,7 @@ mod tests {
     fn frame_drains_both_input_and_output_rings() {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, 4 * WINDOW), 8 * WINDOW);
-        assert_eq!(mic.push_slice(&bin_sine(21, 2 * WINDOW)), 2 * WINDOW);
+        push_mic(&mut mic, &bin_sine(21, 2 * WINDOW));
         app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; 3 * WINDOW];
         renderer.render(&mut out);
@@ -912,7 +973,7 @@ mod tests {
             app_with_sources(RATE, vec![0.3f32; WINDOW], 8 * WINDOW);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(21, WINDOW));
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -939,7 +1000,7 @@ mod tests {
         let (mut app, mut mic, mut renderer, error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(50, WINDOW));
+        push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -948,7 +1009,7 @@ mod tests {
         assert!(output_levels(&app).iter().any(|&l| l > 0.0));
 
         error.set("mic died".to_string()).unwrap();
-        assert_eq!(mic.push_slice(&bin_sine(21, WINDOW)), WINDOW);
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mic_backlog = app.consumer.occupied_len();
         let mut out2 = vec![0.0f32; WINDOW];
         renderer.render(&mut out2);
@@ -974,7 +1035,7 @@ mod tests {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(50, WINDOW));
+        push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -985,7 +1046,7 @@ mod tests {
         app.playback.as_ref().unwrap().fail();
         let mut out2 = vec![0.0f32; WINDOW];
         renderer.render(&mut out2);
-        assert_eq!(mic.push_slice(&bin_sine(21, WINDOW)), WINDOW);
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
 
         app.frame(WIDTH);
         assert!(app.output_error());
@@ -1013,7 +1074,7 @@ mod tests {
         let (mut app, mut mic, mut renderer, error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(50, WINDOW));
+        push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -1022,7 +1083,7 @@ mod tests {
 
         error.set("mic died".to_string()).unwrap();
         app.playback.as_ref().unwrap().fail();
-        assert_eq!(mic.push_slice(&bin_sine(21, WINDOW)), WINDOW);
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mic_backlog = app.consumer.occupied_len();
         let mut out2 = vec![0.0f32; WINDOW];
         renderer.render(&mut out2);
@@ -1053,9 +1114,8 @@ mod tests {
 
     #[test]
     fn v_inert_when_mic_error_observed_before_frame() {
-        let (_producer, consumer) = HeapRb::<f32>::new(WINDOW).split();
         let error = Arc::new(OnceLock::new());
-        let mut app = App::new(consumer, RATE, error.clone());
+        let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error.clone());
         app.view = View::Settings;
         error.set("mic died".to_string()).unwrap();
         assert!(!app.mic_error(), "no frame has latched the error yet");
@@ -1073,7 +1133,7 @@ mod tests {
             app_with_sources(RATE, vec![0.3f32; 8 * WINDOW], 16 * WINDOW);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(21, WINDOW));
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -1117,7 +1177,7 @@ mod tests {
             app_with_sources(RATE, vec![0.3f32; 8 * WINDOW], 16 * WINDOW);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('p')));
-        mic.push_slice(&bin_sine(21, WINDOW));
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -1133,7 +1193,7 @@ mod tests {
         assert_eq!(app.mode, VisualMode::Amplitude, "v must swap successfully");
 
         app.playback.as_ref().unwrap().fail();
-        mic.push_slice(&vec![0.2f32; WINDOW]);
+        push_mic(&mut mic, &vec![0.2f32; WINDOW]);
         app.frame(WIDTH);
 
         assert!(app.output_error());
@@ -1187,6 +1247,156 @@ mod tests {
         app.frame(WIDTH);
         assert_eq!(view_state(&app), PlaybackState::Error);
         assert!(app.output_error());
+    }
+
+    #[test]
+    fn in_latency_brackets_the_oldest_paired_batch() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let t = Instant::now() - Duration::from_millis(100);
+        let d = Duration::from_millis(50);
+        push_mic_at(&mut mic, &bin_sine(21, 480), t, d);
+
+        let before = Instant::now();
+        app.frame(WIDTH);
+        let after = Instant::now();
+
+        let latency = app.input_latency.unwrap();
+        assert!(latency >= d + before.duration_since(t));
+        assert!(latency <= d + after.duration_since(t));
+    }
+
+    #[test]
+    fn in_latency_reports_the_oldest_batch_under_backlog() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let t_old = Instant::now() - Duration::from_millis(200);
+        let d_old = Duration::from_millis(50);
+        push_mic_at(&mut mic, &bin_sine(21, 480), t_old, d_old);
+        let t_new = Instant::now();
+        push_mic_at(&mut mic, &bin_sine(21, 480), t_new, Duration::ZERO);
+
+        let before = Instant::now();
+        app.frame(WIDTH);
+        let after = Instant::now();
+
+        let latency = app.input_latency.unwrap();
+        assert!(latency >= d_old + before.duration_since(t_old));
+        assert!(latency <= d_old + after.duration_since(t_old));
+        assert!(
+            latency > after.duration_since(t_new),
+            "a newest-batch figure would sit below the oldest batch's age"
+        );
+    }
+
+    #[test]
+    fn zero_drain_frames_hold_the_previous_in_latency() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        push_mic(&mut mic, &bin_sine(21, 480));
+        app.frame(WIDTH);
+        let held = app.input_latency;
+        assert!(held.is_some());
+
+        app.frame(WIDTH);
+        assert_eq!(app.input_latency, held);
+    }
+
+    #[test]
+    fn discontinuity_clears_in_latency_until_a_clean_frame() {
+        let (mut mic, mut app) = mic_rig(512);
+        push_mic(&mut mic, &vec![0.1f32; 600]);
+        app.frame(WIDTH);
+        assert!(
+            app.input_latency.is_some(),
+            "the partial batch itself still pairs cleanly"
+        );
+
+        push_mic(&mut mic, &vec![0.1f32; 100]);
+        app.frame(WIDTH);
+        assert_eq!(app.input_latency, None, "the loss lands on the next entry");
+
+        push_mic(&mut mic, &vec![0.1f32; 100]);
+        app.frame(WIDTH);
+        assert!(app.input_latency.is_some(), "a clean frame recovers");
+    }
+
+    #[test]
+    fn resync_after_lost_metadata_recovers_without_misattribution() {
+        let (mut mic, mut app) = mic_rig_with(8 * WINDOW, 1, Arc::new(OnceLock::new()));
+        let t_a = Instant::now() - Duration::from_millis(50);
+        push_mic_at(&mut mic, &vec![0.1f32; 480], t_a, Duration::from_millis(10));
+        push_mic(&mut mic, &vec![0.2f32; 480]);
+
+        app.frame(WIDTH);
+        assert!(app.input_latency.is_some(), "older pair drains normally");
+        assert_eq!(
+            app.consumer.occupied_len(),
+            480,
+            "orphans wait for the next entry"
+        );
+
+        push_mic(&mut mic, &vec![0.3f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.input_latency, None,
+            "an orphan drain must not report a latency"
+        );
+        assert_eq!(
+            app.consumer.occupied_len(),
+            0,
+            "orphans and the flagged batch both drain to the visualiser"
+        );
+
+        let t_d = Instant::now() - Duration::from_millis(30);
+        let d_d = Duration::from_millis(5);
+        push_mic_at(&mut mic, &vec![0.4f32; 480], t_d, d_d);
+        let before = Instant::now();
+        app.frame(WIDTH);
+        let after = Instant::now();
+        let latency = app.input_latency.expect("a fully paired frame recovers");
+        assert!(latency >= d_d + before.duration_since(t_d));
+        assert!(latency <= d_d + after.duration_since(t_d));
+    }
+
+    #[test]
+    fn latched_mic_error_clears_in_latency() {
+        let error = Arc::new(OnceLock::new());
+        let (mut mic, mut app) = mic_rig_with(4 * WINDOW, META_CAP, error.clone());
+        push_mic(&mut mic, &bin_sine(21, 480));
+        app.frame(WIDTH);
+        assert!(app.input_latency.is_some());
+
+        error.set("stream died".to_string()).unwrap();
+        app.frame(WIDTH);
+        assert_eq!(app.input_latency, None);
+    }
+
+    #[test]
+    fn samples_beyond_metadata_coverage_wait_for_their_entry() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        push_mic(&mut mic, &vec![0.1f32; 480]);
+        app.frame(WIDTH);
+        let held = app.input_latency;
+
+        mic.samples.push_slice(&vec![0.2f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.consumer.occupied_len(),
+            480,
+            "samples beyond coverage must wait for their metadata"
+        );
+        assert_eq!(app.input_latency, held);
+
+        let entry = BatchMeta {
+            instant: Instant::now(),
+            device_latency: Duration::ZERO,
+            admitted: 480,
+            start_total: mic.total,
+            discontinuity: false,
+        };
+        mic.meta.try_push(entry).unwrap();
+        mic.total += 480;
+        app.frame(WIDTH);
+        assert_eq!(app.consumer.occupied_len(), 0);
+        assert!(app.input_latency.is_some());
     }
 
     #[test]
