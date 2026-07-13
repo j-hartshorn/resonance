@@ -37,6 +37,7 @@ struct Output {
     visualiser: Box<dyn Visualiser>,
     sample_rate: u32,
     levels: Vec<f32>,
+    state: PlaybackState,
     frozen: bool,
 }
 
@@ -76,6 +77,7 @@ impl App {
             visualiser: Self::adapter(self.mode, sample_rate),
             sample_rate,
             levels: Vec::new(),
+            state: handle.state(),
             frozen: false,
         });
         self.playback = Some(handle);
@@ -94,6 +96,18 @@ impl App {
 
     fn output_error(&self) -> bool {
         self.output.as_ref().is_some_and(|o| o.frozen)
+    }
+
+    fn playback_view(&self) -> Option<ui::PlaybackView<'_>> {
+        match (self.playback.as_ref(), self.output.as_ref()) {
+            (Some(handle), Some(output)) => Some(ui::PlaybackView {
+                state: output.state,
+                output_device: handle.output_device(),
+                file_name: handle.file_name(),
+                output_levels: &output.levels,
+            }),
+            _ => None,
+        }
     }
 
     fn error_observable(&self) -> bool {
@@ -166,7 +180,8 @@ impl App {
             self.levels = self.visualiser.tick(bucket_width).to_vec();
         }
         if let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) {
-            output.frozen = output.frozen || playback.state() == PlaybackState::Error;
+            output.state = playback.state();
+            output.frozen = output.frozen || output.state == PlaybackState::Error;
             if !output.frozen {
                 let mut buf = [0.0f32; DRAIN_BUF];
                 loop {
@@ -215,15 +230,7 @@ pub async fn run(
                 app.frame(bucket_width);
                 let mic_error = app.mic_error();
                 let show_settings = app.show_settings();
-                let playback = match (app.playback.as_ref(), app.output.as_ref()) {
-                    (Some(handle), Some(output)) => Some(ui::PlaybackView {
-                        state: handle.state(),
-                        output_device: handle.output_device(),
-                        file_name: handle.file_name(),
-                        output_levels: &output.levels,
-                    }),
-                    _ => None,
-                };
+                let playback = app.playback_view();
                 terminal.draw(|frame| {
                     ui::render(
                         frame,
@@ -766,6 +773,10 @@ mod tests {
         app.output.as_ref().unwrap().levels.clone()
     }
 
+    fn view_state(app: &App) -> PlaybackState {
+        app.playback_view().unwrap().state
+    }
+
     fn drain_output(app: &mut App) -> usize {
         let mut total = 0;
         let mut buf = [0.0f32; 256];
@@ -1141,5 +1152,63 @@ mod tests {
             app.levels.iter().any(|&l| l > 0.0),
             "healthy input stays live"
         );
+    }
+
+    #[test]
+    fn output_failure_after_a_frame_defers_to_the_next_frame() {
+        let (mut app, _mic, mut renderer, _error) =
+            app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = vec![0.0f32; WINDOW];
+        renderer.render(&mut out);
+        app.frame(WIDTH);
+        assert_eq!(view_state(&app), PlaybackState::Playing);
+        assert!(!app.output_error());
+        let prior_levels = output_levels(&app);
+        assert!(prior_levels.iter().any(|&l| l > 0.0));
+
+        app.playback.as_ref().unwrap().fail();
+        assert_eq!(state(&app), PlaybackState::Error, "live state has failed");
+        assert_eq!(
+            view_state(&app),
+            PlaybackState::Playing,
+            "the rendered state must hold the per-frame snapshot until the next frame"
+        );
+        assert!(
+            !app.output_error(),
+            "output must not freeze until the next frame observes the failure"
+        );
+        assert_eq!(
+            output_levels(&app),
+            prior_levels,
+            "levels must not move between frames"
+        );
+
+        app.frame(WIDTH);
+        assert_eq!(view_state(&app), PlaybackState::Error);
+        assert!(app.output_error());
+    }
+
+    #[test]
+    fn output_state_snapshot_tracks_playing_then_ended() {
+        let (mut app, _mic, mut renderer, _error) =
+            app_with_sources(RATE, bin_sine(21, WINDOW), 8 * WINDOW);
+        app.on_key(press(KeyCode::Char('p')));
+        let mut playing = vec![0.0f32; WINDOW / 2];
+        renderer.render(&mut playing);
+        app.frame(WIDTH);
+        assert_eq!(view_state(&app), PlaybackState::Playing);
+
+        let mut rest = vec![0.0f32; WINDOW];
+        renderer.render(&mut rest);
+        assert_eq!(state(&app), PlaybackState::Ended, "live state has ended");
+        assert_eq!(
+            view_state(&app),
+            PlaybackState::Playing,
+            "the snapshot holds Playing until the next frame observes the end"
+        );
+
+        app.frame(WIDTH);
+        assert_eq!(view_state(&app), PlaybackState::Ended);
     }
 }
