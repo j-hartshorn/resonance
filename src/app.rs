@@ -1790,6 +1790,90 @@ mod tests {
     }
 
     #[test]
+    fn e_toggles_during_live_playback() {
+        let (mut app, mut mic, mut renderer, _error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 16 * WINDOW);
+        let tap = tap_visualiser(&mut app);
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = [0.0f32; 512];
+        renderer.render(&mut out);
+        app.frame(WIDTH);
+        assert_eq!(view_state(&app), PlaybackState::Playing);
+
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.as_ref().unwrap().fed_by_playback);
+
+        let mut out = [0.0f32; 512];
+        renderer.render(&mut out);
+        push_mic(&mut mic, &vec![0.1f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.aec.as_ref().unwrap().session.processed_frames(),
+            1,
+            "live reference must feed the session enabled mid-playback"
+        );
+
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_none());
+        let mut out = [0.0f32; 512];
+        renderer.render(&mut out);
+        let direct = ramp(100);
+        push_mic(&mut mic, &direct);
+        app.frame(WIDTH);
+        let seen = tap.borrow();
+        assert_eq!(
+            &seen[seen.len() - 100..],
+            direct.as_slice(),
+            "off mid-playback restores the direct path"
+        );
+        assert_eq!(
+            app.playback.as_ref().unwrap().reference.occupied_len(),
+            0,
+            "the reference ring still drains with aec off"
+        );
+    }
+
+    #[test]
+    fn both_errors_with_aec_on_swap_to_silence_and_stop_feeding() {
+        let (mut app, mut mic, mut renderer, error) =
+            app_with_sources(RATE, bin_sine(21, 4 * WINDOW), 16 * WINDOW);
+        enable_aec(&mut app);
+        assert!(app.aec.as_ref().unwrap().fed_by_playback);
+        app.on_key(press(KeyCode::Char('p')));
+        push_mic(&mut mic, &bin_sine(50, 480));
+        let mut out = [0.0f32; 512];
+        renderer.render(&mut out);
+        app.frame(WIDTH);
+
+        error.set("mic died".to_string()).unwrap();
+        app.playback.as_ref().unwrap().fail();
+        let mut out2 = [0.0f32; 512];
+        renderer.render(&mut out2);
+        push_mic(&mut mic, &bin_sine(21, 480));
+        let mic_backlog = app.consumer.occupied_len();
+        app.frame(WIDTH);
+
+        assert!(app.mic_error() && app.output_error());
+        let aec = app.aec.as_ref().unwrap();
+        assert!(
+            !aec.fed_by_playback,
+            "the output failure must swap to a silence source"
+        );
+        assert_eq!(aec.session.staged_reference_len(), 0);
+        assert_eq!(
+            app.consumer.occupied_len(),
+            mic_backlog,
+            "the frozen mic keeps its backlog"
+        );
+        assert_eq!(
+            app.playback.as_ref().unwrap().reference.occupied_len(),
+            0,
+            "the reference ring drains to discard"
+        );
+    }
+
+    #[test]
     fn a_mid_drain_reference_fault_bypasses_that_frames_capture() {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 16 * WINDOW);

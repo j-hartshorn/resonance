@@ -555,6 +555,68 @@ mod tests {
     }
 
     #[test]
+    fn offset_adjustments_use_each_sides_own_rate() {
+        let mut session = Session::playback(48_000, 44_100, 2);
+        let t = Instant::now() - Duration::from_millis(20);
+        // Offset 441 is exactly 10 ms at 44.1 kHz; at 48 kHz it would be 9.1875 ms.
+        let r = meta(t, Duration::from_millis(50), 882);
+        session.push_reference(&[[0.1, 0.1]; 441], Some((&r, 441)));
+
+        let mut out = Vec::new();
+        // Offset 480 is exactly 10 ms at 48 kHz; at 44.1 kHz it would be 10.884 ms.
+        let c = meta(t, Duration::from_millis(10), 960);
+        session.push_capture(&[0.1; 480], Some((&c, 480)), &mut out);
+        // Both first samples sit at t + 10 ms, so the ages cancel exactly only
+        // when each side's offset is converted at its own rate.
+        assert_eq!(session.last_delay(), Some(Duration::from_millis(60)));
+    }
+
+    #[test]
+    fn a_partial_reference_frame_still_contributes_its_render_term() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let t = Instant::now() - Duration::from_millis(20);
+        let r = meta(t, Duration::from_millis(50), 100);
+        session.push_reference(&[[0.1, 0.1]; 100], Some((&r, 0)));
+
+        let mut out = Vec::new();
+        let c = meta(t, Duration::from_millis(10), 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        // 100 of 480 reference frames are real; a zero render term would leave
+        // only the time-dependent capture term, not the exact 50 + 10 ms sum.
+        assert_eq!(session.last_delay(), Some(Duration::from_millis(60)));
+        assert_eq!(session.staged_reference_len(), 0);
+    }
+
+    #[test]
+    fn a_capture_discontinuity_keeps_the_staged_reference() {
+        let mut session = Session::playback(RATE, RATE, 2);
+        let r = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_reference(&[[0.1, 0.1]; 480], Some((&r, 0)));
+        assert_eq!(session.staged_reference_len(), 480);
+
+        let mut flagged = meta(Instant::now(), Duration::ZERO, 480);
+        flagged.discontinuity = true;
+        let capture: Vec<f32> = (0..480).map(|i| i as f32 / 480.0).collect();
+        let mut out = Vec::new();
+        session.push_capture(&capture, Some((&flagged, 0)), &mut out);
+        assert_eq!(out, capture, "flagged capture bypasses byte-identically");
+        assert_eq!(
+            session.staged_reference_len(),
+            480,
+            "a capture fault must keep the staged reference"
+        );
+
+        let c = meta(Instant::now(), Duration::ZERO, 480);
+        session.push_capture(&[0.1; 480], Some((&c, 0)), &mut out);
+        assert_eq!(session.processed_frames(), 1);
+        assert_eq!(
+            session.staged_reference_len(),
+            0,
+            "the kept reference feeds the next processed frame"
+        );
+    }
+
+    #[test]
     fn a_render_frame_split_across_batches_uses_the_older_offset_adjusted_meta() {
         let mut session = Session::playback(RATE, RATE, 2);
         let t_a = Instant::now() - Duration::from_millis(20);

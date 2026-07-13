@@ -242,6 +242,25 @@ mod tests {
     }
 
     #[test]
+    fn drain_splits_large_batches_into_offset_chunks() {
+        let (mut feed, mut samples, meta) = feed(4096, 8);
+        feed.push([0.1f32; 2500].into_iter(), Instant::now(), Duration::ZERO);
+
+        let mut meta = meta;
+        let mut pairing = Pairing::default();
+        let mut seen = Vec::new();
+        pairing.drain(&mut meta, &mut samples, |chunk, attribution| {
+            let (_, offset) = attribution.expect("all chunks are paired");
+            seen.push((chunk.len(), offset));
+        });
+        assert_eq!(
+            seen,
+            [(1024, 0), (1024, 1024), (452, 2048)],
+            "chunks beyond the buffer must carry their in-batch offsets"
+        );
+    }
+
+    #[test]
     fn drain_flags_orphans_and_realigns_at_the_next_entry() {
         let (mut feed, mut samples, meta) = feed(64, 1);
         feed.push([0.1f32; 4].into_iter(), Instant::now(), Duration::ZERO);
