@@ -263,10 +263,11 @@ impl App {
         let Some(playback) = &mut self.playback else {
             return;
         };
+        let frozen = self.frozen;
         let session = self
             .aec
             .as_mut()
-            .filter(|aec| aec.fed_by_playback)
+            .filter(|aec| aec.fed_by_playback && !frozen)
             .map(|aec| &mut aec.session);
         match session {
             Some(session) => {
@@ -1777,6 +1778,33 @@ mod tests {
             app.aec.as_ref().unwrap().session.processed_frames(),
             1,
             "processing resumes on the next clean input"
+        );
+    }
+
+    #[test]
+    fn a_latched_mic_error_stops_feeding_the_session_reference() {
+        let (mut app, _mic, mut renderer, error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 8 * WINDOW);
+        enable_aec(&mut app);
+        app.on_key(press(KeyCode::Char('p')));
+
+        error.set("mic died".to_string()).unwrap();
+        for _ in 0..13 {
+            let mut out = vec![0.0f32; 512];
+            renderer.render(&mut out);
+            app.frame(WIDTH);
+        }
+        assert!(app.mic_error());
+        let aec = app.aec.as_ref().unwrap();
+        assert_eq!(
+            aec.session.staged_reference_len(),
+            0,
+            "a frozen mic must not accumulate reference into the session"
+        );
+        assert_eq!(
+            app.playback.as_ref().unwrap().reference.occupied_len(),
+            0,
+            "the ring still drains to discard"
         );
     }
 
