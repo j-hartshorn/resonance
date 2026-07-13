@@ -33,12 +33,26 @@ impl Widget for Settings<'_> {
         let text = match self.playback {
             Some(playback) => format!(
                 "input: {}\noutput: {}\nfile: {}\n[v] visual: {}",
-                self.device, playback.output_device, playback.file_name, visual
+                single_line(self.device),
+                single_line(playback.output_device),
+                single_line(playback.file_name),
+                visual
             ),
-            None => format!("device: {}\n[v] visual: {}", self.device, visual),
+            None => format!(
+                "device: {}\n[v] visual: {}",
+                single_line(self.device),
+                visual
+            ),
         };
         Paragraph::new(text).block(block).render(area, buf);
     }
+}
+
+fn single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
 }
 
 #[cfg(test)]
@@ -52,6 +66,14 @@ mod tests {
 
     fn row(buf: &Buffer, y: u16) -> String {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn content_row(text: &str) -> String {
+        format!("│ {text:<26} │")
+    }
+
+    fn bottom_border(width: usize) -> String {
+        format!("└{}┘", "─".repeat(width - 2))
     }
 
     fn view<'a>(output_device: &'a str, file_name: &'a str) -> PlaybackView<'a> {
@@ -99,6 +121,38 @@ mod tests {
         assert_eq!(row(&buf, 2), "│ output: Speakers           │");
         assert_eq!(row(&buf, 3), "│ file: song.wav             │");
         assert_eq!(row(&buf, 4), "│ [v] visual: spectrum       │");
+    }
+
+    #[test]
+    fn newline_in_basename_does_not_displace_rows() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view("Speakers", "a\nb.wav")),
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("file: a\u{fffd}b.wav"));
+        assert_eq!(row(&buf, 4), content_row("[v] visual: spectrum"));
+        assert_eq!(row(&buf, 5), bottom_border(30));
+    }
+
+    #[test]
+    fn control_chars_in_metadata_normalised_and_stay_single_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mi\rc",
+            VisualMode::Spectrum,
+            Some(view("Spea\tkers", "so\u{1b}ng.wav")),
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 1), content_row("input: Mi\u{fffd}c"));
+        assert_eq!(row(&buf, 2), content_row("output: Spea\u{fffd}kers"));
+        assert_eq!(row(&buf, 3), content_row("file: so\u{fffd}ng.wav"));
+        assert_eq!(row(&buf, 4), content_row("[v] visual: spectrum"));
+        assert_eq!(row(&buf, 5), bottom_border(30));
     }
 
     #[test]
