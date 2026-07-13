@@ -4,8 +4,8 @@ expression: "draw_with(100, 30, VisualMode::Spectrum, false, true,\nSome(Playbac
 ---
 "┌ Spectrum ────────────────────────────────────────────────┐┌ Participants ────┐┌ Settings ────────┐"
 "│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ input: Test Micr │"
-"│     █       ▅        ▇         █      █▂               █ ││                  ││ output: Test Spe │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││                  ││ file: song.wav   │"
+"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ output: Test Spe │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ file: song.wav   │"
 "│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││ [v] visual: spec │"
 "│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││                  │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"

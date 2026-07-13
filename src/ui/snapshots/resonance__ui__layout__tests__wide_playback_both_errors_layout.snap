@@ -4,8 +4,8 @@ expression: "draw_with(100, 30, VisualMode::Spectrum, true, false,\nSome(Playbac
 ---
 "┌ Spectrum (mic error, output error) ──────────────────────┐┌ Participants ────┐┌ Controls ────────┐"
 "│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ output error     │"
-"│     █       ▅        ▇         █      █▂               █ ││                  ││ [,] settings     │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││                  ││ [q] quit         │"
+"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ [,] settings     │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ [q] quit         │"
 "│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││                  │"
 "│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││                  │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"

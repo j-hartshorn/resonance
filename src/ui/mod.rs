@@ -5,4 +5,4 @@ mod settings;
 mod theme;
 mod visual;
 
-pub use layout::{PlaybackView, panels, render, visual_content};
+pub use layout::{LatencyView, PlaybackView, panels, render, visual_content};

@@ -39,6 +39,7 @@ struct Output {
     levels: Vec<f32>,
     state: PlaybackState,
     frozen: bool,
+    latency: Option<Duration>,
 }
 
 struct App {
@@ -90,6 +91,7 @@ impl App {
             levels: Vec::new(),
             state: handle.state(),
             frozen: false,
+            latency: None,
         });
         self.playback = Some(handle);
     }
@@ -133,6 +135,18 @@ impl App {
 
     fn show_settings(&self) -> bool {
         self.view == View::Settings
+    }
+
+    fn latency_view(&self) -> ui::LatencyView {
+        let output = self
+            .output
+            .as_ref()
+            .filter(|o| !o.frozen)
+            .and_then(|o| o.latency);
+        ui::LatencyView {
+            input: self.input_latency.map(round_ms),
+            output: output.map(round_ms),
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Outcome {
@@ -188,6 +202,7 @@ impl App {
         if let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) {
             output.state = playback.state();
             output.frozen = output.frozen || output.state == PlaybackState::Error;
+            output.latency = playback.output_latency();
             if !output.frozen {
                 let mut buf = [0.0f32; DRAIN_BUF];
                 loop {
@@ -230,6 +245,10 @@ impl App {
             self.input_latency = Some(entry.device_latency + entry.instant.elapsed());
         }
     }
+}
+
+fn round_ms(latency: Duration) -> u64 {
+    ((latency.as_micros() + 500) / 1000) as u64
 }
 
 fn drain_to(consumer: &mut RingConsumer, visualiser: &mut dyn Visualiser, count: u64) -> u64 {
@@ -281,6 +300,7 @@ pub async fn run(
                 app.frame(bucket_width);
                 let mic_error = app.mic_error();
                 let show_settings = app.show_settings();
+                let latency = app.latency_view();
                 let playback = app.playback_view();
                 terminal.draw(|frame| {
                     ui::render(
@@ -291,6 +311,7 @@ pub async fn run(
                         mic_error,
                         show_settings,
                         playback,
+                        latency,
                     )
                 })?;
             }
@@ -1247,6 +1268,75 @@ mod tests {
         app.frame(WIDTH);
         assert_eq!(view_state(&app), PlaybackState::Error);
         assert!(app.output_error());
+    }
+
+    #[test]
+    fn view_output_is_none_once_the_error_frame_latches() {
+        let (mut app, _mic, _renderer, _error) =
+            app_with_sources(RATE, vec![0.1f32; WINDOW], 8 * WINDOW);
+        let handle = app.playback.as_ref().unwrap();
+        handle.publish_output_latency(Duration::from_millis(12));
+        app.frame(WIDTH);
+        assert_eq!(app.latency_view().output, Some(12));
+
+        app.playback.as_ref().unwrap().fail();
+        app.frame(WIDTH);
+        assert!(
+            app.playback.as_ref().unwrap().output_latency().is_some(),
+            "the handle still returns a value"
+        );
+        assert_eq!(app.latency_view().output, None);
+    }
+
+    #[test]
+    fn publication_after_frame_does_not_alter_the_prepared_view() {
+        let (mut app, _mic, _renderer, _error) =
+            app_with_sources(RATE, vec![0.1f32; WINDOW], 8 * WINDOW);
+        app.playback
+            .as_ref()
+            .unwrap()
+            .publish_output_latency(Duration::from_millis(12));
+        app.frame(WIDTH);
+        assert_eq!(app.latency_view().output, Some(12));
+
+        app.playback
+            .as_ref()
+            .unwrap()
+            .publish_output_latency(Duration::from_millis(99));
+        assert_eq!(
+            app.latency_view().output,
+            Some(12),
+            "the view reads the per-frame snapshot, not the live atomic"
+        );
+
+        app.frame(WIDTH);
+        assert_eq!(app.latency_view().output, Some(99));
+    }
+
+    #[test]
+    fn view_output_is_none_without_playback() {
+        let (_mic, app) = mic_rig(WINDOW);
+        assert_eq!(app.latency_view().output, None);
+        assert_eq!(app.latency_view().input, None);
+    }
+
+    #[test]
+    fn latency_rounds_to_the_nearest_millisecond() {
+        let (mut app, _mic, _renderer, _error) =
+            app_with_sources(RATE, vec![0.1f32; WINDOW], 8 * WINDOW);
+        app.playback
+            .as_ref()
+            .unwrap()
+            .publish_output_latency(Duration::from_micros(12_400));
+        app.frame(WIDTH);
+        assert_eq!(app.latency_view().output, Some(12));
+
+        app.playback
+            .as_ref()
+            .unwrap()
+            .publish_output_latency(Duration::from_micros(12_500));
+        app.frame(WIDTH);
+        assert_eq!(app.latency_view().output, Some(13));
     }
 
     #[test]

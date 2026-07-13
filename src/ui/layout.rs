@@ -20,6 +20,12 @@ pub struct PlaybackView<'a> {
     pub output_levels: &'a [f32],
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct LatencyView {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
 pub struct Panels {
     pub visual: Rect,
     pub participants: Rect,
@@ -97,6 +103,7 @@ pub fn visual_content(panel: Rect) -> Rect {
     Rect::new(inner.x + left, inner.y, cap, inner.height)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     frame: &mut Frame,
     levels: &[f32],
@@ -105,6 +112,7 @@ pub fn render(
     mic_error: bool,
     show_settings: bool,
     playback: Option<PlaybackView>,
+    latency: LatencyView,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -117,7 +125,7 @@ pub fn render(
         Visual::new(levels, output, mode, mic_error, output_error),
         p.visual,
     );
-    frame.render_widget(Participants, p.participants);
+    frame.render_widget(Participants::new(latency), p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback), p.right);
     } else {
@@ -127,7 +135,7 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{PlaybackView, VisualMode, is_wide, panels, render, visual_content};
+    use super::{LatencyView, PlaybackView, VisualMode, is_wide, panels, render, visual_content};
     use crate::audio::playback::PlaybackState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -166,6 +174,10 @@ mod tests {
     ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
+        let latency = LatencyView {
+            input: Some(8),
+            output: playback.map(|_| 12),
+        };
         let view = playback.map(|state| PlaybackView {
             state,
             output_device: "Test Speakers",
@@ -183,6 +195,7 @@ mod tests {
                     mic_error,
                     show_settings,
                     view,
+                    latency,
                 )
             })
             .unwrap();
@@ -431,6 +444,36 @@ mod tests {
             lines[1..].iter().any(|l| l.contains("output error")),
             "controls must read `output error` from the same state, not `[p] play`"
         );
+    }
+
+    #[test]
+    fn latency_lines_render_complete_in_the_wide_layout() {
+        let terminal = draw_with(
+            100,
+            30,
+            VisualMode::Spectrum,
+            false,
+            false,
+            Some(PlaybackState::Ready),
+        );
+        let rendered = format!("{}", terminal.backend());
+        assert!(rendered.contains("in 8 ms"), "in line must not truncate");
+        assert!(rendered.contains("out 12 ms"), "out line must not truncate");
+    }
+
+    #[test]
+    fn latency_lines_render_complete_in_the_stacked_layout() {
+        let terminal = draw_with(
+            81,
+            54,
+            VisualMode::Spectrum,
+            false,
+            false,
+            Some(PlaybackState::Ready),
+        );
+        let rendered = format!("{}", terminal.backend());
+        assert!(rendered.contains("in 8 ms"), "in line must not truncate");
+        assert!(rendered.contains("out 12 ms"), "out line must not truncate");
     }
 
     #[test]
