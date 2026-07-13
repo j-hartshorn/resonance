@@ -15,6 +15,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
             let value = args
                 .next()
                 .ok_or_else(|| CliError::new("Missing value for --input-file."))?;
+            if value == "--input-file" {
+                return Err(CliError::new("--input-file may be specified only once."));
+            }
             input_file = Some(PathBuf::from(value));
         } else {
             return Err(CliError::new(format!(
@@ -103,6 +106,34 @@ mod tests {
             format!("--input-file may be specified only once.\n{USAGE}")
         );
         assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn adjacent_input_file_flag_is_rejected_as_duplicate() {
+        let error = err(&["--input-file", "--input-file"]);
+        assert_eq!(
+            error.report(),
+            format!("--input-file may be specified only once.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn adjacent_input_file_flag_before_token_is_rejected_as_duplicate() {
+        let error = err(&["--input-file", "--input-file", "b.wav"]);
+        assert_eq!(
+            error.report(),
+            format!("--input-file may be specified only once.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn dash_prefixed_value_is_preserved_as_a_path() {
+        assert_eq!(
+            parse(args(&["--input-file", "-weird.wav"])),
+            Ok(Launch::Playback(PathBuf::from("-weird.wav")))
+        );
     }
 
     #[test]
