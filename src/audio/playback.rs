@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
@@ -86,9 +87,12 @@ impl State {
     }
 }
 
+const LATENCY_UNSET: u64 = u64::MAX;
+
 struct Shared {
     state: AtomicU8,
     failed: AtomicBool,
+    latency_ns: AtomicU64,
 }
 
 impl Shared {
@@ -96,8 +100,25 @@ impl Shared {
         Shared {
             state: AtomicU8::new(State::Ready.as_u8()),
             failed: AtomicBool::new(false),
+            latency_ns: AtomicU64::new(LATENCY_UNSET),
         }
     }
+
+    fn publish_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(LATENCY_UNSET - 1);
+        self.latency_ns.store(nanos, Ordering::Release);
+    }
+
+    fn latency(&self) -> Option<Duration> {
+        match self.latency_ns.load(Ordering::Acquire) {
+            LATENCY_UNSET => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
+    }
+}
+
+fn device_latency(timestamp: cpal::OutputStreamTimestamp) -> Duration {
+    timestamp.playback.duration_since(timestamp.callback)
 }
 
 pub(crate) struct Playback {
@@ -207,9 +228,18 @@ impl PlaybackHandle {
         self.visual.pop_slice(out)
     }
 
+    pub(crate) fn output_latency(&self) -> Option<Duration> {
+        self.shared.latency()
+    }
+
     #[cfg(test)]
     pub(crate) fn fail(&self) {
         self.shared.failed.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_output_latency(&self, latency: Duration) {
+        self.shared.publish_latency(latency);
     }
 }
 
@@ -343,12 +373,12 @@ fn build_stream(
     config: cpal::StreamConfig,
     format: SampleFormat,
     renderer: Renderer,
-    error: Arc<Shared>,
+    shared: Arc<Shared>,
 ) -> Result<Stream, PlaybackError> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, renderer, error),
-        SampleFormat::I16 => build_typed::<i16>(device, config, renderer, error),
-        SampleFormat::U16 => build_typed::<u16>(device, config, renderer, error),
+        SampleFormat::F32 => build_typed::<f32>(device, config, renderer, shared),
+        SampleFormat::I16 => build_typed::<i16>(device, config, renderer, shared),
+        SampleFormat::U16 => build_typed::<u16>(device, config, renderer, shared),
         other => Err(PlaybackError::UnsupportedFormat(other)),
     }
 }
@@ -357,15 +387,17 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut renderer: Renderer,
-    error: Arc<Shared>,
+    shared: Arc<Shared>,
 ) -> Result<Stream, PlaybackError>
 where
     T: SizedSample + FromSample<f32>,
 {
+    let error = shared.clone();
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                shared.publish_latency(device_latency(info.timestamp()));
                 renderer.render(data);
             },
             move |_err| {
@@ -428,6 +460,7 @@ mod tests {
     use cpal::SampleFormat;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn harness(
         samples: Vec<f32>,
@@ -457,6 +490,42 @@ mod tests {
             out.extend_from_slice(&buf[..n]);
         }
         out
+    }
+
+    fn output_timestamp(callback_ms: u64, playback_ms: u64) -> cpal::OutputStreamTimestamp {
+        cpal::OutputStreamTimestamp {
+            callback: cpal::StreamInstant::from_millis(callback_ms),
+            playback: cpal::StreamInstant::from_millis(playback_ms),
+        }
+    }
+
+    #[test]
+    fn device_latency_is_playback_minus_callback() {
+        assert_eq!(
+            super::device_latency(output_timestamp(10, 22)),
+            Duration::from_millis(12)
+        );
+    }
+
+    #[test]
+    fn device_latency_saturates_when_playback_precedes_callback() {
+        assert_eq!(
+            super::device_latency(output_timestamp(22, 10)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn output_latency_is_none_until_first_publish() {
+        let (handle, _renderer) = harness(vec![0.0], 1, 1, 4096);
+        assert_eq!(handle.output_latency(), None);
+    }
+
+    #[test]
+    fn output_latency_returns_the_published_duration() {
+        let (handle, _renderer) = harness(vec![0.0], 1, 1, 4096);
+        handle.publish_output_latency(Duration::from_millis(12));
+        assert_eq!(handle.output_latency(), Some(Duration::from_millis(12)));
     }
 
     #[test]
