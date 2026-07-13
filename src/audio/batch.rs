@@ -74,28 +74,29 @@ pub struct DrainOutcome {
 }
 
 pub struct Pairing<T> {
-    meta: MetaConsumer,
     popped_total: u64,
     buf: Vec<T>,
 }
 
-impl<T: Copy + Default> Pairing<T> {
-    pub fn new(meta: MetaConsumer) -> Pairing<T> {
+impl<T: Copy + Default> Default for Pairing<T> {
+    fn default() -> Pairing<T> {
         Pairing {
-            meta,
             popped_total: 0,
             buf: vec![T::default(); CHUNK],
         }
     }
+}
 
+impl<T: Copy + Default> Pairing<T> {
     pub fn drain(
         &mut self,
+        meta: &mut MetaConsumer,
         samples: &mut ringbuf::HeapCons<T>,
         mut sink: impl FnMut(&[T], Option<(&BatchMeta, usize)>),
     ) -> DrainOutcome {
         let mut oldest = None;
         let mut discontinuity = false;
-        while let Some(entry) = self.meta.try_pop() {
+        while let Some(entry) = meta.try_pop() {
             discontinuity |= entry.discontinuity;
             if entry.start_total > self.popped_total {
                 let orphans = entry.start_total - self.popped_total;
@@ -225,9 +226,10 @@ mod tests {
         feed.push([0.1f32; 4].into_iter(), t_a, Duration::ZERO);
         feed.push([0.2f32; 3].into_iter(), t_b, Duration::ZERO);
 
-        let mut pairing = Pairing::new(meta);
+        let mut meta = meta;
+        let mut pairing = Pairing::default();
         let mut seen = Vec::new();
-        let outcome = pairing.drain(&mut samples, |chunk, attribution| {
+        let outcome = pairing.drain(&mut meta, &mut samples, |chunk, attribution| {
             let (entry, offset) = attribution.expect("all chunks are paired");
             seen.push((chunk.to_vec(), entry.instant, offset));
         });
@@ -245,19 +247,24 @@ mod tests {
         feed.push([0.1f32; 4].into_iter(), Instant::now(), Duration::ZERO);
         feed.push([0.2f32; 4].into_iter(), Instant::now(), Duration::ZERO);
 
-        let mut pairing = Pairing::new(meta);
+        let mut meta = meta;
+        let mut pairing = Pairing::default();
         let mut drained = 0;
-        let outcome = pairing.drain(&mut samples, |chunk, _| drained += chunk.len());
+        let outcome = pairing.drain(&mut meta, &mut samples, |chunk, _| drained += chunk.len());
         assert!(!outcome.discontinuity);
         assert_eq!(drained, 4, "orphans wait for the next entry");
 
         feed.push([0.3f32; 4].into_iter(), Instant::now(), Duration::ZERO);
         let mut orphans = 0;
         let mut paired = 0;
-        let outcome = pairing.drain(&mut samples, |chunk, attribution| match attribution {
-            None => orphans += chunk.len(),
-            Some(_) => paired += chunk.len(),
-        });
+        let outcome = pairing.drain(
+            &mut meta,
+            &mut samples,
+            |chunk, attribution| match attribution {
+                None => orphans += chunk.len(),
+                Some(_) => paired += chunk.len(),
+            },
+        );
         assert!(outcome.discontinuity);
         assert_eq!(orphans, 4);
         assert_eq!(paired, 4);

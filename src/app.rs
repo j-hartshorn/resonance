@@ -8,6 +8,7 @@ use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 use tokio::time::{MissedTickBehavior, interval};
 
+use crate::audio::aec::Session;
 use crate::audio::batch::{MetaConsumer, Pairing};
 use crate::audio::capture::{Capture, RingConsumer};
 use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState};
@@ -42,12 +43,19 @@ struct Output {
     latency: Option<Duration>,
 }
 
+struct Aec {
+    session: Session,
+    fed_by_playback: bool,
+}
+
 struct App {
     mode: VisualMode,
     visualiser: Box<dyn Visualiser>,
     sample_rate: u32,
     consumer: RingConsumer,
+    meta: MetaConsumer,
     pairing: Pairing<f32>,
+    reference_pairing: Pairing<[f32; 2]>,
     input_latency: Option<Duration>,
     levels: Vec<f32>,
     error: Arc<OnceLock<String>>,
@@ -55,6 +63,7 @@ struct App {
     view: View,
     playback: Option<PlaybackHandle>,
     output: Option<Output>,
+    aec: Option<Aec>,
 }
 
 impl App {
@@ -70,7 +79,9 @@ impl App {
             mode,
             sample_rate,
             consumer,
-            pairing: Pairing::new(meta),
+            meta,
+            pairing: Pairing::default(),
+            reference_pairing: Pairing::default(),
             input_latency: None,
             levels: Vec::new(),
             error,
@@ -78,6 +89,7 @@ impl App {
             view: View::default(),
             playback: None,
             output: None,
+            aec: None,
         }
     }
 
@@ -178,6 +190,15 @@ impl App {
                 }
                 Outcome::Continue
             }
+            KeyCode::Char('e') => {
+                if self.view == View::Settings && !self.error_observable() {
+                    self.aec = match self.aec.take() {
+                        Some(_) => None,
+                        None => Some(self.aec_session()),
+                    };
+                }
+                Outcome::Continue
+            }
             KeyCode::Char('p') => {
                 if let Some(playback) = &self.playback {
                     playback.request_play();
@@ -189,41 +210,123 @@ impl App {
         }
     }
 
+    fn aec_session(&self) -> Aec {
+        match &self.playback {
+            Some(handle) => Aec {
+                session: Session::playback(
+                    self.sample_rate,
+                    handle.output_rate(),
+                    handle.reference_channels() as u16,
+                ),
+                fed_by_playback: true,
+            },
+            None => Aec {
+                session: Session::silence(self.sample_rate),
+                fed_by_playback: false,
+            },
+        }
+    }
+
     fn frame(&mut self, bucket_width: usize) {
         self.frozen = self.frozen || self.error.get().is_some();
+        self.latch_output();
+        self.drain_reference();
         if self.frozen {
             self.input_latency = None;
         } else {
             self.drain_mic();
             self.levels = self.visualiser.tick(bucket_width).to_vec();
         }
-        if let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) {
-            output.state = playback.state();
-            output.frozen = output.frozen || output.state == PlaybackState::Error;
-            output.latency = playback.output_latency();
-            if !output.frozen {
-                let mut buf = [0.0f32; DRAIN_BUF];
-                loop {
-                    let n = playback.drain_visual(&mut buf);
-                    if n == 0 {
-                        break;
-                    }
-                    output.visualiser.push_samples(&buf[..n]);
-                }
-                output.levels = output.visualiser.tick(bucket_width).to_vec();
+        self.drain_output_visual(bucket_width);
+    }
+
+    fn latch_output(&mut self) {
+        let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) else {
+            return;
+        };
+        output.state = playback.state();
+        let newly_frozen = !output.frozen && output.state == PlaybackState::Error;
+        output.frozen = output.frozen || newly_frozen;
+        output.latency = playback.output_latency();
+        if newly_frozen
+            && let Some(aec) = &mut self.aec
+            && aec.fed_by_playback
+        {
+            *aec = Aec {
+                session: Session::silence(self.sample_rate),
+                fed_by_playback: false,
+            };
+        }
+    }
+
+    fn drain_reference(&mut self) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        let session = self
+            .aec
+            .as_mut()
+            .filter(|aec| aec.fed_by_playback)
+            .map(|aec| &mut aec.session);
+        match session {
+            Some(session) => {
+                self.reference_pairing.drain(
+                    &mut playback.reference_meta,
+                    &mut playback.reference,
+                    |chunk, attribution| session.push_reference(chunk, attribution),
+                );
+            }
+            None => {
+                self.reference_pairing.drain(
+                    &mut playback.reference_meta,
+                    &mut playback.reference,
+                    |_, _| {},
+                );
             }
         }
     }
 
     fn drain_mic(&mut self) {
         let visualiser = &mut self.visualiser;
-        let outcome = self.pairing.drain(&mut self.consumer, |chunk, _| {
-            visualiser.push_samples(chunk)
-        });
+        let outcome = match &mut self.aec {
+            Some(aec) => {
+                let session = &mut aec.session;
+                let mut processed = Vec::new();
+                let outcome =
+                    self.pairing
+                        .drain(&mut self.meta, &mut self.consumer, |chunk, attribution| {
+                            session.push_capture(chunk, attribution, &mut processed);
+                        });
+                visualiser.push_samples(&processed);
+                outcome
+            }
+            None => self
+                .pairing
+                .drain(&mut self.meta, &mut self.consumer, |chunk, _| {
+                    visualiser.push_samples(chunk)
+                }),
+        };
         if outcome.discontinuity {
             self.input_latency = None;
         } else if let Some(entry) = outcome.oldest {
             self.input_latency = Some(entry.device_latency + entry.instant.elapsed());
+        }
+    }
+
+    fn drain_output_visual(&mut self, bucket_width: usize) {
+        let (Some(output), Some(playback)) = (&mut self.output, &mut self.playback) else {
+            return;
+        };
+        if !output.frozen {
+            let mut buf = [0.0f32; DRAIN_BUF];
+            loop {
+                let n = playback.drain_visual(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.visualiser.push_samples(&buf[..n]);
+            }
+            output.levels = output.visualiser.tick(bucket_width).to_vec();
         }
     }
 }
@@ -267,6 +370,7 @@ pub async fn run(
                 let mic_error = app.mic_error();
                 let show_settings = app.show_settings();
                 let latency = app.latency_view();
+                let aec = app.aec.is_some();
                 let playback = app.playback_view();
                 terminal.draw(|frame| {
                     ui::render(
@@ -278,6 +382,7 @@ pub async fn run(
                         show_settings,
                         playback,
                         latency,
+                        aec,
                     )
                 })?;
             }
@@ -305,6 +410,8 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -1454,6 +1561,241 @@ mod tests {
         app.frame(WIDTH);
         assert_eq!(app.consumer.occupied_len(), 0);
         assert!(app.input_latency.is_some());
+    }
+
+    struct TapVisualiser(Rc<RefCell<Vec<f32>>>);
+
+    impl Visualiser for TapVisualiser {
+        fn push_samples(&mut self, samples: &[f32]) {
+            self.0.borrow_mut().extend_from_slice(samples);
+        }
+
+        fn tick(&mut self, _width: usize) -> &[f32] {
+            &[]
+        }
+    }
+
+    fn tap_visualiser(app: &mut App) -> Rc<RefCell<Vec<f32>>> {
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        app.visualiser = Box::new(TapVisualiser(sink.clone()));
+        sink
+    }
+
+    fn enable_aec(app: &mut App) {
+        let view = app.view;
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('e')));
+        app.view = view;
+        assert!(app.aec.is_some(), "enabling must build a session");
+    }
+
+    fn ramp(len: usize) -> Vec<f32> {
+        (0..len).map(|i| i as f32 / len as f32).collect()
+    }
+
+    #[test]
+    fn aec_defaults_off_and_e_toggles_it_in_settings() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        assert!(app.aec.is_none());
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_some());
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_none());
+    }
+
+    #[test]
+    fn e_is_inert_in_controls_and_on_repeat_or_release() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.view = View::Controls;
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_none(), "e in Controls must be inert");
+
+        app.view = View::Settings;
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char('e'), KeyModifiers::NONE, kind);
+            app.on_key(key);
+            assert!(app.aec.is_none(), "{kind:?} must be inert");
+        }
+    }
+
+    #[test]
+    fn e_is_inert_under_latched_and_observable_errors() {
+        let error = Arc::new(OnceLock::new());
+        let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error.clone());
+        app.view = View::Settings;
+        error.set("mic died".to_string()).unwrap();
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(
+            app.aec.is_none(),
+            "e must be inert under an observable but unlatched mic error"
+        );
+        app.frame(WIDTH);
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_none(), "e must be inert after the latch");
+
+        let (mut app, _mic, _renderer, _error) =
+            app_with_sources(RATE, vec![0.1f32; WINDOW], 8 * WINDOW);
+        app.view = View::Settings;
+        app.playback.as_ref().unwrap().fail();
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(
+            app.aec.is_none(),
+            "e must be inert under an observable but unlatched output error"
+        );
+    }
+
+    #[test]
+    fn aec_holds_back_the_ten_ms_remainder() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+
+        push_mic(&mut mic, &vec![0.1f32; 513]);
+        app.frame(WIDTH);
+        assert_eq!(
+            tap.borrow().len(),
+            480,
+            "10 ms framing must hold 33 samples back"
+        );
+    }
+
+    #[test]
+    fn toggling_aec_off_restores_the_direct_path_byte_identically() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+        push_mic(&mut mic, &vec![0.1f32; 513]);
+        app.frame(WIDTH);
+
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_none());
+
+        let direct = ramp(100);
+        push_mic(&mut mic, &direct);
+        app.frame(WIDTH);
+        let seen = tap.borrow();
+        assert_eq!(&seen[seen.len() - 100..], direct.as_slice());
+    }
+
+    #[test]
+    fn toggling_aec_off_and_on_discards_the_staged_remainder() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+        push_mic(&mut mic, &vec![0.1f32; 513]);
+        app.frame(WIDTH);
+        assert_eq!(tap.borrow().len(), 480, "33 samples staged");
+
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('e')));
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.aec.is_some(), "back on with a cold session");
+
+        push_mic(&mut mic, &vec![0.2f32; 447]);
+        app.frame(WIDTH);
+        assert_eq!(
+            tap.borrow().len(),
+            480,
+            "a stale remainder would have completed a frame and emitted 480 more"
+        );
+
+        push_mic(&mut mic, &[0.2f32; 33]);
+        app.frame(WIDTH);
+        assert_eq!(tap.borrow().len(), 960, "447 + 33 completes the next frame");
+    }
+
+    #[test]
+    fn output_failure_swaps_to_a_silence_session_and_discards_queued_reference() {
+        let (mut app, mut mic, mut renderer, _error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 8 * WINDOW);
+        enable_aec(&mut app);
+        assert!(app.aec.as_ref().unwrap().fed_by_playback);
+        let tap = tap_visualiser(&mut app);
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = vec![0.0f32; 1024];
+        renderer.render(&mut out);
+        assert!(
+            app.playback.as_ref().unwrap().reference.occupied_len() > 0,
+            "non-zero reference is queued"
+        );
+
+        app.playback.as_ref().unwrap().fail();
+        app.frame(WIDTH);
+
+        let aec = app.aec.as_ref().unwrap();
+        assert!(!aec.fed_by_playback, "the session must be silence-sourced");
+        assert_eq!(
+            aec.session.staged_reference_len(),
+            0,
+            "queued reference must never reach the rebuilt session"
+        );
+        assert_eq!(
+            app.playback.as_ref().unwrap().reference.occupied_len(),
+            0,
+            "the reference ring must drain fully"
+        );
+
+        push_mic(&mut mic, &vec![0.1f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(tap.borrow().len(), 480, "the mic view stays live");
+    }
+
+    #[test]
+    fn orphan_reference_bypasses_that_frames_capture_byte_identically() {
+        let (mut app, mut mic, mut renderer, _error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 16 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+
+        for _ in 0..65 {
+            let mut out = [0.0f32; 16];
+            renderer.render(&mut out);
+        }
+        app.frame(WIDTH);
+
+        let mut out = [0.0f32; 16];
+        renderer.render(&mut out);
+
+        let capture = ramp(480);
+        push_mic(&mut mic, &capture);
+        app.frame(WIDTH);
+        assert_eq!(
+            tap.borrow().as_slice(),
+            capture.as_slice(),
+            "the lost-metadata frame must bypass byte-identically"
+        );
+        assert_eq!(app.aec.as_ref().unwrap().session.processed_frames(), 0);
+
+        let mut out = [0.0f32; 16];
+        renderer.render(&mut out);
+        push_mic(&mut mic, &vec![0.1f32; 480]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.aec.as_ref().unwrap().session.processed_frames(),
+            1,
+            "processing resumes on the next clean input"
+        );
+    }
+
+    #[test]
+    fn reference_rings_drain_every_frame_with_aec_off() {
+        let (mut app, _mic, mut renderer, _error) =
+            app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 8 * WINDOW);
+        assert!(app.aec.is_none());
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = vec![0.0f32; 1024];
+        renderer.render(&mut out);
+        assert!(app.playback.as_ref().unwrap().reference.occupied_len() > 0);
+
+        app.frame(WIDTH);
+        assert_eq!(app.playback.as_ref().unwrap().reference.occupied_len(), 0);
+        assert_eq!(
+            app.playback.as_ref().unwrap().reference_meta.occupied_len(),
+            0
+        );
     }
 
     #[test]

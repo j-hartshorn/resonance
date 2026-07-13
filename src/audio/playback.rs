@@ -15,7 +15,6 @@ use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 type VisualProducer = ringbuf::HeapProd<f32>;
 type VisualConsumer = ringbuf::HeapCons<f32>;
 pub(crate) type ReferenceConsumer = ringbuf::HeapCons<[f32; 2]>;
-type ReferenceProducer = ringbuf::HeapProd<[f32; 2]>;
 
 #[derive(Debug)]
 pub(crate) enum PlaybackError {
@@ -478,6 +477,7 @@ fn basename(path: &Path) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn test_playback(
     samples: Vec<f32>,
     file_channels: usize,
@@ -490,8 +490,7 @@ pub(crate) fn test_playback(
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
-    let (reference_producer, reference): (ReferenceProducer, _) =
-        HeapRb::<[f32; 2]>::new(reference_capacity).split();
+    let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
     let (reference_meta_producer, reference_meta) =
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let frames = samples.len() / file_channels;

@@ -9,14 +9,21 @@ pub struct Settings<'a> {
     device: &'a str,
     mode: VisualMode,
     playback: Option<PlaybackView<'a>>,
+    aec: bool,
 }
 
 impl<'a> Settings<'a> {
-    pub fn new(device: &'a str, mode: VisualMode, playback: Option<PlaybackView<'a>>) -> Self {
+    pub fn new(
+        device: &'a str,
+        mode: VisualMode,
+        playback: Option<PlaybackView<'a>>,
+        aec: bool,
+    ) -> Self {
         Self {
             device,
             mode,
             playback,
+            aec,
         }
     }
 }
@@ -30,18 +37,21 @@ impl Widget for Settings<'_> {
             VisualMode::Spectrum => "spectrum",
             VisualMode::Amplitude => "amplitude",
         };
+        let aec = if self.aec { "on" } else { "off" };
         let text = match self.playback {
             Some(playback) => format!(
-                "input: {}\noutput: {}\nfile: {}\n[v] visual: {}",
+                "input: {}\noutput: {}\nfile: {}\n[v] visual: {}\n[e] aec: {}",
                 single_line(self.device),
                 single_line(playback.output_device),
                 single_line(playback.file_name),
-                visual
+                visual,
+                aec
             ),
             None => format!(
-                "device: {}\n[v] visual: {}",
+                "device: {}\n[v] visual: {}\n[e] aec: {}",
                 single_line(self.device),
-                visual
+                visual,
+                aec
             ),
         };
         Paragraph::new(text).block(block).render(area, buf);
@@ -93,6 +103,7 @@ mod tests {
             "Extremely Long Microphone Device Label",
             VisualMode::Spectrum,
             None,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 1), "│ device: Extremely Long Mic │");
@@ -103,7 +114,7 @@ mod tests {
     fn amplitude_mode_shows_amplitude_visual_line() {
         let area = Rect::new(0, 0, 30, 5);
         let mut buf = Buffer::empty(area);
-        Settings::new("Test Microphone", VisualMode::Amplitude, None).render(area, &mut buf);
+        Settings::new("Test Microphone", VisualMode::Amplitude, None, false).render(area, &mut buf);
         assert_eq!(row(&buf, 2), "│ [v] visual: amplitude      │");
     }
 
@@ -115,6 +126,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "song.wav")),
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 1), "│ input: Mic                 │");
@@ -131,6 +143,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "a\nb.wav")),
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("file: a\u{fffd}b.wav"));
@@ -146,6 +159,7 @@ mod tests {
             "Mi\rc",
             VisualMode::Spectrum,
             Some(view("Spea\tkers", "so\u{1b}ng.wav")),
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 1), content_row("input: Mi\u{fffd}c"));
@@ -156,6 +170,37 @@ mod tests {
     }
 
     #[test]
+    fn aec_line_renders_in_the_mic_only_branch() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new("Mic", VisualMode::Spectrum, None, false).render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("[e] aec: off"));
+    }
+
+    #[test]
+    fn aec_line_renders_in_the_playback_branch() {
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view("Speakers", "song.wav")),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 4), content_row("[v] visual: spectrum"));
+        assert_eq!(row(&buf, 5), content_row("[e] aec: off"));
+    }
+
+    #[test]
+    fn aec_line_renders_on_when_enabled() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new("Mic", VisualMode::Spectrum, None, true).render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("[e] aec: on"));
+    }
+
+    #[test]
     fn long_basename_clips_on_one_line_without_wrapping() {
         let area = Rect::new(0, 0, 30, 6);
         let mut buf = Buffer::empty(area);
@@ -163,6 +208,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "an-extremely-long-file-name.wav")),
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 3), "│ file: an-extremely-long-fi │");

@@ -113,6 +113,7 @@ pub fn render(
     show_settings: bool,
     playback: Option<PlaybackView>,
     latency: LatencyView,
+    aec: bool,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -127,7 +128,7 @@ pub fn render(
     );
     frame.render_widget(Participants::new(latency), p.participants);
     if show_settings {
-        frame.render_widget(Settings::new(device, mode, playback), p.right);
+        frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
     } else {
         frame.render_widget(Controls::new(playback.map(|v| v.state)), p.right);
     }
@@ -196,6 +197,7 @@ mod tests {
                     show_settings,
                     view,
                     latency,
+                    false,
                 )
             })
             .unwrap();
