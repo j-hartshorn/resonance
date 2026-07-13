@@ -6,10 +6,10 @@ use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
-use ringbuf::traits::Consumer;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::audio::capture::{BatchMeta, Capture, MetaConsumer, RingConsumer};
+use crate::audio::batch::{MetaConsumer, Pairing};
+use crate::audio::capture::{Capture, RingConsumer};
 use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
@@ -47,8 +47,7 @@ struct App {
     visualiser: Box<dyn Visualiser>,
     sample_rate: u32,
     consumer: RingConsumer,
-    meta: MetaConsumer,
-    popped_total: u64,
+    pairing: Pairing<f32>,
     input_latency: Option<Duration>,
     levels: Vec<f32>,
     error: Arc<OnceLock<String>>,
@@ -71,8 +70,7 @@ impl App {
             mode,
             sample_rate,
             consumer,
-            meta,
-            popped_total: 0,
+            pairing: Pairing::new(meta),
             input_latency: None,
             levels: Vec::new(),
             error,
@@ -218,30 +216,13 @@ impl App {
     }
 
     fn drain_mic(&mut self) {
-        let mut discontinuity = false;
-        let mut oldest: Option<BatchMeta> = None;
-        while let Some(entry) = self.meta.try_pop() {
-            discontinuity |= entry.discontinuity;
-            if entry.start_total > self.popped_total {
-                let orphans = entry.start_total - self.popped_total;
-                self.popped_total += drain_to(&mut self.consumer, &mut *self.visualiser, orphans);
-                discontinuity = true;
-            }
-            let drained = drain_to(
-                &mut self.consumer,
-                &mut *self.visualiser,
-                entry.admitted as u64,
-            );
-            self.popped_total += drained;
-            if drained < entry.admitted as u64 {
-                discontinuity = true;
-            } else if oldest.is_none() && entry.admitted > 0 {
-                oldest = Some(entry);
-            }
-        }
-        if discontinuity {
+        let visualiser = &mut self.visualiser;
+        let outcome = self.pairing.drain(&mut self.consumer, |chunk, _| {
+            visualiser.push_samples(chunk)
+        });
+        if outcome.discontinuity {
             self.input_latency = None;
-        } else if let Some(entry) = oldest {
+        } else if let Some(entry) = outcome.oldest {
             self.input_latency = Some(entry.device_latency + entry.instant.elapsed());
         }
     }
@@ -249,21 +230,6 @@ impl App {
 
 fn round_ms(latency: Duration) -> u64 {
     ((latency.as_micros() + 500) / 1000) as u64
-}
-
-fn drain_to(consumer: &mut RingConsumer, visualiser: &mut dyn Visualiser, count: u64) -> u64 {
-    let mut buf = [0.0f32; DRAIN_BUF];
-    let mut remaining = count;
-    while remaining > 0 {
-        let want = remaining.min(DRAIN_BUF as u64) as usize;
-        let n = consumer.pop_slice(&mut buf[..want]);
-        if n == 0 {
-            break;
-        }
-        visualiser.push_samples(&buf[..n]);
-        remaining -= n as u64;
-    }
-    count - remaining
 }
 
 pub async fn run(
@@ -331,7 +297,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::{App, Outcome, View};
-    use crate::audio::capture::{BatchMeta, Feed};
+    use crate::audio::batch::{BatchMeta, Feed};
     use crate::audio::playback::{PlaybackHandle, PlaybackState, Renderer, test_playback};
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
@@ -351,22 +317,22 @@ mod tests {
         sample_cap: usize,
         meta_cap: usize,
         error: Arc<OnceLock<String>>,
-    ) -> (Feed, App) {
+    ) -> (Feed<f32>, App) {
         let (producer, consumer) = HeapRb::<f32>::new(sample_cap).split();
         let (meta_producer, meta) = HeapRb::<BatchMeta>::new(meta_cap).split();
         let app = App::new(consumer, meta, RATE, error);
         (Feed::new(producer, meta_producer), app)
     }
 
-    fn mic_rig(sample_cap: usize) -> (Feed, App) {
+    fn mic_rig(sample_cap: usize) -> (Feed<f32>, App) {
         mic_rig_with(sample_cap, META_CAP, Arc::new(OnceLock::new()))
     }
 
-    fn push_mic(feed: &mut Feed, samples: &[f32]) {
+    fn push_mic(feed: &mut Feed<f32>, samples: &[f32]) {
         push_mic_at(feed, samples, Instant::now(), Duration::ZERO);
     }
 
-    fn push_mic_at(feed: &mut Feed, samples: &[f32], instant: Instant, latency: Duration) {
+    fn push_mic_at(feed: &mut Feed<f32>, samples: &[f32], instant: Instant, latency: Duration) {
         feed.push(samples.iter().copied(), instant, latency);
     }
 
@@ -754,7 +720,7 @@ mod tests {
     }
 
     fn playback_handle(samples: Vec<f32>) -> (PlaybackHandle, Renderer) {
-        test_playback(samples, 1, 1, 48_000, 4096, "Speakers", "song.wav")
+        test_playback(samples, 1, 1, 48_000, 4096, 4096, "Speakers", "song.wav")
     }
 
     fn app_with_playback(samples: Vec<f32>) -> (App, Renderer) {
@@ -835,7 +801,7 @@ mod tests {
         output_rate: u32,
         output_samples: Vec<f32>,
         visual_capacity: usize,
-    ) -> (App, Feed, Renderer, Arc<OnceLock<String>>) {
+    ) -> (App, Feed<f32>, Renderer, Arc<OnceLock<String>>) {
         let error = Arc::new(OnceLock::new());
         let (feed, mut app) = mic_rig_with(8 * WINDOW, META_CAP, error.clone());
         let (handle, renderer) = test_playback(
@@ -843,6 +809,7 @@ mod tests {
             1,
             1,
             output_rate,
+            visual_capacity,
             visual_capacity,
             "Speakers",
             "song.wav",

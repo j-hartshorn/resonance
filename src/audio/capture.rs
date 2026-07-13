@@ -4,66 +4,12 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, Stream};
 use ringbuf::HeapRb;
-use ringbuf::traits::{Producer, Split};
+use ringbuf::traits::Split;
 
+use crate::audio::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
 use crate::tuning::{MIN_RING_CAPACITY, fft_length};
 
 pub type RingConsumer = ringbuf::HeapCons<f32>;
-type RingProducer = ringbuf::HeapProd<f32>;
-pub type MetaConsumer = ringbuf::HeapCons<BatchMeta>;
-pub type MetaProducer = ringbuf::HeapProd<BatchMeta>;
-
-const META_RING_CAPACITY: usize = 64;
-
-#[derive(Clone, Copy, Debug)]
-pub struct BatchMeta {
-    pub instant: Instant,
-    pub device_latency: Duration,
-    pub admitted: usize,
-    pub start_total: u64,
-    pub discontinuity: bool,
-}
-
-pub struct Feed {
-    pub samples: RingProducer,
-    pub meta: MetaProducer,
-    pub total: u64,
-    pending: bool,
-}
-
-impl Feed {
-    pub fn new(samples: RingProducer, meta: MetaProducer) -> Feed {
-        Feed {
-            samples,
-            meta,
-            total: 0,
-            pending: false,
-        }
-    }
-
-    pub fn push(
-        &mut self,
-        batch: impl ExactSizeIterator<Item = f32>,
-        instant: Instant,
-        device_latency: Duration,
-    ) {
-        let offered = batch.len();
-        let admitted = self.samples.push_iter(batch);
-        let entry = BatchMeta {
-            instant,
-            device_latency,
-            admitted,
-            start_total: self.total,
-            discontinuity: self.pending,
-        };
-        self.total += admitted as u64;
-        self.pending = if self.meta.try_push(entry).is_ok() {
-            admitted < offered
-        } else {
-            true
-        };
-    }
-}
 
 fn device_latency(timestamp: cpal::InputStreamTimestamp) -> Duration {
     timestamp.callback.duration_since(timestamp.capture)
@@ -136,7 +82,7 @@ impl Capture {
 
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(sample_rate)).split();
         let (meta_producer, meta) = HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
-        let feed = Feed::new(producer, meta_producer);
+        let feed: Feed<f32> = Feed::new(producer, meta_producer);
         let error = Arc::new(OnceLock::new());
 
         let stream = build_stream(
@@ -169,7 +115,7 @@ fn build_stream(
     config: cpal::StreamConfig,
     format: SampleFormat,
     channels: usize,
-    feed: Feed,
+    feed: Feed<f32>,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError> {
     match format {
@@ -184,7 +130,7 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    mut feed: Feed,
+    mut feed: Feed<f32>,
     error: Arc<OnceLock<String>>,
 ) -> Result<Stream, CaptureError>
 where
@@ -216,78 +162,11 @@ fn first_channel<T: Copy>(frame: &[T], channels: usize) -> impl ExactSizeIterato
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchMeta, CaptureError, Feed, device_latency, first_channel, ring_capacity};
+    use super::{CaptureError, device_latency, first_channel, ring_capacity};
     use cpal::{InputCallbackInfo, InputStreamTimestamp, Sample, SampleFormat, StreamInstant};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Consumer, Producer, Split};
-    use std::time::{Duration, Instant};
-
-    fn feed(
-        sample_cap: usize,
-        meta_cap: usize,
-    ) -> (Feed, super::RingConsumer, super::MetaConsumer) {
-        let (producer, consumer) = HeapRb::<f32>::new(sample_cap).split();
-        let (meta_producer, meta_consumer) = HeapRb::<BatchMeta>::new(meta_cap).split();
-        (Feed::new(producer, meta_producer), consumer, meta_consumer)
-    }
-
-    #[test]
-    fn full_push_records_admitted_equals_offered_without_discontinuity() {
-        let (mut feed, _samples, mut meta) = feed(8, 4);
-        let instant = Instant::now();
-        feed.push(
-            [1.0f32, 2.0, 3.0].into_iter(),
-            instant,
-            Duration::from_millis(5),
-        );
-        let entry = meta.try_pop().unwrap();
-        assert_eq!(entry.admitted, 3);
-        assert_eq!(entry.start_total, 0);
-        assert!(!entry.discontinuity);
-        assert_eq!(entry.instant, instant);
-        assert_eq!(entry.device_latency, Duration::from_millis(5));
-    }
-
-    #[test]
-    fn cumulative_totals_accumulate_across_batches() {
-        let (mut feed, _samples, mut meta) = feed(16, 4);
-        feed.push([0.0f32; 3].into_iter(), Instant::now(), Duration::ZERO);
-        feed.push([0.0f32; 5].into_iter(), Instant::now(), Duration::ZERO);
-        assert_eq!(meta.try_pop().unwrap().start_total, 0);
-        let second = meta.try_pop().unwrap();
-        assert_eq!(second.start_total, 3);
-        assert_eq!(second.admitted, 5);
-    }
-
-    #[test]
-    fn partial_push_marks_the_next_entry_discontinuous() {
-        let (mut feed, _samples, mut meta) = feed(4, 4);
-        feed.push([0.5f32; 6].into_iter(), Instant::now(), Duration::ZERO);
-        feed.push([0.5f32; 2].into_iter(), Instant::now(), Duration::ZERO);
-        let first = meta.try_pop().unwrap();
-        assert_eq!(first.admitted, 4, "full ring must admit fewer than offered");
-        assert!(!first.discontinuity);
-        let second = meta.try_pop().unwrap();
-        assert!(second.discontinuity, "the loss lands on the next entry");
-        assert_eq!(second.start_total, 4);
-    }
-
-    #[test]
-    fn lost_metadata_carries_pending_discontinuity_into_next_entry() {
-        let (mut feed, _samples, mut meta) = feed(64, 1);
-        feed.push([0.1f32; 4].into_iter(), Instant::now(), Duration::ZERO);
-        feed.push([0.2f32; 4].into_iter(), Instant::now(), Duration::ZERO);
-        let first = meta.try_pop().unwrap();
-        assert!(!first.discontinuity);
-        feed.push([0.3f32; 4].into_iter(), Instant::now(), Duration::ZERO);
-        let third = meta.try_pop().unwrap();
-        assert!(third.discontinuity, "lost entry must flag the next one");
-        assert_eq!(
-            third.start_total, 8,
-            "totals must count samples admitted under the lost entry"
-        );
-        assert_eq!(third.admitted, 4);
-    }
+    use std::time::Duration;
 
     fn input_timestamp(capture_ms: u64, callback_ms: u64) -> InputStreamTimestamp {
         InputStreamTimestamp {
