@@ -35,3 +35,5 @@ pub const DECAY_S: f32 = 1.0;
 pub const FPS: u32 = 120;
 /// Minimum mic ring capacity in samples; overflow drops the newest samples.
 pub const MIN_RING_CAPACITY: usize = 16_384;
+/// Dry-mix peak ceiling as linear amplitude (-1 dBFS = 10^(-1/20)); the sum is scaled down only when it exceeds this.
+pub const PEAK_CEILING: f32 = 0.891_250_9;
