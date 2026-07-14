@@ -2,23 +2,25 @@ use crate::tuning::PEAK_CEILING;
 
 pub(crate) fn mix(voices: &[Vec<f32>]) -> Vec<f32> {
     let length = voices.iter().map(Vec::len).max().unwrap_or(0);
-    let mut summed = vec![0.0f32; length];
+    // Summed and scaled in f64: f32 sums can overflow to infinity, and f32
+    // scaling can round the peak one ULP above the ceiling.
+    let mut summed = vec![0.0f64; length];
     for voice in voices {
         for (out, sample) in summed.iter_mut().zip(voice) {
-            *out += sample;
+            *out += f64::from(*sample);
         }
     }
     let peak = summed
         .iter()
-        .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
-    if peak > PEAK_CEILING {
-        // f32 scaling can round the peak one ULP above the ceiling.
-        let scale = f64::from(PEAK_CEILING) / f64::from(peak);
+        .fold(0.0f64, |acc, sample| acc.max(sample.abs()));
+    let ceiling = f64::from(PEAK_CEILING);
+    if peak > ceiling {
+        let scale = ceiling / peak;
         for sample in &mut summed {
-            *sample = (f64::from(*sample) * scale) as f32;
+            *sample *= scale;
         }
     }
-    summed
+    summed.into_iter().map(|sample| sample as f32).collect()
 }
 
 #[cfg(test)]
@@ -84,6 +86,17 @@ mod tests {
     fn all_silent_sum_stays_silent() {
         let voices = vec![vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]];
         assert_eq!(mix(&voices), vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn overflowing_sum_stays_finite_at_the_ceiling() {
+        let voices = vec![vec![f32::MAX, 0.5], vec![f32::MAX, 0.5]];
+        let mixed = mix(&voices);
+        assert!(
+            mixed.iter().all(|sample| sample.is_finite()),
+            "got {mixed:?}"
+        );
+        assert!((peak(&mixed) - PEAK_CEILING).abs() < 1e-6);
     }
 
     #[test]
