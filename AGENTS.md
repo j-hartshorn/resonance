@@ -20,3 +20,7 @@ A spec defines one major vertical change with externally observable end-to-end b
 ## Git history
 
 - Always merge feature branches into `main` with `git merge --no-ff`, even when a fast-forward is possible, so the branch topology remains visible.
+
+## Style
+
+Follow docs/rust-api-style-guide.md when writing rust code
