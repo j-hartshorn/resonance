@@ -1,0 +1,35 @@
+BRIR impulse responses vendored under assets/brir/
+
+Extracted from the BBC R&D / University of Salford bbcrd-brirs dataset,
+licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+
+Source SOFA file:
+  URL:     http://data.bbcarp.org.uk/bbcrd-brirs/sofa/bbcrdlr_all_speakers.sofa
+  Bytes:   674116862
+  SHA-256: 42fcadd1c322d352556cc92b61a5c5339d7b52c9ac63ac96c2dfec06a19cd53f
+  Upstream repo commit: c88a293ed81f4aa820bcbc4138f951552819e001
+
+The source file's embedded License attribute reads:
+  http://creativecommons.org/licenses/by-nc-sa/4.0/
+The upstream repository at the pinned commit licenses the dataset
+CC BY-SA 4.0 (LICENSE and README); that repository licence is taken
+as governing.
+
+Extracted at head orientation 0 degrees. Positive azimuth is the listener's
+left. Emitter positions and receiver (ear) order are read from the file's
+metadata, not from labels. WAV channel 1 is the left ear; 32-bit float
+stereo, 48000 Hz, 16384 frames.
+
+Emitter -> seat mapping (azimuth, elevation as read from the file):
+  M-030.wav  seat R30°   az= -30.000  el=  +0.000
+  M+030.wav  seat L30°   az= +30.000  el=  +0.000
+  M-060.wav  seat R60°   az= -60.000  el=  +0.000
+  M+060.wav  seat L60°   az= +60.000  el=  +0.000
+  M+000.wav  seat 0°     az=  +0.000  el=  +0.000
+
+Vendored WAV SHA-256:
+  M-030.wav  dcb9f6f717c5a44da133cc8d735b39f59ac6ec70ac8ed9de67c8a62d88b45409
+  M+030.wav  7d973f9cd154ad008d68c04e7a45bd7e35c1e0357133671eee2c0c0d0ed8dd22
+  M-060.wav  bb2a8763523d138093a98bee20d2a8c0990c892e3e4259e1c94a8ebdf38db7de
+  M+060.wav  5462706a12297b5ca95eefdbdce79876fa02fd8590776fdd75d076d4017c6a7f
+  M+000.wav  299a176e499f399b5c60401be244078c52943f8c4d69895a16ba9055f04f5f71
