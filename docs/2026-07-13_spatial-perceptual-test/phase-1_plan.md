@@ -99,3 +99,10 @@
 **Files** — Modify: `src/ui/participants.rs`, `src/ui/settings.rs`, `src/ui/layout.rs`, `src/ui/mod.rs`, `src/app.rs`, `src/audio/playback.rs` (the `test_playback` seam must construct handles with arbitrary voice lists so `src/app.rs` tests can build voiceful views; helper shape is implementation detail), `src/ui/snapshots/*` (regenerated).
 
 **Verification** — `cargo test` — green. Manual: two-voice run lists both stems under `◉ you`; mic-only and lone-stereo runs show today's panel.
+
+## Implementation notes (post-landing, for phase 2)
+
+- The extracted loader is `load_source(&[PathBuf], u32) -> Result<Source, PlaybackError>` in `src/audio/playback.rs`; `Source` carries `samples`, `channels`, `voices`, `file_name`. The stereo-among-multiple error is `PlaybackError::StereoVoice(PathBuf)`.
+- `audio::mix::mix` accumulates and applies the ceiling scale in f64, narrowing to f32 once — finite f32 sums can otherwise overflow to infinity, and f32 scaling can round the peak one ULP above `PEAK_CEILING`.
+- `Renderer::new` takes raw `(samples, file_channels, ...)`; `PreparedClip::sample_rate()`/`frames()` and the `sample_rate` field lost their production callers and are gated `#[cfg(test)]` — un-gate them if phase 2's IR decode needs them.
+- The voice-capable test seam is `test_playback_with_voices` (a sibling; `test_playback` delegates with empty voices).
