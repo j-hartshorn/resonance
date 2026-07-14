@@ -19,6 +19,7 @@ pub(crate) type ReferenceConsumer = ringbuf::HeapCons<[f32; 2]>;
 #[derive(Debug)]
 pub(crate) enum PlaybackError {
     Clip(ClipError, PathBuf),
+    StereoVoice(PathBuf),
     NoDefaultDevice,
     DefaultOutputConfig(cpal::Error),
     UnsupportedFormat(SampleFormat),
@@ -30,6 +31,10 @@ impl PlaybackError {
     pub(crate) fn message(&self) -> String {
         match self {
             PlaybackError::Clip(err, path) => err.message(path),
+            PlaybackError::StereoVoice(path) => {
+                let name = path.to_string_lossy();
+                format!("Input file '{name}' is stereo; multi-voice playback requires mono voices.")
+            }
             PlaybackError::NoDefaultDevice => {
                 "No default output device found. Check that headphones or another output device is \
                  connected and enabled."
@@ -129,7 +134,7 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn start(path: &Path) -> Result<Playback, PlaybackError> {
+    pub(crate) fn start(paths: &[PathBuf]) -> Result<Playback, PlaybackError> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -148,9 +153,8 @@ impl Playback {
         let device_channels = supported.channels().max(1) as usize;
         let config = supported.config();
 
-        let clip = PreparedClip::from_path(path, device_rate)
-            .map_err(|err| PlaybackError::Clip(err, path.to_path_buf()))?;
-        let output_rate = clip.sample_rate();
+        let source = load_source(paths, device_rate)?;
+        let output_rate = device_rate;
 
         let shared = Arc::new(Shared::new());
         let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(output_rate)).split();
@@ -159,7 +163,8 @@ impl Playback {
         let (reference_meta_producer, reference_meta) =
             HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
         let renderer = Renderer::new(
-            clip,
+            source.samples,
+            source.channels,
             device_channels,
             shared.clone(),
             producer,
@@ -177,10 +182,50 @@ impl Playback {
             reference_channels: device_channels.min(2),
             output_rate,
             output_device,
-            file_name: basename(path),
+            file_name: source.file_name,
+            voices: source.voices,
         };
         Ok(Playback { stream, handle })
     }
+}
+
+#[derive(Debug)]
+struct Source {
+    samples: Vec<f32>,
+    channels: usize,
+    voices: Vec<String>,
+    file_name: String,
+}
+
+fn load_source(paths: &[PathBuf], target_rate: u32) -> Result<Source, PlaybackError> {
+    let multi_voice = paths.len() > 1;
+    let mut clips = Vec::with_capacity(paths.len());
+    for path in paths {
+        let clip = PreparedClip::from_path(path, target_rate)
+            .map_err(|err| PlaybackError::Clip(err, path.to_path_buf()))?;
+        if multi_voice && clip.channels() != 1 {
+            return Err(PlaybackError::StereoVoice(path.to_path_buf()));
+        }
+        clips.push(clip);
+    }
+    let file_name = basename(&paths[0]);
+    if paths.len() == 1 && clips[0].channels() == 2 {
+        let samples = clips.into_iter().next().unwrap().into_samples();
+        return Ok(Source {
+            samples,
+            channels: 2,
+            voices: Vec::new(),
+            file_name,
+        });
+    }
+    let voices = paths.iter().map(|path| stem(path)).collect();
+    let buffers: Vec<Vec<f32>> = clips.into_iter().map(PreparedClip::into_samples).collect();
+    Ok(Source {
+        samples: super::mix::mix(&buffers),
+        channels: 1,
+        voices,
+        file_name,
+    })
 }
 
 pub(crate) struct PlaybackHandle {
@@ -192,6 +237,7 @@ pub(crate) struct PlaybackHandle {
     output_rate: u32,
     output_device: String,
     file_name: String,
+    voices: Vec<String>,
 }
 
 impl PlaybackHandle {
@@ -242,6 +288,10 @@ impl PlaybackHandle {
         &self.file_name
     }
 
+    pub(crate) fn voices(&self) -> &[String] {
+        &self.voices
+    }
+
     pub(crate) fn drain_visual(&mut self, out: &mut [f32]) -> usize {
         self.visual.pop_slice(out)
     }
@@ -278,16 +328,16 @@ pub(crate) struct Renderer {
 
 impl Renderer {
     fn new(
-        clip: PreparedClip,
+        samples: Vec<f32>,
+        file_channels: usize,
         device_channels: usize,
         shared: Arc<Shared>,
         tap: VisualProducer,
         reference: Feed<[f32; 2]>,
     ) -> Renderer {
-        let file_channels = clip.channels() as usize;
-        let frames = clip.frames();
+        let frames = samples.len() / file_channels;
         Renderer {
-            samples: clip.into_samples(),
+            samples,
             file_channels,
             device_channels,
             frames,
@@ -476,6 +526,12 @@ fn basename(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn test_playback(
@@ -513,6 +569,7 @@ pub(crate) fn test_playback(
         output_rate,
         output_device: output_device.to_string(),
         file_name: file_name.to_string(),
+        voices: Vec::new(),
     };
     (handle, renderer)
 }
@@ -521,12 +578,13 @@ pub(crate) fn test_playback(
 mod tests {
     use super::{
         PlaybackError, PlaybackHandle, PlaybackState, Renderer, State, ensure_supported_format,
-        test_playback,
+        load_source, test_playback,
     };
     use crate::audio::clip::ClipError;
+    use crate::tuning::PEAK_CEILING;
     use cpal::SampleFormat;
     use ringbuf::traits::Consumer;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -1050,6 +1108,199 @@ mod tests {
         assert_eq!(
             unsupported.message(),
             "Input file 'clip.wav' is unsupported: 3 channels."
+        );
+    }
+
+    fn temp_dir(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("resonance-playback-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_wav(path: &Path, channels: u16, sample_rate: u32, samples: &[f32]) {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for &sample in samples {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
+    }
+
+    #[test]
+    fn two_mono_files_mix_to_the_longest_length() {
+        let dir = temp_dir("two_mono_mix");
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        write_wav(&a, 1, 48_000, &[0.5, 0.25, 0.125]);
+        write_wav(&b, 1, 48_000, &[0.25]);
+        let source = load_source(&[a, b], 48_000).unwrap();
+        assert_eq!(source.channels, 1);
+        assert_eq!(source.samples, vec![0.75, 0.25, 0.125]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lone_stereo_file_passes_through_as_stereo() {
+        let dir = temp_dir("lone_stereo");
+        let path = dir.join("music.wav");
+        let samples = vec![0.5, -0.5, 0.25, -0.25];
+        write_wav(&path, 2, 48_000, &samples);
+        let source = load_source(&[path], 48_000).unwrap();
+        assert_eq!(source.channels, 2);
+        assert_eq!(source.samples, samples);
+        assert!(source.voices.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lone_stereo_above_ceiling_is_not_scaled() {
+        let dir = temp_dir("lone_stereo_hot");
+        let path = dir.join("hot.wav");
+        let samples = vec![0.95, -0.95, 0.9, -0.9];
+        write_wav(&path, 2, 48_000, &samples);
+        let source = load_source(&[path], 48_000).unwrap();
+        assert_eq!(source.channels, 2);
+        assert_eq!(source.samples, samples);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stereo_among_multiple_reports_that_file() {
+        let dir = temp_dir("stereo_among");
+        let stereo = dir.join("music.wav");
+        let mono = dir.join("voice.wav");
+        write_wav(&stereo, 2, 48_000, &[0.1, 0.2, 0.3, 0.4]);
+        write_wav(&mono, 1, 48_000, &[0.1, 0.2]);
+        let err = load_source(&[stereo.clone(), mono], 48_000).unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "Input file '{}' is stereo; multi-voice playback requires mono voices.",
+                stereo.display()
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn first_decode_failure_in_cli_order_is_reported() {
+        let dir = temp_dir("first_decode_fail");
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        std::fs::write(&first, b"not a wav").unwrap();
+        std::fs::write(&second, b"also not a wav").unwrap();
+        let err = load_source(&[first.clone(), second], 48_000).unwrap_err();
+        assert!(err.message().starts_with(&format!(
+            "Could not decode input file '{}': ",
+            first.display()
+        )));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stereo_before_undecodable_reports_the_stereo_error() {
+        let dir = temp_dir("stereo_before_bad");
+        let stereo = dir.join("music.wav");
+        let bad = dir.join("bad.wav");
+        write_wav(&stereo, 2, 48_000, &[0.1, 0.2, 0.3, 0.4]);
+        std::fs::write(&bad, b"not a wav").unwrap();
+        let err = load_source(&[stereo.clone(), bad], 48_000).unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "Input file '{}' is stereo; multi-voice playback requires mono voices.",
+                stereo.display()
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lone_mono_file_is_a_one_voice_mix() {
+        let dir = temp_dir("lone_mono");
+        let path = dir.join("alice.wav");
+        write_wav(&path, 1, 48_000, &[0.5, 0.25, 0.125]);
+        let source = load_source(&[path], 48_000).unwrap();
+        assert_eq!(source.channels, 1);
+        assert_eq!(source.samples, vec![0.5, 0.25, 0.125]);
+        assert_eq!(source.voices, vec!["alice".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lone_mono_above_ceiling_is_scaled() {
+        let dir = temp_dir("lone_mono_hot");
+        let path = dir.join("hot.wav");
+        write_wav(&path, 1, 48_000, &[0.95, -0.5]);
+        let source = load_source(&[path], 48_000).unwrap();
+        assert_eq!(source.channels, 1);
+        assert!(peak(&source.samples) <= PEAK_CEILING);
+        assert!((peak(&source.samples) - PEAK_CEILING).abs() < 1e-6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_files_yield_both_stems_and_first_basename() {
+        let dir = temp_dir("two_stems");
+        let a = dir.join("alice.wav");
+        let b = dir.join("bob.wav");
+        write_wav(&a, 1, 48_000, &[0.1]);
+        write_wav(&b, 1, 48_000, &[0.2]);
+        let source = load_source(&[a, b], 48_000).unwrap();
+        assert_eq!(source.voices, vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(source.file_name, "alice.wav");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loaded_voices_render_summed_and_replay_from_zero() {
+        let dir = temp_dir("loaded_render");
+        let a = dir.join("alice.wav");
+        let b = dir.join("bob.wav");
+        write_wav(&a, 1, 48_000, &[0.5, 0.25, 0.125]);
+        write_wav(&b, 1, 48_000, &[0.25, 0.125]);
+        let source = load_source(&[a, b], 48_000).unwrap();
+        assert_eq!(source.channels, 1);
+
+        let (handle, mut renderer) = harness(source.samples, source.channels, 2, 4096);
+        handle.request_play();
+
+        let mut summed = [9.0f32; 4];
+        renderer.render(&mut summed);
+        assert_eq!(summed.to_vec(), vec![0.75, 0.75, 0.375, 0.375]);
+        assert_eq!(handle.state(), PlaybackState::Playing);
+
+        let mut tail = [9.0f32; 4];
+        renderer.render(&mut tail);
+        assert_eq!(tail.to_vec(), vec![0.125, 0.125, 0.0, 0.0]);
+        assert_eq!(handle.state(), PlaybackState::Ended);
+
+        handle.request_play();
+        let mut again = [9.0f32; 4];
+        renderer.render(&mut again);
+        assert_eq!(again.to_vec(), vec![0.75, 0.75, 0.375, 0.375]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stereo_voice_error_renders_with_path_context() {
+        let err = PlaybackError::StereoVoice(PathBuf::from("music.wav"));
+        assert_eq!(
+            err.message(),
+            "Input file 'music.wav' is stereo; multi-voice playback requires mono voices."
         );
     }
 }
