@@ -3,6 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Padding, Paragraph, Widget};
 
 use super::layout::PlaybackView;
+use super::single_line;
 use crate::dsp::VisualMode;
 
 pub struct Settings<'a> {
@@ -39,14 +40,21 @@ impl Widget for Settings<'_> {
         };
         let aec = if self.aec { "on" } else { "off" };
         let text = match self.playback {
-            Some(playback) => format!(
-                "input: {}\noutput: {}\nfile: {}\n[v] visual: {}\n[e] aec: {}",
-                single_line(self.device),
-                single_line(playback.output_device),
-                single_line(playback.file_name),
-                visual,
-                aec
-            ),
+            Some(playback) => {
+                let file_line = if playback.voices.len() > 1 {
+                    format!("files: {}", playback.voices.len())
+                } else {
+                    format!("file: {}", single_line(playback.file_name))
+                };
+                format!(
+                    "input: {}\noutput: {}\n{}\n[v] visual: {}\n[e] aec: {}",
+                    single_line(self.device),
+                    single_line(playback.output_device),
+                    file_line,
+                    visual,
+                    aec
+                )
+            }
             None => format!(
                 "device: {}\n[v] visual: {}\n[e] aec: {}",
                 single_line(self.device),
@@ -56,13 +64,6 @@ impl Widget for Settings<'_> {
         };
         Paragraph::new(text).block(block).render(area, buf);
     }
-}
-
-fn single_line(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
 }
 
 #[cfg(test)]
@@ -92,7 +93,26 @@ mod tests {
             output_device,
             file_name,
             output_levels: &[],
+            voices: &[],
         }
+    }
+
+    fn view_with<'a>(
+        output_device: &'a str,
+        file_name: &'a str,
+        voices: &'a [String],
+    ) -> PlaybackView<'a> {
+        PlaybackView {
+            state: PlaybackState::Ready,
+            output_device,
+            file_name,
+            output_levels: &[],
+            voices,
+        }
+    }
+
+    fn stems(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -198,6 +218,55 @@ mod tests {
         let mut buf = Buffer::empty(area);
         Settings::new("Mic", VisualMode::Spectrum, None, true).render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("[e] aec: on"));
+    }
+
+    #[test]
+    fn single_voice_keeps_the_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        let voices = stems(&["alice"]);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_with("Speakers", "alice.wav", &voices)),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("file: alice.wav"));
+    }
+
+    #[test]
+    fn multiple_voices_show_the_files_count_without_a_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        let voices = stems(&["a", "b", "c"]);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_with("Speakers", "a.wav", &voices)),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("files: 3"));
+        let rendered: Vec<String> = (0..6).map(|y| row(&buf, y)).collect();
+        assert!(
+            rendered.iter().all(|line| !line.contains("file: ")),
+            "no singular file: line with multiple voices"
+        );
+    }
+
+    #[test]
+    fn lone_stereo_keeps_the_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view("Speakers", "music.wav")),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("file: music.wav"));
     }
 
     #[test]

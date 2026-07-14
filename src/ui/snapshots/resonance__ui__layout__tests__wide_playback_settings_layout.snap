@@ -1,13 +1,13 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with(100, 30, VisualMode::Spectrum, false, true,\nSome(PlaybackState::Ready)).backend()"
+expression: "draw_with_voices(100, 30, VisualMode::Spectrum, false, true,\nSome(PlaybackState::Ready), &voices).backend()"
 ---
 "┌ Spectrum ────────────────────────────────────────────────┐┌ Participants ────┐┌ Settings ────────┐"
 "│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ input: Test Micr │"
 "│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ output: Test Spe │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ file: song.wav   │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││ [v] visual: spec │"
-"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││ [e] aec: off     │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ files: 2         │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││ ○ alice          ││ [v] visual: spec │"
+"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││ ○ bob            ││ [e] aec: off     │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █ ││                  ││                  │"
 "│ ███ █ ▃  █  █▁ █ █ ███   █  █ ▃██▁█ █ ██    █  █ █ █▇█ █ ││                  ││                  │"

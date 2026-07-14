@@ -5,27 +5,32 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Padding, Paragraph, Widget};
 
 use super::layout::LatencyView;
+use super::single_line;
 
-pub struct Participants {
+pub struct Participants<'a> {
     latency: LatencyView,
+    voices: &'a [String],
 }
 
-impl Participants {
-    pub fn new(latency: LatencyView) -> Self {
-        Self { latency }
+impl<'a> Participants<'a> {
+    pub fn new(latency: LatencyView, voices: &'a [String]) -> Self {
+        Self { latency, voices }
     }
 }
 
-impl Widget for Participants {
+impl Widget for Participants<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let block = Block::bordered()
             .title(" Participants ")
             .padding(Padding::horizontal(1));
-        let lines = vec![
+        let mut lines = vec![
             Line::raw("◉ you"),
             latency_line("in", self.latency.input),
             latency_line("out", self.latency.output),
         ];
+        for voice in self.voices {
+            lines.push(Line::raw(format!("○ {}", single_line(voice))));
+        }
         Paragraph::new(lines).block(block).render(area, buf);
     }
 }
@@ -49,12 +54,27 @@ mod tests {
     fn render(latency: LatencyView, width: u16) -> Buffer {
         let area = Rect::new(0, 0, width, 6);
         let mut buf = Buffer::empty(area);
-        Participants::new(latency).render(area, &mut buf);
+        Participants::new(latency, &[]).render(area, &mut buf);
         buf
+    }
+
+    fn render_voices(latency: LatencyView, voices: &[String], height: u16) -> Buffer {
+        let area = Rect::new(0, 0, 20, height);
+        let mut buf = Buffer::empty(area);
+        Participants::new(latency, voices).render(area, &mut buf);
+        buf
+    }
+
+    fn stems(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
     }
 
     fn row(buf: &Buffer, y: u16) -> String {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn content(buf: &Buffer, y: u16) -> String {
+        row(buf, y).trim_matches('│').trim().to_string()
     }
 
     fn view(input: Option<u64>, output: Option<u64>) -> LatencyView {
@@ -96,5 +116,52 @@ mod tests {
         let buf = render(view(Some(341), Some(341)), 20);
         assert!(row(&buf, 2).contains("in 341 ms"));
         assert!(row(&buf, 3).contains("out 341 ms"));
+    }
+
+    #[test]
+    fn voices_render_after_the_latency_lines_in_order() {
+        let buf = render_voices(view(Some(8), Some(12)), &stems(&["alice", "bob"]), 10);
+        assert!(row(&buf, 1).contains("\u{25c9} you"));
+        assert!(row(&buf, 2).contains("in 8 ms"));
+        assert!(row(&buf, 3).contains("out 12 ms"));
+        assert!(row(&buf, 4).contains("\u{25cb} alice"));
+        assert!(row(&buf, 5).contains("\u{25cb} bob"));
+    }
+
+    #[test]
+    fn no_voices_renders_only_the_three_lines() {
+        let buf = render_voices(view(Some(8), Some(12)), &[], 10);
+        assert!(row(&buf, 3).contains("out 12 ms"));
+        assert!(
+            content(&buf, 4).is_empty(),
+            "no line follows the latency lines"
+        );
+    }
+
+    #[test]
+    fn five_voices_all_render() {
+        let names = stems(&["one", "two", "three", "four", "five"]);
+        let buf = render_voices(view(Some(8), Some(12)), &names, 12);
+        assert!(row(&buf, 4).contains("\u{25cb} one"));
+        assert!(row(&buf, 5).contains("\u{25cb} two"));
+        assert!(row(&buf, 6).contains("\u{25cb} three"));
+        assert!(row(&buf, 7).contains("\u{25cb} four"));
+        assert!(row(&buf, 8).contains("\u{25cb} five"));
+    }
+
+    #[test]
+    fn control_chars_in_a_stem_render_sanitised_on_one_line() {
+        let buf = render_voices(view(Some(8), Some(12)), &stems(&["a\nb"]), 10);
+        assert!(row(&buf, 4).contains("\u{25cb} a\u{fffd}b"));
+        assert!(
+            content(&buf, 5).is_empty(),
+            "the stem must not spill onto a second line"
+        );
+    }
+
+    #[test]
+    fn voice_lines_are_not_dimmed() {
+        let buf = render_voices(view(Some(8), Some(12)), &stems(&["alice"]), 10);
+        assert!(!buf[(2, 4)].modifier.contains(Modifier::DIM));
     }
 }

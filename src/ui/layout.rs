@@ -18,6 +18,7 @@ pub struct PlaybackView<'a> {
     pub output_device: &'a str,
     pub file_name: &'a str,
     pub output_levels: &'a [f32],
+    pub voices: &'a [String],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -126,7 +127,8 @@ pub fn render(
         Visual::new(levels, output, mode, mic_error, output_error),
         p.visual,
     );
-    frame.render_widget(Participants::new(latency), p.participants);
+    let voices = playback.map(|v| v.voices).unwrap_or(&[]);
+    frame.render_widget(Participants::new(latency, voices), p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
     } else {
@@ -173,6 +175,18 @@ mod tests {
         show_settings: bool,
         playback: Option<PlaybackState>,
     ) -> Terminal<TestBackend> {
+        draw_with_voices(width, height, mode, mic_error, show_settings, playback, &[])
+    }
+
+    fn draw_with_voices(
+        width: u16,
+        height: u16,
+        mode: VisualMode,
+        mic_error: bool,
+        show_settings: bool,
+        playback: Option<PlaybackState>,
+        voices: &[String],
+    ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
@@ -184,6 +198,7 @@ mod tests {
             output_device: "Test Speakers",
             file_name: "song.wav",
             output_levels: &output,
+            voices,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -308,16 +323,51 @@ mod tests {
 
     #[test]
     fn wide_playback_settings_layout() {
+        let voices = ["alice".to_string(), "bob".to_string()];
         insta::assert_snapshot!(
-            draw_with(
+            draw_with_voices(
                 100,
                 30,
                 VisualMode::Spectrum,
                 false,
                 true,
-                Some(PlaybackState::Ready)
+                Some(PlaybackState::Ready),
+                &voices
             )
             .backend()
+        );
+    }
+
+    #[test]
+    fn render_lists_voices_and_files_count_across_panels() {
+        let voices = ["alice".to_string(), "bob".to_string()];
+        let terminal = draw_with_voices(
+            100,
+            30,
+            VisualMode::Spectrum,
+            false,
+            true,
+            Some(PlaybackState::Ready),
+            &voices,
+        );
+        let rendered = format!("{}", terminal.backend());
+        let lines: Vec<&str> = rendered.lines().collect();
+        let alice = lines
+            .iter()
+            .position(|l| l.contains("\u{25cb} alice"))
+            .expect("alice stem in the participants panel");
+        let bob = lines
+            .iter()
+            .position(|l| l.contains("\u{25cb} bob"))
+            .expect("bob stem in the participants panel");
+        assert!(alice < bob, "voices appear in CLI order");
+        assert!(
+            rendered.contains("files: 2"),
+            "settings shows the voice count"
+        );
+        assert!(
+            !rendered.contains("file: "),
+            "no singular file: line with multiple voices"
         );
     }
 

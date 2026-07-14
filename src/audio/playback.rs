@@ -544,6 +544,32 @@ pub(crate) fn test_playback(
     output_device: &str,
     file_name: &str,
 ) -> (PlaybackHandle, Renderer) {
+    test_playback_with_voices(
+        samples,
+        file_channels,
+        device_channels,
+        output_rate,
+        visual_capacity,
+        reference_capacity,
+        output_device,
+        file_name,
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_playback_with_voices(
+    samples: Vec<f32>,
+    file_channels: usize,
+    device_channels: usize,
+    output_rate: u32,
+    visual_capacity: usize,
+    reference_capacity: usize,
+    output_device: &str,
+    file_name: &str,
+    voices: Vec<String>,
+) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
     let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
@@ -569,7 +595,7 @@ pub(crate) fn test_playback(
         output_rate,
         output_device: output_device.to_string(),
         file_name: file_name.to_string(),
-        voices: Vec::new(),
+        voices,
     };
     (handle, renderer)
 }

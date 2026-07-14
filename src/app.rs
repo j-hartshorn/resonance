@@ -128,6 +128,7 @@ impl App {
                 output_device: handle.output_device(),
                 file_name: handle.file_name(),
                 output_levels: &output.levels,
+                voices: handle.voices(),
             }),
             _ => None,
         }
@@ -412,7 +413,9 @@ pub async fn run(
 mod tests {
     use super::{App, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
-    use crate::audio::playback::{PlaybackHandle, PlaybackState, Renderer, test_playback};
+    use crate::audio::playback::{
+        PlaybackHandle, PlaybackState, Renderer, test_playback, test_playback_with_voices,
+    };
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
     use crate::tuning::{DECAY_S, FPS, fft_length};
@@ -844,6 +847,24 @@ mod tests {
         let (handle, renderer) = playback_handle(samples);
         app.attach_playback(handle);
         (app, renderer)
+    }
+
+    #[test]
+    fn view_carries_the_handle_voices_in_order() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _renderer) = test_playback_with_voices(
+            vec![0.1, 0.2],
+            1,
+            1,
+            48_000,
+            4096,
+            4096,
+            "Speakers",
+            "alice.wav",
+            vec!["alice".to_string(), "bob".to_string()],
+        );
+        app.attach_playback(handle);
+        assert_eq!(app.playback_view().unwrap().voices, ["alice", "bob"]);
     }
 
     fn state(app: &App) -> PlaybackState {
