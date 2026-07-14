@@ -1,24 +1,27 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]";
+const USAGE: &str = "Usage: resonance [--input-file FILE]...";
 const ERROR_EXIT: i32 = 2;
+const MAX_INPUT_FILES: usize = 5;
 
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliError> {
     let mut args = args.into_iter();
-    let mut input_file: Option<PathBuf> = None;
+    let mut input_files: Vec<PathBuf> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--input-file" {
-            if input_file.is_some() {
-                return Err(CliError::new("--input-file may be specified only once."));
+            if input_files.len() == MAX_INPUT_FILES {
+                return Err(CliError::new(
+                    "At most five --input-file arguments are allowed.",
+                ));
             }
             let value = args
                 .next()
                 .ok_or_else(|| CliError::new("Missing value for --input-file."))?;
             if value == "--input-file" {
-                return Err(CliError::new("--input-file may be specified only once."));
+                return Err(CliError::new("Missing value for --input-file."));
             }
-            input_file = Some(PathBuf::from(value));
+            input_files.push(PathBuf::from(value));
         } else {
             return Err(CliError::new(format!(
                 "Unexpected argument '{}'.",
@@ -26,16 +29,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
             )));
         }
     }
-    match input_file {
-        Some(path) => Ok(Launch::Playback(path)),
-        None => Ok(Launch::MicOnly),
+    if input_files.is_empty() {
+        Ok(Launch::MicOnly)
+    } else {
+        Ok(Launch::Playback(input_files))
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
     MicOnly,
-    Playback(PathBuf),
+    Playback(Vec<PathBuf>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,7 +69,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]...";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -84,8 +88,118 @@ mod tests {
     fn input_file_selects_playback_with_native_path() {
         assert_eq!(
             parse(args(&["--input-file", "clips/song.wav"])),
-            Ok(Launch::Playback(PathBuf::from("clips/song.wav")))
+            Ok(Launch::Playback(vec![PathBuf::from("clips/song.wav")]))
         );
+    }
+
+    #[test]
+    fn two_input_files_accumulate_in_cli_order() {
+        assert_eq!(
+            parse(args(&[
+                "--input-file",
+                "alice.wav",
+                "--input-file",
+                "bob.wav"
+            ])),
+            Ok(Launch::Playback(vec![
+                PathBuf::from("alice.wav"),
+                PathBuf::from("bob.wav"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn five_input_files_accumulate_in_cli_order() {
+        assert_eq!(
+            parse(args(&[
+                "--input-file",
+                "a.wav",
+                "--input-file",
+                "b.wav",
+                "--input-file",
+                "c.wav",
+                "--input-file",
+                "d.wav",
+                "--input-file",
+                "e.wav",
+            ])),
+            Ok(Launch::Playback(vec![
+                PathBuf::from("a.wav"),
+                PathBuf::from("b.wav"),
+                PathBuf::from("c.wav"),
+                PathBuf::from("d.wav"),
+                PathBuf::from("e.wav"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn sixth_input_file_reports_at_most_five_with_code_two() {
+        let error = err(&[
+            "--input-file",
+            "a.wav",
+            "--input-file",
+            "b.wav",
+            "--input-file",
+            "c.wav",
+            "--input-file",
+            "d.wav",
+            "--input-file",
+            "e.wav",
+            "--input-file",
+            "f.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("At most five --input-file arguments are allowed.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn bare_sixth_flag_reports_at_most_five_not_missing_value() {
+        let error = err(&[
+            "--input-file",
+            "a.wav",
+            "--input-file",
+            "b.wav",
+            "--input-file",
+            "c.wav",
+            "--input-file",
+            "d.wav",
+            "--input-file",
+            "e.wav",
+            "--input-file",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("At most five --input-file arguments are allowed.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn earlier_missing_value_wins_over_the_limit() {
+        let error = err(&[
+            "--input-file",
+            "--input-file",
+            "a.wav",
+            "--input-file",
+            "b.wav",
+            "--input-file",
+            "c.wav",
+            "--input-file",
+            "d.wav",
+            "--input-file",
+            "e.wav",
+            "--input-file",
+            "f.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Missing value for --input-file.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
     }
 
     #[test]
@@ -99,31 +213,32 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_flag_reports_reason_and_usage_with_code_two() {
-        let error = err(&["--input-file", "a.wav", "--input-file", "b.wav"]);
+    fn repeated_identical_paths_are_allowed() {
         assert_eq!(
-            error.report(),
-            format!("--input-file may be specified only once.\n{USAGE}")
+            parse(args(&["--input-file", "a.wav", "--input-file", "a.wav"])),
+            Ok(Launch::Playback(vec![
+                PathBuf::from("a.wav"),
+                PathBuf::from("a.wav"),
+            ]))
         );
-        assert_eq!(error.code(), 2);
     }
 
     #[test]
-    fn adjacent_input_file_flag_is_rejected_as_duplicate() {
+    fn adjacent_input_file_flag_reports_missing_value() {
         let error = err(&["--input-file", "--input-file"]);
         assert_eq!(
             error.report(),
-            format!("--input-file may be specified only once.\n{USAGE}")
+            format!("Missing value for --input-file.\n{USAGE}")
         );
         assert_eq!(error.code(), 2);
     }
 
     #[test]
-    fn adjacent_input_file_flag_before_token_is_rejected_as_duplicate() {
+    fn adjacent_input_file_flag_before_token_reports_missing_value() {
         let error = err(&["--input-file", "--input-file", "b.wav"]);
         assert_eq!(
             error.report(),
-            format!("--input-file may be specified only once.\n{USAGE}")
+            format!("Missing value for --input-file.\n{USAGE}")
         );
         assert_eq!(error.code(), 2);
     }
@@ -132,7 +247,7 @@ mod tests {
     fn dash_prefixed_value_is_preserved_as_a_path() {
         assert_eq!(
             parse(args(&["--input-file", "-weird.wav"])),
-            Ok(Launch::Playback(PathBuf::from("-weird.wav")))
+            Ok(Launch::Playback(vec![PathBuf::from("-weird.wav")]))
         );
     }
 
@@ -168,7 +283,10 @@ mod tests {
 
     fn playback_path(items: &[OsString]) -> PathBuf {
         match parse(items.to_vec()).unwrap() {
-            Launch::Playback(path) => path,
+            Launch::Playback(mut paths) => {
+                assert_eq!(paths.len(), 1, "expected a single playback path");
+                paths.remove(0)
+            }
             other => panic!("expected playback launch, got {other:?}"),
         }
     }
