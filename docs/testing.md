@@ -9,6 +9,8 @@ Testability here is an architecture decision: three seams - each arriving when a
 1. **Audio source/sink as traits.** The pipeline reads from an `AudioSource` (live mic, or a WAV file paced in real time by the sample clock) and writes to an `AudioSink` (output device, or a WAV file capturing exactly what would have hit the headphones). Tests inject known audio and capture real output; CI needs no audio hardware.
 
    The local WAV-playback rung deliberately does *not* adopt these general traits yet. Live mic capture is callback-pushed while file playback is output-callback-pulled, and forcing both timing models through one public trait is premature. Instead it verifies the output path through a timing-specific, hardware-free renderer seam in `audio::playback`: the exact callback core, driven directly by tests with no CPAL stream. General `AudioSource`/`AudioSink` ports move to the later client-core/headless/network rung that actually needs interchangeable sources and sinks.
+
+   The spatial rung adopted the *sink half* concretely: `resonance --input-file ... --render-to out.wav` drives the exact production renderer offline at 48 kHz, faster than real time with no device, and writes the stereo WAV the headphones would have received. `tests/cli.rs` uses it for binary-level E2E: time-separated noise voices rendered through the real BRIRs must come out right-dominant then left-dominant (per-window L/R energy, ~5x measured ratios against 2x margins), inside the peak ceiling, at the exact padded length. The echo path is composed in-process instead: an app-level test feeds rendered playback back as a delayed mic echo through `App::frame` and asserts the canceller attenuates it. The mic-side file source still waits for the rung that needs it.
 2. **Headless mode.** The client runs without the TUI, driven by CLI flags, emitting the join link on stdout. The TUI is just one frontend over the same core.
 3. **Structured event log.** JSON-lines (`peer_connected`, `seat_assigned`, `link_minted`, latency/underrun stats). Tests assert on events, never scrape the TUI.
 
@@ -40,7 +42,7 @@ This one test exercises capture → encode → encrypt → network → decrypt �
 
 ### Spatial audio
 
-Stereo output is measurable. Give each of N clients a distinct tone/band, then in client X's stereo sink measure per-source ILD (left/right energy ratio) and ITD (GCC-PHAT):
+Stereo output is measurable - the single-client version of this already runs in CI via `--render-to` (see above). For N clients: give each a distinct tone/band, then in client X's stereo sink measure per-source ILD (left/right energy ratio) and ITD (GCC-PHAT):
 
 - Each source's measured azimuth matches its seat.
 - **Consistency**: A's measured azimuth for B ≈ −(B's for A).
