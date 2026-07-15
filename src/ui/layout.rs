@@ -6,7 +6,7 @@ use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
-use crate::audio::playback::PlaybackState;
+use crate::audio::playback::{PlaybackState, RenderMode};
 use crate::dsp::VisualMode;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
@@ -19,6 +19,8 @@ pub struct PlaybackView<'a> {
     pub file_name: &'a str,
     pub output_levels: &'a [f32],
     pub voices: &'a [String],
+    pub mode: RenderMode,
+    pub seat_labels: &'a [&'static str],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -128,7 +130,11 @@ pub fn render(
         p.visual,
     );
     let voices = playback.map(|v| v.voices).unwrap_or(&[]);
-    frame.render_widget(Participants::new(latency, voices), p.participants);
+    let seat_labels = playback.map(|v| v.seat_labels).unwrap_or(&[]);
+    frame.render_widget(
+        Participants::new(latency, voices, seat_labels),
+        p.participants,
+    );
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
     } else {
@@ -138,7 +144,9 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{LatencyView, PlaybackView, VisualMode, is_wide, panels, render, visual_content};
+    use super::{
+        LatencyView, PlaybackView, RenderMode, VisualMode, is_wide, panels, render, visual_content,
+    };
     use crate::audio::playback::PlaybackState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -175,9 +183,19 @@ mod tests {
         show_settings: bool,
         playback: Option<PlaybackState>,
     ) -> Terminal<TestBackend> {
-        draw_with_voices(width, height, mode, mic_error, show_settings, playback, &[])
+        draw_with_voices(
+            width,
+            height,
+            mode,
+            mic_error,
+            show_settings,
+            playback,
+            &[],
+            &[],
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_with_voices(
         width: u16,
         height: u16,
@@ -186,6 +204,7 @@ mod tests {
         show_settings: bool,
         playback: Option<PlaybackState>,
         voices: &[String],
+        seat_labels: &[&'static str],
     ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
@@ -199,6 +218,8 @@ mod tests {
             file_name: "song.wav",
             output_levels: &output,
             voices,
+            mode: RenderMode::Spatial,
+            seat_labels,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -332,7 +353,8 @@ mod tests {
                 false,
                 true,
                 Some(PlaybackState::Ready),
-                &voices
+                &voices,
+                &["R30\u{b0}", "L30\u{b0}"]
             )
             .backend()
         );
@@ -349,6 +371,7 @@ mod tests {
             true,
             Some(PlaybackState::Ready),
             &voices,
+            &["R30\u{b0}", "L30\u{b0}"],
         );
         let rendered = format!("{}", terminal.backend());
         let lines: Vec<&str> = rendered.lines().collect();
@@ -368,6 +391,34 @@ mod tests {
         assert!(
             !rendered.contains("file: "),
             "no singular file: line with multiple voices"
+        );
+    }
+
+    #[test]
+    fn wide_voiceful_settings_shows_labels_and_full_render_line() {
+        let voices = ["alice".to_string(), "bob".to_string()];
+        let terminal = draw_with_voices(
+            125,
+            30,
+            VisualMode::Spectrum,
+            false,
+            true,
+            Some(PlaybackState::Ready),
+            &voices,
+            &["R30\u{b0}", "L30\u{b0}"],
+        );
+        let rendered = format!("{}", terminal.backend());
+        assert!(
+            rendered.contains("\u{25cb} alice R30\u{b0}"),
+            "alice carries her seat label"
+        );
+        assert!(
+            rendered.contains("\u{25cb} bob L30\u{b0}"),
+            "bob carries his seat label"
+        );
+        assert!(
+            rendered.contains("[s] render: spatial"),
+            "the full render line fits at 125 columns"
         );
     }
 

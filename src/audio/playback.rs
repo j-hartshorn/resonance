@@ -9,7 +9,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Producer, Split};
 
 use super::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
-use super::brir::Brirs;
+use super::brir::{Brirs, Seat};
 use super::clip::{ClipError, PreparedClip};
 use super::spatial::{self, ModeBuffers};
 use crate::tuning::{CROSSFADE_S, MIN_RING_CAPACITY, fft_length};
@@ -206,10 +206,11 @@ impl Playback {
         let (reference_meta_producer, reference_meta) =
             HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
         let feed = Feed::new(reference_producer, reference_meta_producer);
-        let (renderer, file_name, voices) = match source {
+        let (renderer, file_name, voices, seat_labels) = match source {
             Source::Stereo { samples, file_name } => (
                 Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed),
                 file_name,
+                Vec::new(),
                 Vec::new(),
             ),
             Source::Voices {
@@ -218,8 +219,9 @@ impl Playback {
                 file_name,
             } => {
                 let brirs = Brirs::prepare(device_rate).map_err(PlaybackError::Brir)?;
-                let seat_irs: Vec<&[f32]> =
-                    brirs.assign(buffers.len()).iter().map(|s| s.ir()).collect();
+                let assigned = brirs.assign(buffers.len());
+                let seat_irs: Vec<&[f32]> = assigned.iter().map(|s| s.ir()).collect();
+                let seat_labels: Vec<&'static str> = assigned.iter().map(Seat::label).collect();
                 let modes = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
                 (
                     Renderer::modes(
@@ -232,6 +234,7 @@ impl Playback {
                     ),
                     file_name,
                     voices,
+                    seat_labels,
                 )
             }
         };
@@ -249,6 +252,7 @@ impl Playback {
             output_device,
             file_name,
             voices,
+            seat_labels,
         };
         Ok(Playback { stream, handle })
     }
@@ -302,6 +306,7 @@ pub(crate) struct PlaybackHandle {
     output_device: String,
     file_name: String,
     voices: Vec<String>,
+    seat_labels: Vec<&'static str>,
 }
 
 impl PlaybackHandle {
@@ -360,6 +365,10 @@ impl PlaybackHandle {
         &self.voices
     }
 
+    pub(crate) fn seat_labels(&self) -> &[&'static str] {
+        &self.seat_labels
+    }
+
     pub(crate) fn drain_visual(&mut self, out: &mut [f32]) -> usize {
         self.visual.pop_slice(out)
     }
@@ -370,6 +379,11 @@ impl PlaybackHandle {
 
     pub(crate) fn reference_channels(&self) -> usize {
         self.reference_channels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requested_mode(&self) -> RenderMode {
+        RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
@@ -778,6 +792,7 @@ pub(crate) fn test_playback(
         output_device,
         file_name,
         Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -793,6 +808,7 @@ pub(crate) fn test_playback_with_voices(
     output_device: &str,
     file_name: &str,
     voices: Vec<String>,
+    seat_labels: Vec<&'static str>,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
@@ -822,6 +838,7 @@ pub(crate) fn test_playback_with_voices(
         output_device: output_device.to_string(),
         file_name: file_name.to_string(),
         voices,
+        seat_labels,
     };
     (handle, renderer)
 }
@@ -839,6 +856,7 @@ pub(crate) fn test_playback_with_modes(
     output_device: &str,
     file_name: &str,
     voices: Vec<String>,
+    seat_labels: Vec<&'static str>,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
@@ -872,6 +890,7 @@ pub(crate) fn test_playback_with_modes(
         output_device: output_device.to_string(),
         file_name: file_name.to_string(),
         voices,
+        seat_labels,
     };
     (handle, renderer)
 }
@@ -1618,6 +1637,7 @@ mod tests {
             "test output",
             "test.wav",
             vec!["alice".to_string(), "bob".to_string()],
+            vec!["R30\u{b0}", "L30\u{b0}"],
         )
     }
 
@@ -2011,6 +2031,7 @@ mod tests {
             "test output",
             "test.wav",
             vec!["alice".to_string(), "bob".to_string()],
+            vec!["R30\u{b0}", "L30\u{b0}"],
         );
         handle.request_mode(RenderMode::Dry);
         handle.request_play();
