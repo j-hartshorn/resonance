@@ -97,6 +97,21 @@ mod tests {
         samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum()
     }
 
+    fn ears(ir: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let left = ir.iter().step_by(2).copied().collect();
+        let right = ir.iter().skip(1).step_by(2).copied().collect();
+        (left, right)
+    }
+
+    fn onset(channel: &[f32]) -> usize {
+        let peak = channel.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        let threshold = 0.1 * peak;
+        channel
+            .iter()
+            .position(|&s| s.abs() >= threshold)
+            .expect("a non-silent channel has an onset")
+    }
+
     #[test]
     fn embedded_irs_decode_as_stereo_at_48k() {
         for (bytes, _) in IRS {
@@ -127,6 +142,68 @@ mod tests {
             );
             let energy = energy(seat.ir());
             assert!((energy - 1.0).abs() < 1e-4, "energy {energy}");
+        }
+    }
+
+    #[test]
+    fn every_cli_permitted_voice_count_has_a_seat() {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        assert_eq!(
+            brirs.assign(crate::cli::MAX_INPUT_FILES).len(),
+            crate::cli::MAX_INPUT_FILES,
+            "raising MAX_INPUT_FILES past the seat count would panic at runtime"
+        );
+    }
+
+    #[test]
+    fn each_seat_leads_with_the_ear_its_label_names() {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        for seat in brirs.assign(4) {
+            let (left, right) = ears(seat.ir());
+            let (near, far, ear) = if seat.label().starts_with('L') {
+                (left, right, "left")
+            } else {
+                (right, left, "right")
+            };
+            assert!(
+                onset(&near) < onset(&far),
+                "{}: the {ear} ear must hear the direct sound first",
+                seat.label()
+            );
+            assert!(
+                energy(&near) > 2.0 * energy(&far),
+                "{}: the {ear} ear must carry the dominant energy",
+                seat.label()
+            );
+        }
+    }
+
+    #[test]
+    fn the_centre_seat_is_symmetric_between_ears() {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let (left, right) = ears(brirs.centre().ir());
+        let onset_gap = onset(&left).abs_diff(onset(&right));
+        assert!(onset_gap <= 8, "onset gap {onset_gap} samples");
+        let ratio = energy(&left) / energy(&right);
+        assert!((0.8..=1.25).contains(&ratio), "energy ratio {ratio}");
+    }
+
+    #[test]
+    fn mirrored_seats_swap_their_ear_asymmetry() {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let seats = brirs.assign(4);
+        for (a, b) in [(&seats[0], &seats[1]), (&seats[2], &seats[3])] {
+            let (a_left, a_right) = ears(a.ir());
+            let (b_left, b_right) = ears(b.ir());
+            let a_ratio = energy(&a_right) / energy(&a_left);
+            let b_ratio = energy(&b_left) / energy(&b_right);
+            let skew = a_ratio / b_ratio;
+            assert!(
+                (0.5..=2.0).contains(&skew),
+                "{} vs {}: mirrored energy ratios diverge, skew {skew}",
+                a.label(),
+                b.label()
+            );
         }
     }
 

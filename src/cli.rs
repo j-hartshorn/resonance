@@ -1,15 +1,27 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]...";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]";
 const ERROR_EXIT: i32 = 2;
-const MAX_INPUT_FILES: usize = 5;
+pub(crate) const MAX_INPUT_FILES: usize = 5;
 
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliError> {
     let mut args = args.into_iter();
     let mut input_files: Vec<PathBuf> = Vec::new();
+    let mut render_to: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
-        if arg == "--input-file" {
+        if arg == "--render-to" {
+            if render_to.is_some() {
+                return Err(CliError::new("Only one --render-to argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --render-to."))?;
+            if value == "--render-to" {
+                return Err(CliError::new("Missing value for --render-to."));
+            }
+            render_to = Some(PathBuf::from(value));
+        } else if arg == "--input-file" {
             if input_files.len() == MAX_INPUT_FILES {
                 return Err(CliError::new(
                     "At most five --input-file arguments are allowed.",
@@ -29,10 +41,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
             )));
         }
     }
-    if input_files.is_empty() {
-        Ok(Launch::MicOnly)
-    } else {
-        Ok(Launch::Playback(input_files))
+    match (input_files.is_empty(), render_to) {
+        (true, None) => Ok(Launch::MicOnly),
+        (false, None) => Ok(Launch::Playback(input_files)),
+        (false, Some(output)) => Ok(Launch::Render {
+            input_files,
+            output,
+        }),
+        (true, Some(_)) => Err(CliError::new(
+            "--render-to requires at least one --input-file.",
+        )),
     }
 }
 
@@ -40,6 +58,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
 pub enum Launch {
     MicOnly,
     Playback(Vec<PathBuf>),
+    Render {
+        input_files: Vec<PathBuf>,
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,7 +91,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]...";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -241,6 +263,64 @@ mod tests {
             format!("Missing value for --input-file.\n{USAGE}")
         );
         assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn render_to_with_input_files_selects_render() {
+        assert_eq!(
+            parse(args(&[
+                "--input-file",
+                "a.wav",
+                "--render-to",
+                "out.wav",
+                "--input-file",
+                "b.wav",
+            ])),
+            Ok(Launch::Render {
+                input_files: vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")],
+                output: PathBuf::from("out.wav"),
+            })
+        );
+    }
+
+    #[test]
+    fn render_to_without_input_files_is_a_usage_error() {
+        let error = err(&["--render-to", "out.wav"]);
+        assert_eq!(
+            error.report(),
+            format!("--render-to requires at least one --input-file.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn second_render_to_is_a_usage_error() {
+        let error = err(&[
+            "--input-file",
+            "a.wav",
+            "--render-to",
+            "out.wav",
+            "--render-to",
+            "again.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --render-to argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn render_to_missing_value_is_a_usage_error() {
+        for items in [
+            vec!["--input-file", "a.wav", "--render-to"],
+            vec!["--render-to", "--render-to"],
+        ] {
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --render-to.\n{USAGE}")
+            );
+        }
     }
 
     #[test]

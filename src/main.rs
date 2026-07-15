@@ -27,6 +27,16 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         },
+        Launch::Render {
+            input_files,
+            output,
+        } => match audio::playback::render_to_file(input_files, output) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                eprintln!("{}", err.message());
+                std::process::exit(1);
+            }
+        },
     };
     let capture = match Capture::start() {
         Ok(capture) => capture,

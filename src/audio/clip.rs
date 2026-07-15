@@ -9,6 +9,7 @@ const RESAMPLE_CHUNK_FRAMES: usize = 1024;
 
 // Bound pathological reduced blocks before Rubato allocates its FFT buffers.
 const MAX_RESAMPLE_FFT_FRAMES: usize = 1 << 20;
+const MAX_AMPLITUDE: f32 = 4.0;
 
 #[derive(Debug)]
 pub(crate) enum ClipError {
@@ -83,6 +84,12 @@ impl PreparedClip {
             return Err(ClipError::Decode(
                 "the file contains a non-finite sample".to_string(),
             ));
+        }
+        // Bounded input keeps the resampler's FFT finite; unbounded floats make it panic.
+        if samples.iter().any(|sample| sample.abs() > MAX_AMPLITUDE) {
+            return Err(ClipError::Decode(format!(
+                "the file contains a sample beyond {MAX_AMPLITUDE:.0} times full scale"
+            )));
         }
         let channels = spec.channels;
         let samples = if spec.sample_rate == target_rate {
@@ -450,6 +457,32 @@ mod tests {
                 .unwrap_err();
         let message = err.message(Path::new("clip.wav"));
         assert!(message.starts_with("Could not decode input file 'clip.wav': "));
+    }
+
+    #[test]
+    fn absurd_amplitude_is_rejected_before_resampling() {
+        let samples = vec![3.0e38f32; 4410];
+        let err = PreparedClip::from_reader(Cursor::new(float_wav(1, 44_100, &samples)), 48_000)
+            .unwrap_err();
+        let message = err.message(Path::new("clip.wav"));
+        assert!(message.starts_with("Could not decode input file 'clip.wav': "));
+    }
+
+    #[test]
+    fn absurd_amplitude_is_rejected_at_a_matching_rate() {
+        let err =
+            PreparedClip::from_reader(Cursor::new(float_wav(1, 48_000, &[0.1, 3.0e38])), 48_000)
+                .unwrap_err();
+        let message = err.message(Path::new("clip.wav"));
+        assert!(message.starts_with("Could not decode input file 'clip.wav': "));
+    }
+
+    #[test]
+    fn a_hot_but_plausible_float_survives_decode_and_resample() {
+        let samples = vec![4.0f32; 4410];
+        let clip =
+            PreparedClip::from_reader(Cursor::new(float_wav(1, 44_100, &samples)), 48_000).unwrap();
+        assert!(clip.samples().iter().all(|s| s.is_finite()));
     }
 
     #[test]
