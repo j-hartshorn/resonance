@@ -438,7 +438,7 @@ mod tests {
     use crate::audio::batch::{BatchMeta, Feed};
     use crate::audio::playback::{
         PlaybackHandle, PlaybackState, RenderMode, Renderer, test_playback,
-        test_playback_with_voices,
+        test_playback_with_modes, test_playback_with_voices,
     };
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
@@ -999,6 +999,47 @@ mod tests {
 
     fn requested_mode(app: &App) -> RenderMode {
         app.playback.as_ref().unwrap().requested_mode()
+    }
+
+    #[test]
+    fn settings_s_switches_the_rendered_audio() {
+        let frames = 2_000;
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, mut renderer) = test_playback_with_modes(
+            vec![0.8; frames * 2],
+            vec![0.2; frames * 2],
+            vec![0.5; frames * 2],
+            2,
+            48_000,
+            8192,
+            8192,
+            "Speakers",
+            "alice.wav",
+            vec!["alice".to_string(), "bob".to_string()],
+            vec!["R30\u{b0}", "L30\u{b0}"],
+        );
+        app.attach_playback(handle);
+        app.view = View::Settings;
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = [9.0f32; 2];
+        renderer.render(&mut out);
+        assert_eq!(out, [0.2, 0.2], "playback starts in spatial");
+
+        app.on_key(press(KeyCode::Char('s')));
+        let fade = 480;
+        let mut rest = vec![9.0f32; (fade + 2) * 2];
+        renderer.render(&mut rest);
+        let first = rest[0];
+        assert!(
+            0.2 < first && first < 0.5,
+            "the switch crossfades rather than jumping: {first}"
+        );
+        assert_eq!(
+            rest[rest.len() - 2..],
+            [0.5, 0.5],
+            "pressing s in settings lands the audio on centred"
+        );
     }
 
     #[test]
