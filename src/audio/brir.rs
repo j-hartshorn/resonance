@@ -146,6 +146,16 @@ mod tests {
     }
 
     #[test]
+    fn every_cli_permitted_voice_count_has_a_seat() {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        assert_eq!(
+            brirs.assign(crate::cli::MAX_INPUT_FILES).len(),
+            crate::cli::MAX_INPUT_FILES,
+            "raising MAX_INPUT_FILES past the seat count would panic at runtime"
+        );
+    }
+
+    #[test]
     fn each_seat_leads_with_the_ear_its_label_names() {
         let brirs = Brirs::prepare(48_000).unwrap();
         for seat in brirs.assign(4) {

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "Usage: resonance [--input-file FILE]...";
 const ERROR_EXIT: i32 = 2;
-const MAX_INPUT_FILES: usize = 5;
+pub(crate) const MAX_INPUT_FILES: usize = 5;
 
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliError> {
     let mut args = args.into_iter();
