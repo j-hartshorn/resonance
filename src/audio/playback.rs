@@ -1873,9 +1873,19 @@ mod tests {
             rate,
         );
         handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2], "spatial latched before the switch");
+
         handle.request_mode(RenderMode::Dry);
-        let mut out = vec![9.0f32; frames * 2];
+        let mut out = vec![9.0f32; (frames - 1) * 2];
         renderer.render(&mut out);
+        let w = 1.0 / n as f32;
+        assert!(
+            (out[0] - (0.2 * (1.0 - w) + 0.8 * w)).abs() < 1e-6,
+            "a fade genuinely started before truncation, got {}",
+            out[0]
+        );
         assert_eq!(handle.state(), PlaybackState::Ended);
 
         handle.request_play();
@@ -1885,6 +1895,48 @@ mod tests {
             again,
             [0.8, 0.8],
             "replay clears the truncated fade and latches current = requested at frame zero"
+        );
+    }
+
+    #[test]
+    fn fade_operands_track_the_shared_playhead() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 20;
+        let spatial: Vec<f32> = (0..frames).flat_map(|i| [i as f32 * 0.01; 2]).collect();
+        let dry: Vec<f32> = (0..frames)
+            .flat_map(|i| [0.5 + i as f32 * 0.01; 2])
+            .collect();
+        let (handle, mut renderer) = modes_harness(dry, spatial, vec![0.0; frames * 2], 2, rate);
+        handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.0, 0.0]);
+
+        handle.request_mode(RenderMode::Dry);
+        for i in 0..n {
+            let playhead = 1 + i;
+            let mut f = [9.0f32; 2];
+            renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let old = playhead as f32 * 0.01;
+            let new = 0.5 + playhead as f32 * 0.01;
+            let expected = old * (1.0 - w) + new * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "fade frame {i} must blend the buffers at playhead {playhead}: {} vs {expected}",
+                f[0]
+            );
+            assert_eq!(f[0], f[1]);
+        }
+
+        let mut after = [9.0f32; 2];
+        renderer.render(&mut after);
+        let expected = 0.5 + (1 + n) as f32 * 0.01;
+        assert!(
+            (after[0] - expected).abs() < 1e-6,
+            "post-fade frame reads dry at the advanced playhead: {} vs {expected}",
+            after[0]
         );
     }
 
