@@ -39,6 +39,6 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]...\n"
+        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n"
     );
 }

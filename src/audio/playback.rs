@@ -28,6 +28,7 @@ pub(crate) enum PlaybackError {
     Brir(ClipError),
     BuildStream(cpal::Error),
     PlayStream(cpal::Error),
+    WriteOutput(hound::Error, PathBuf),
 }
 
 impl PlaybackError {
@@ -69,6 +70,10 @@ impl PlaybackError {
             }
             PlaybackError::PlayStream(err) => {
                 format!("Could not start the output stream: {err}.")
+            }
+            PlaybackError::WriteOutput(err, path) => {
+                let name = path.to_string_lossy();
+                format!("Could not write output file '{name}': {err}.")
             }
         }
     }
@@ -205,6 +210,30 @@ impl Playback {
 
         Ok(Playback { stream, handle })
     }
+}
+
+pub(crate) fn render_to_file(paths: &[PathBuf], output: &Path) -> Result<(), PlaybackError> {
+    const RENDER_RATE: u32 = 48_000;
+    let source = load_source(paths, RENDER_RATE)?;
+    let (mut renderer, handle) = prepare_playback(source, RENDER_RATE, 2, String::new())?;
+    handle.request_play();
+    let mut samples = vec![0.0f32; renderer.frames * 2];
+    renderer.render_at(&mut samples, Instant::now(), Duration::ZERO);
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: RENDER_RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let write = |path: &Path| -> Result<(), hound::Error> {
+        let mut writer = hound::WavWriter::create(path, spec)?;
+        for &sample in &samples {
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()
+    };
+    write(output).map_err(|err| PlaybackError::WriteOutput(err, output.to_path_buf()))
 }
 
 fn prepare_playback(
@@ -2157,6 +2186,70 @@ mod tests {
             [0.95, -0.5, 0.25, 0.75],
             "a lone stereo file passes through bit-for-bit with modes inert"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_to_file_writes_the_composed_spatial_mix() {
+        let dir = temp_dir("render_file");
+        let a = dir.join("alice.wav");
+        let b = dir.join("bob.wav");
+        let out = dir.join("out.wav");
+        write_wav(&a, 1, 48_000, &[0.5, -0.25]);
+        write_wav(&b, 1, 48_000, &[0.25]);
+
+        let buffers = voice_buffers(load_source(&[a.clone(), b.clone()], 48_000).unwrap());
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let seat_irs: Vec<&[f32]> = brirs.assign(2).iter().map(|s| s.ir()).collect();
+        let expected = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
+
+        super::render_to_file(&[a, b], &out).unwrap();
+
+        let mut reader = hound::WavReader::open(&out).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+        let written: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(written, expected.spatial);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_to_file_passes_a_lone_stereo_through() {
+        let dir = temp_dir("render_stereo");
+        let path = dir.join("music.wav");
+        let out = dir.join("out.wav");
+        let samples = [0.95f32, -0.5, 0.25, 0.75];
+        write_wav(&path, 2, 48_000, &samples);
+
+        super::render_to_file(&[path], &out).unwrap();
+
+        let mut reader = hound::WavReader::open(&out).unwrap();
+        let written: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(written, samples);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_to_file_reports_an_unwritable_output() {
+        let dir = temp_dir("render_unwritable");
+        let a = dir.join("alice.wav");
+        write_wav(&a, 1, 48_000, &[0.5]);
+        let out = dir.join("missing").join("out.wav");
+
+        let err = super::render_to_file(&[a], &out).unwrap_err();
+        let message = err.message();
+        assert!(
+            message.starts_with(&format!(
+                "Could not write output file '{}': ",
+                out.to_string_lossy()
+            )),
+            "unexpected message: {message}"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
