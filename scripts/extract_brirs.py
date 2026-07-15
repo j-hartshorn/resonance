@@ -64,7 +64,10 @@ def verify_source(path: Path) -> str:
     if not path.exists():
         print(f"error: SOFA file not found: {path}", file=sys.stderr)
         print(f"source: {SOURCE_URL}", file=sys.stderr)
-        print(f"fetch it (674 MB, one-off) with:\n  curl -o {path} {SOURCE_URL}", file=sys.stderr)
+        print(
+            f"fetch it (674 MB, one-off) with:\n  mkdir -p {path.parent} && curl -o {path} {SOURCE_URL}",
+            file=sys.stderr,
+        )
         sys.exit(1)
     size = path.stat().st_size
     if size != EXPECTED_SIZE:
