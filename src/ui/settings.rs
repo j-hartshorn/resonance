@@ -3,6 +3,8 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Padding, Paragraph, Widget};
 
 use super::layout::PlaybackView;
+use super::single_line;
+use crate::audio::playback::RenderMode;
 use crate::dsp::VisualMode;
 
 pub struct Settings<'a> {
@@ -39,14 +41,31 @@ impl Widget for Settings<'_> {
         };
         let aec = if self.aec { "on" } else { "off" };
         let text = match self.playback {
-            Some(playback) => format!(
-                "input: {}\noutput: {}\nfile: {}\n[v] visual: {}\n[e] aec: {}",
-                single_line(self.device),
-                single_line(playback.output_device),
-                single_line(playback.file_name),
-                visual,
-                aec
-            ),
+            Some(playback) => {
+                let file_line = if playback.voices.len() > 1 {
+                    format!("files: {}", playback.voices.len())
+                } else {
+                    format!("file: {}", single_line(playback.file_name))
+                };
+                let base = format!(
+                    "input: {}\noutput: {}\n{}\n[v] visual: {}\n[e] aec: {}",
+                    single_line(self.device),
+                    single_line(playback.output_device),
+                    file_line,
+                    visual,
+                    aec
+                );
+                if playback.voices.is_empty() {
+                    base
+                } else {
+                    let render = match playback.mode {
+                        RenderMode::Spatial => "spatial",
+                        RenderMode::Centred => "centred",
+                        RenderMode::Dry => "dry",
+                    };
+                    format!("{base}\n[s] render: {render}")
+                }
+            }
             None => format!(
                 "device: {}\n[v] visual: {}\n[e] aec: {}",
                 single_line(self.device),
@@ -58,17 +77,10 @@ impl Widget for Settings<'_> {
     }
 }
 
-fn single_line(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{PlaybackView, Settings};
-    use crate::audio::playback::PlaybackState;
+    use crate::audio::playback::{PlaybackState, RenderMode};
     use crate::dsp::VisualMode;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -92,7 +104,42 @@ mod tests {
             output_device,
             file_name,
             output_levels: &[],
+            voices: &[],
+            mode: RenderMode::Spatial,
+            seat_labels: &[],
         }
+    }
+
+    fn view_with<'a>(
+        output_device: &'a str,
+        file_name: &'a str,
+        voices: &'a [String],
+    ) -> PlaybackView<'a> {
+        PlaybackView {
+            state: PlaybackState::Ready,
+            output_device,
+            file_name,
+            output_levels: &[],
+            voices,
+            mode: RenderMode::Spatial,
+            seat_labels: &[],
+        }
+    }
+
+    fn view_render(voices: &[String], mode: RenderMode) -> PlaybackView<'_> {
+        PlaybackView {
+            state: PlaybackState::Ready,
+            output_device: "Speakers",
+            file_name: "alice.wav",
+            output_levels: &[],
+            voices,
+            mode,
+            seat_labels: &[],
+        }
+    }
+
+    fn stems(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -201,6 +248,55 @@ mod tests {
     }
 
     #[test]
+    fn single_voice_keeps_the_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        let voices = stems(&["alice"]);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_with("Speakers", "alice.wav", &voices)),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("file: alice.wav"));
+    }
+
+    #[test]
+    fn multiple_voices_show_the_files_count_without_a_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        let voices = stems(&["a", "b", "c"]);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_with("Speakers", "a.wav", &voices)),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("files: 3"));
+        let rendered: Vec<String> = (0..6).map(|y| row(&buf, y)).collect();
+        assert!(
+            rendered.iter().all(|line| !line.contains("file: ")),
+            "no singular file: line with multiple voices"
+        );
+    }
+
+    #[test]
+    fn lone_stereo_keeps_the_file_line() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view("Speakers", "music.wav")),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 3), content_row("file: music.wav"));
+    }
+
+    #[test]
     fn long_basename_clips_on_one_line_without_wrapping() {
         let area = Rect::new(0, 0, 30, 6);
         let mut buf = Buffer::empty(area);
@@ -213,5 +309,67 @@ mod tests {
         .render(area, &mut buf);
         assert_eq!(row(&buf, 3), "│ file: an-extremely-long-fi │");
         assert_eq!(row(&buf, 4), "│ [v] visual: spectrum       │");
+    }
+
+    #[test]
+    fn voice_mix_shows_the_render_line_after_aec() {
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        let voices = stems(&["alice", "bob"]);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_render(&voices, RenderMode::Spatial)),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 5), content_row("[e] aec: off"));
+        assert_eq!(row(&buf, 6), content_row("[s] render: spatial"));
+    }
+
+    #[test]
+    fn render_line_reflects_the_cycled_mode() {
+        for (mode, label) in [(RenderMode::Centred, "centred"), (RenderMode::Dry, "dry")] {
+            let area = Rect::new(0, 0, 30, 8);
+            let mut buf = Buffer::empty(area);
+            let voices = stems(&["alice", "bob"]);
+            Settings::new(
+                "Mic",
+                VisualMode::Spectrum,
+                Some(view_render(&voices, mode)),
+                false,
+            )
+            .render(area, &mut buf);
+            assert_eq!(row(&buf, 6), content_row(&format!("[s] render: {label}")));
+        }
+    }
+
+    #[test]
+    fn lone_stereo_has_no_render_line() {
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view("Speakers", "music.wav")),
+            false,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 5), content_row("[e] aec: off"));
+        assert!(
+            !(0..8).any(|y| row(&buf, y).contains("render")),
+            "a lone-stereo view must have no [s] render line"
+        );
+    }
+
+    #[test]
+    fn mic_only_has_no_render_line() {
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        Settings::new("Mic", VisualMode::Spectrum, None, false).render(area, &mut buf);
+        assert!(
+            !(0..8).any(|y| row(&buf, y).contains("render")),
+            "a mic-only view must have no [s] render line"
+        );
     }
 }

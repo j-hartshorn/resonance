@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let playback = match &launch {
         Launch::MicOnly => None,
-        Launch::Playback(path) => match Playback::start(path) {
+        Launch::Playback(paths) => match Playback::start(paths) {
             Ok(playback) => Some(playback),
             Err(err) => {
                 eprintln!("{}", err.message());

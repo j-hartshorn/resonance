@@ -11,7 +11,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::audio::aec::Session;
 use crate::audio::batch::{MetaConsumer, Pairing};
 use crate::audio::capture::{Capture, RingConsumer};
-use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState};
+use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState, RenderMode};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
@@ -61,6 +61,7 @@ struct App {
     error: Arc<OnceLock<String>>,
     frozen: bool,
     view: View,
+    render_mode: RenderMode,
     playback: Option<PlaybackHandle>,
     output: Option<Output>,
     aec: Option<Aec>,
@@ -87,6 +88,7 @@ impl App {
             error,
             frozen: false,
             view: View::default(),
+            render_mode: RenderMode::Spatial,
             playback: None,
             output: None,
             aec: None,
@@ -128,6 +130,9 @@ impl App {
                 output_device: handle.output_device(),
                 file_name: handle.file_name(),
                 output_levels: &output.levels,
+                voices: handle.voices(),
+                mode: self.render_mode,
+                seat_labels: handle.seat_labels(),
             }),
             _ => None,
         }
@@ -196,6 +201,25 @@ impl App {
                         Some(_) => None,
                         None => Some(self.aec_session()),
                     };
+                }
+                Outcome::Continue
+            }
+            KeyCode::Char('s') => {
+                if self.view == View::Settings
+                    && !self.error_observable()
+                    && self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|p| !p.voices().is_empty())
+                {
+                    self.render_mode = match self.render_mode {
+                        RenderMode::Spatial => RenderMode::Centred,
+                        RenderMode::Centred => RenderMode::Dry,
+                        RenderMode::Dry => RenderMode::Spatial,
+                    };
+                    if let Some(handle) = &self.playback {
+                        handle.request_mode(self.render_mode);
+                    }
                 }
                 Outcome::Continue
             }
@@ -412,7 +436,10 @@ pub async fn run(
 mod tests {
     use super::{App, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
-    use crate::audio::playback::{PlaybackHandle, PlaybackState, Renderer, test_playback};
+    use crate::audio::playback::{
+        PlaybackHandle, PlaybackState, RenderMode, Renderer, test_playback,
+        test_playback_with_voices,
+    };
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
     use crate::tuning::{DECAY_S, FPS, fft_length};
@@ -846,6 +873,27 @@ mod tests {
         (app, renderer)
     }
 
+    #[test]
+    fn view_carries_the_handle_voices_in_order() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _renderer) = test_playback_with_voices(
+            vec![0.1, 0.2],
+            1,
+            1,
+            48_000,
+            4096,
+            4096,
+            "Speakers",
+            "alice.wav",
+            vec!["alice".to_string(), "bob".to_string()],
+            vec!["R30\u{b0}", "L30\u{b0}"],
+        );
+        app.attach_playback(handle);
+        let view = app.playback_view().unwrap();
+        assert_eq!(view.voices, ["alice", "bob"]);
+        assert_eq!(view.seat_labels, ["R30\u{b0}", "L30\u{b0}"]);
+    }
+
     fn state(app: &App) -> PlaybackState {
         app.playback.as_ref().unwrap().state()
     }
@@ -911,6 +959,178 @@ mod tests {
                 "{kind:?} must not request playback"
             );
         }
+    }
+
+    fn app_with_voices(voices: Vec<String>) -> (App, Renderer) {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, renderer) = test_playback_with_voices(
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            1,
+            1,
+            48_000,
+            4096,
+            4096,
+            "Speakers",
+            "alice.wav",
+            voices,
+            Vec::new(),
+        );
+        app.attach_playback(handle);
+        (app, renderer)
+    }
+
+    fn app_voices_with_error(error: Arc<OnceLock<String>>, voices: Vec<String>) -> App {
+        let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error);
+        let (handle, _renderer) = test_playback_with_voices(
+            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            1,
+            1,
+            48_000,
+            4096,
+            4096,
+            "Speakers",
+            "alice.wav",
+            voices,
+            Vec::new(),
+        );
+        app.attach_playback(handle);
+        app
+    }
+
+    fn requested_mode(app: &App) -> RenderMode {
+        app.playback.as_ref().unwrap().requested_mode()
+    }
+
+    #[test]
+    fn settings_s_cycles_render_mode_and_wraps() {
+        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string(), "bob".to_string()]);
+        app.view = View::Settings;
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Centred);
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Dry);
+        assert_eq!(requested_mode(&app), RenderMode::Dry);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial, "the cycle wraps");
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_controls_is_inert() {
+        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Centred);
+        app.view = View::Controls;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(
+            app.render_mode,
+            RenderMode::Centred,
+            "s in Controls must not cycle or reset the mode"
+        );
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
+    }
+
+    #[test]
+    fn s_inert_when_mic_error_observed_before_frame() {
+        let error = Arc::new(OnceLock::new());
+        let mut app = app_voices_with_error(error.clone(), vec!["alice".to_string()]);
+        app.view = View::Settings;
+        error.set("mic died".to_string()).unwrap();
+        assert!(!app.mic_error(), "no frame has latched the error yet");
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_inert_after_a_latched_mic_error() {
+        let error = Arc::new(OnceLock::new());
+        let mut app = app_voices_with_error(error.clone(), vec!["alice".to_string()]);
+        app.view = View::Settings;
+        error.set("mic died".to_string()).unwrap();
+        app.frame(WIDTH);
+        assert!(app.mic_error());
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_inert_under_a_playback_error() {
+        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+        app.view = View::Settings;
+        app.playback.as_ref().unwrap().fail();
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_on_mic_only_is_inert() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert!(app.playback.is_none());
+    }
+
+    #[test]
+    fn s_on_a_lone_stereo_handle_is_inert() {
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
+        app.view = View::Settings;
+        assert!(app.playback.as_ref().unwrap().voices().is_empty());
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_repeat_and_release_are_inert() {
+        for start in [View::Controls, View::Settings] {
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+                app.view = View::Settings;
+                app.on_key(press(KeyCode::Char('s')));
+                assert_eq!(app.render_mode, RenderMode::Centred);
+                app.view = start;
+                let key = KeyEvent::new_with_kind(KeyCode::Char('s'), KeyModifiers::NONE, kind);
+                app.on_key(key);
+                assert_eq!(
+                    app.render_mode,
+                    RenderMode::Centred,
+                    "{kind:?} from {start:?} must not cycle or reset the mode"
+                );
+                assert_eq!(requested_mode(&app), RenderMode::Centred);
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_mode_survives_play_and_end() {
+        let (mut app, mut renderer) = app_with_voices(vec!["alice".to_string()]);
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Centred, "cycled while Ready");
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
+
+        app.on_key(press(KeyCode::Char('p')));
+        let mut out = [0.0f32; 6];
+        renderer.render(&mut out);
+        assert_eq!(state(&app), PlaybackState::Ended);
+
+        assert_eq!(
+            app.render_mode,
+            RenderMode::Centred,
+            "the accepted mode survives play then Ended"
+        );
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
     }
 
     fn app_with_sources(

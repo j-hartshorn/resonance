@@ -35,3 +35,7 @@ pub const DECAY_S: f32 = 1.0;
 pub const FPS: u32 = 120;
 /// Minimum mic ring capacity in samples; overflow drops the newest samples.
 pub const MIN_RING_CAPACITY: usize = 16_384;
+/// Playback peak ceiling as linear amplitude (-1 dBFS = 10^(-1/20)); one shared factor scales all mode buffers down only when their joint peak exceeds this.
+pub const PEAK_CEILING: f32 = 0.891_250_9;
+/// Linear crossfade duration on a render-mode switch, in seconds; long enough to defeat a click, short enough to feel instant.
+pub const CROSSFADE_S: f32 = 0.010;

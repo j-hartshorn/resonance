@@ -40,6 +40,7 @@ impl ClipError {
 pub(crate) struct PreparedClip {
     samples: Vec<f32>,
     channels: u16,
+    #[cfg(test)]
     sample_rate: u32,
 }
 
@@ -92,6 +93,7 @@ impl PreparedClip {
         Ok(PreparedClip {
             samples,
             channels,
+            #[cfg(test)]
             sample_rate: target_rate,
         })
     }
@@ -109,10 +111,12 @@ impl PreparedClip {
         self.channels
     }
 
+    #[cfg(test)]
     pub(crate) fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
+    #[cfg(test)]
     pub(crate) fn frames(&self) -> usize {
         self.samples.len() / self.channels as usize
     }

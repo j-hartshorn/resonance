@@ -1,14 +1,14 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with(100, 30, VisualMode::Spectrum, false, true,\nSome(PlaybackState::Ready)).backend()"
+expression: "draw_with_voices(100, 30, VisualMode::Spectrum, false, true,\nSome(PlaybackState::Ready), &voices, &[\"R30\\u{b0}\", \"L30\\u{b0}\"]).backend()"
 ---
 "┌ Spectrum ────────────────────────────────────────────────┐┌ Participants ────┐┌ Settings ────────┐"
 "│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ input: Test Micr │"
 "│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ output: Test Spe │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ file: song.wav   │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││ [v] visual: spec │"
-"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││ [e] aec: off     │"
-"│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ files: 2         │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││ ○ alice R30°     ││ [v] visual: spec │"
+"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││ ○ bob L30°       ││ [e] aec: off     │"
+"│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││ [s] render: spat │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █ ││                  ││                  │"
 "│ ███ █ ▃  █  █▁ █ █ ███   █  █ ▃██▁█ █ ██    █  █ █ █▇█ █ ││                  ││                  │"
 "│ ███ █ █  █  ██▂█ █ ███   █  █ █████ █ ██    █  █ █ ███ █ ││                  ││                  │"
