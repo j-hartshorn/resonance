@@ -1864,6 +1864,55 @@ mod tests {
     }
 
     #[test]
+    fn a_playback_echo_cancels_through_the_app_pipeline() {
+        const FRAME: usize = 480;
+        const FRAMES_FED: usize = 600;
+        const TAIL: usize = 20;
+        const ECHO_DELAY: usize = FRAME;
+        const ECHO_GAIN: f32 = 0.5;
+
+        let mut lcg: u64 = 0x2545_F491_4F6C_DD1D;
+        let noise: Vec<f32> = (0..FRAMES_FED * FRAME)
+            .map(|_| {
+                lcg = lcg
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                0.25 * (((lcg >> 33) as f32 / (1u64 << 30) as f32) - 1.0)
+            })
+            .collect();
+
+        let (mut app, mut mic, mut renderer, _error) = app_with_sources(RATE, noise, 8 * WINDOW);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+        app.on_key(press(KeyCode::Char('p')));
+
+        let mut echo_energy = 0.0f64;
+        let mut delay_line = vec![0.0f32; ECHO_DELAY];
+        for i in 0..FRAMES_FED {
+            let mut out = [0.0f32; FRAME];
+            renderer.render(&mut out);
+            delay_line.extend_from_slice(&out);
+            let echo: Vec<f32> = delay_line.drain(..FRAME).map(|s| ECHO_GAIN * s).collect();
+            push_mic(&mut mic, &echo);
+            app.frame(WIDTH);
+            if i >= FRAMES_FED - TAIL {
+                echo_energy += echo
+                    .iter()
+                    .map(|&s| f64::from(s) * f64::from(s))
+                    .sum::<f64>();
+            }
+        }
+
+        let seen = tap.borrow();
+        let out_tail = &seen[seen.len() - TAIL * FRAME..];
+        let out_energy: f64 = out_tail.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        assert!(
+            out_energy < 0.10 * echo_energy,
+            "an echo of playback must cancel end to end: out {out_energy}, echo {echo_energy}"
+        );
+    }
+
+    #[test]
     fn aec_defaults_off_and_e_toggles_it_in_settings() {
         let (_mic, mut app) = mic_rig(WINDOW);
         assert!(app.aec.is_none());
