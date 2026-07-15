@@ -281,6 +281,7 @@ enum Source {
 }
 
 fn load_source(paths: &[PathBuf], target_rate: u32) -> Result<Source, PlaybackError> {
+    assert!(!paths.is_empty(), "the CLI guarantees at least one path");
     let multi_voice = paths.len() > 1;
     let mut clips = Vec::with_capacity(paths.len());
     for path in paths {
