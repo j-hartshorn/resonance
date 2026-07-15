@@ -37,3 +37,5 @@ pub const FPS: u32 = 120;
 pub const MIN_RING_CAPACITY: usize = 16_384;
 /// Dry-mix peak ceiling as linear amplitude (-1 dBFS = 10^(-1/20)); the sum is scaled down only when it exceeds this.
 pub const PEAK_CEILING: f32 = 0.891_250_9;
+/// Linear crossfade duration on a render-mode switch, in seconds; long enough to defeat a click, short enough to feel instant.
+pub const CROSSFADE_S: f32 = 0.010;

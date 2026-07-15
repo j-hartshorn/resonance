@@ -9,8 +9,10 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Producer, Split};
 
 use super::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
+use super::brir::Brirs;
 use super::clip::{ClipError, PreparedClip};
-use crate::tuning::{MIN_RING_CAPACITY, fft_length};
+use super::spatial::{self, ModeBuffers};
+use crate::tuning::{CROSSFADE_S, MIN_RING_CAPACITY, fft_length};
 
 type VisualProducer = ringbuf::HeapProd<f32>;
 type VisualConsumer = ringbuf::HeapCons<f32>;
@@ -23,6 +25,7 @@ pub(crate) enum PlaybackError {
     NoDefaultDevice,
     DefaultOutputConfig(cpal::Error),
     UnsupportedFormat(SampleFormat),
+    Brir(ClipError),
     BuildStream(cpal::Error),
     PlayStream(cpal::Error),
 }
@@ -48,6 +51,19 @@ impl PlaybackError {
                 "The default output device uses an unsupported sample format ({format}). Only f32, \
                  i16 and u16 are supported."
             ),
+            PlaybackError::Brir(err) => {
+                let detail = match err {
+                    ClipError::Read(inner) => inner.to_string(),
+                    ClipError::Decode(reason)
+                    | ClipError::Unsupported(reason)
+                    | ClipError::Prepare(reason) => reason.clone(),
+                    ClipError::Empty => "the impulse response is empty".to_string(),
+                };
+                format!(
+                    "Could not prepare the spatial audio filters for this output device: {detail}. \
+                     Try an output device configured for 44.1 kHz or 48 kHz."
+                )
+            }
             PlaybackError::BuildStream(err) => {
                 format!("Could not open the output stream: {err}.")
             }
@@ -94,10 +110,36 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RenderMode {
+    Spatial,
+    Centred,
+    Dry,
+}
+
+impl RenderMode {
+    fn from_u8(value: u8) -> RenderMode {
+        match value {
+            1 => RenderMode::Centred,
+            2 => RenderMode::Dry,
+            _ => RenderMode::Spatial,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            RenderMode::Spatial => 0,
+            RenderMode::Centred => 1,
+            RenderMode::Dry => 2,
+        }
+    }
+}
+
 const LATENCY_UNSET: u64 = u64::MAX;
 
 struct Shared {
     state: AtomicU8,
+    mode: AtomicU8,
     failed: AtomicBool,
     latency_ns: AtomicU64,
 }
@@ -106,6 +148,7 @@ impl Shared {
     fn new() -> Shared {
         Shared {
             state: AtomicU8::new(State::Ready.as_u8()),
+            mode: AtomicU8::new(RenderMode::Spatial.as_u8()),
             failed: AtomicBool::new(false),
             latency_ns: AtomicU64::new(LATENCY_UNSET),
         }
@@ -162,14 +205,36 @@ impl Playback {
             HeapRb::<[f32; 2]>::new(ring_capacity(output_rate)).split();
         let (reference_meta_producer, reference_meta) =
             HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
-        let renderer = Renderer::new(
-            source.samples,
-            source.channels,
-            device_channels,
-            shared.clone(),
-            producer,
-            Feed::new(reference_producer, reference_meta_producer),
-        );
+        let feed = Feed::new(reference_producer, reference_meta_producer);
+        let (renderer, file_name, voices) = match source {
+            Source::Stereo { samples, file_name } => (
+                Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed),
+                file_name,
+                Vec::new(),
+            ),
+            Source::Voices {
+                buffers,
+                voices,
+                file_name,
+            } => {
+                let brirs = Brirs::prepare(device_rate).map_err(PlaybackError::Brir)?;
+                let seat_irs: Vec<&[f32]> =
+                    brirs.assign(buffers.len()).iter().map(|s| s.ir()).collect();
+                let modes = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
+                (
+                    Renderer::modes(
+                        modes,
+                        device_channels,
+                        device_rate,
+                        shared.clone(),
+                        producer,
+                        feed,
+                    ),
+                    file_name,
+                    voices,
+                )
+            }
+        };
 
         let stream = build_stream(&device, config, format, renderer, shared.clone())?;
         stream.play().map_err(PlaybackError::PlayStream)?;
@@ -182,19 +247,24 @@ impl Playback {
             reference_channels: device_channels.min(2),
             output_rate,
             output_device,
-            file_name: source.file_name,
-            voices: source.voices,
+            file_name,
+            voices,
         };
         Ok(Playback { stream, handle })
     }
 }
 
 #[derive(Debug)]
-struct Source {
-    samples: Vec<f32>,
-    channels: usize,
-    voices: Vec<String>,
-    file_name: String,
+enum Source {
+    Stereo {
+        samples: Vec<f32>,
+        file_name: String,
+    },
+    Voices {
+        buffers: Vec<Vec<f32>>,
+        voices: Vec<String>,
+        file_name: String,
+    },
 }
 
 fn load_source(paths: &[PathBuf], target_rate: u32) -> Result<Source, PlaybackError> {
@@ -211,18 +281,12 @@ fn load_source(paths: &[PathBuf], target_rate: u32) -> Result<Source, PlaybackEr
     let file_name = basename(&paths[0]);
     if paths.len() == 1 && clips[0].channels() == 2 {
         let samples = clips.into_iter().next().unwrap().into_samples();
-        return Ok(Source {
-            samples,
-            channels: 2,
-            voices: Vec::new(),
-            file_name,
-        });
+        return Ok(Source::Stereo { samples, file_name });
     }
     let voices = paths.iter().map(|path| stem(path)).collect();
     let buffers: Vec<Vec<f32>> = clips.into_iter().map(PreparedClip::into_samples).collect();
-    Ok(Source {
-        samples: super::mix::mix(&buffers),
-        channels: 1,
+    Ok(Source::Voices {
+        buffers,
         voices,
         file_name,
     })
@@ -263,6 +327,10 @@ impl PlaybackHandle {
                 State::StartRequested | State::Playing => return,
             }
         }
+    }
+
+    pub(crate) fn request_mode(&self, mode: RenderMode) {
+        self.shared.mode.store(mode.as_u8(), Ordering::Release);
     }
 
     pub(crate) fn state(&self) -> PlaybackState {
@@ -315,9 +383,101 @@ impl PlaybackHandle {
     }
 }
 
+enum Buffers {
+    Legacy {
+        samples: Vec<f32>,
+        file_channels: usize,
+    },
+    Modes {
+        dry: Vec<f32>,
+        spatial: Vec<f32>,
+        centred: Vec<f32>,
+        current: RenderMode,
+        fade: Option<Fade>,
+        fade_frames: usize,
+    },
+}
+
+struct Fade {
+    from: RenderMode,
+    pos: usize,
+}
+
+impl Buffers {
+    fn latch_mode(&mut self, mode: RenderMode) {
+        if let Buffers::Modes { current, fade, .. } = self {
+            *current = mode;
+            *fade = None;
+        }
+    }
+
+    fn render_frame<T>(
+        &mut self,
+        frame: &mut [T],
+        playhead: usize,
+        requested: RenderMode,
+        device_channels: usize,
+    ) -> ([f32; 2], f32)
+    where
+        T: Sample + FromSample<f32>,
+    {
+        match self {
+            Buffers::Legacy {
+                samples,
+                file_channels,
+            } => {
+                let base = playhead * *file_channels;
+                write_frame(frame, samples, base, *file_channels, device_channels)
+            }
+            Buffers::Modes {
+                dry,
+                spatial,
+                centred,
+                current,
+                fade,
+                fade_frames,
+            } => {
+                if fade.is_none() && requested != *current {
+                    *fade = Some(Fade {
+                        from: *current,
+                        pos: 0,
+                    });
+                    *current = requested;
+                }
+                let base = playhead * 2;
+                let n = *fade_frames;
+                let dry = dry.as_slice();
+                let spatial = spatial.as_slice();
+                let centred = centred.as_slice();
+                let (left, right) = match fade {
+                    Some(active) => {
+                        let w = (active.pos + 1) as f32 / n as f32;
+                        let old = mode_slice(active.from, dry, spatial, centred);
+                        let new = mode_slice(*current, dry, spatial, centred);
+                        (
+                            old[base] * (1.0 - w) + new[base] * w,
+                            old[base + 1] * (1.0 - w) + new[base + 1] * w,
+                        )
+                    }
+                    None => {
+                        let cur = mode_slice(*current, dry, spatial, centred);
+                        (cur[base], cur[base + 1])
+                    }
+                };
+                if let Some(active) = fade {
+                    active.pos += 1;
+                    if active.pos >= n {
+                        *fade = None;
+                    }
+                }
+                write_stereo_frame(frame, left, right, device_channels)
+            }
+        }
+    }
+}
+
 pub(crate) struct Renderer {
-    samples: Vec<f32>,
-    file_channels: usize,
+    buffers: Buffers,
     device_channels: usize,
     frames: usize,
     playhead: usize,
@@ -327,7 +487,7 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
-    fn new(
+    fn legacy(
         samples: Vec<f32>,
         file_channels: usize,
         device_channels: usize,
@@ -337,8 +497,39 @@ impl Renderer {
     ) -> Renderer {
         let frames = samples.len() / file_channels;
         Renderer {
-            samples,
-            file_channels,
+            buffers: Buffers::Legacy {
+                samples,
+                file_channels,
+            },
+            device_channels,
+            frames,
+            playhead: 0,
+            shared,
+            tap,
+            reference,
+        }
+    }
+
+    fn modes(
+        modes: ModeBuffers,
+        device_channels: usize,
+        rate: u32,
+        shared: Arc<Shared>,
+        tap: VisualProducer,
+        reference: Feed<[f32; 2]>,
+    ) -> Renderer {
+        assert_eq!(modes.spatial.len(), modes.dry.len());
+        assert_eq!(modes.centred.len(), modes.dry.len());
+        let frames = modes.dry.len() / 2;
+        Renderer {
+            buffers: Buffers::Modes {
+                dry: modes.dry,
+                spatial: modes.spatial,
+                centred: modes.centred,
+                current: RenderMode::Spatial,
+                fade: None,
+                fade_frames: crossfade_frames(rate),
+            },
             device_channels,
             frames,
             playhead: 0,
@@ -366,6 +557,8 @@ impl Renderer {
             let mut state = State::from_u8(self.shared.state.load(Ordering::Acquire));
             if state == State::StartRequested {
                 self.playhead = 0;
+                let mode = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
+                self.buffers.latch_mode(mode);
                 state = State::Playing;
                 self.shared
                     .state
@@ -384,16 +577,18 @@ impl Renderer {
     where
         T: SizedSample + FromSample<f32>,
     {
-        let file_channels = self.file_channels;
         let device_channels = self.device_channels;
         let frames = self.frames;
         let mut offered = 0;
         let mut admitted = 0;
         for frame in output.chunks_mut(device_channels) {
             let (pair, mono) = if self.playhead < frames {
-                let base = self.playhead * file_channels;
+                let requested = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
+                let rendered =
+                    self.buffers
+                        .render_frame(frame, self.playhead, requested, device_channels);
                 self.playhead += 1;
-                write_frame(frame, &self.samples, base, file_channels, device_channels)
+                rendered
             } else {
                 write_silence(frame);
                 ([0.0, 0.0], 0.0)
@@ -447,19 +642,48 @@ where
     } else {
         let left = samples[base];
         let right = samples[base + 1];
-        let mono = 0.5 * (left + right);
-        if device_channels == 1 {
-            frame[0] = T::from_sample(mono);
-            ([mono, 0.0], mono)
-        } else {
-            frame[0] = T::from_sample(left);
-            frame[1] = T::from_sample(right);
-            for slot in frame[2..].iter_mut() {
-                *slot = T::EQUILIBRIUM;
-            }
-            ([left, right], mono)
-        }
+        write_stereo_frame(frame, left, right, device_channels)
     }
+}
+
+fn write_stereo_frame<T>(
+    frame: &mut [T],
+    left: f32,
+    right: f32,
+    device_channels: usize,
+) -> ([f32; 2], f32)
+where
+    T: Sample + FromSample<f32>,
+{
+    let mono = 0.5 * (left + right);
+    if device_channels == 1 {
+        frame[0] = T::from_sample(mono);
+        ([mono, 0.0], mono)
+    } else {
+        frame[0] = T::from_sample(left);
+        frame[1] = T::from_sample(right);
+        for slot in frame[2..].iter_mut() {
+            *slot = T::EQUILIBRIUM;
+        }
+        ([left, right], mono)
+    }
+}
+
+fn mode_slice<'a>(
+    mode: RenderMode,
+    dry: &'a [f32],
+    spatial: &'a [f32],
+    centred: &'a [f32],
+) -> &'a [f32] {
+    match mode {
+        RenderMode::Spatial => spatial,
+        RenderMode::Centred => centred,
+        RenderMode::Dry => dry,
+    }
+}
+
+fn crossfade_frames(rate: u32) -> usize {
+    ((rate as f32 * CROSSFADE_S).round() as usize).max(1)
 }
 
 fn write_silence<T: Sample>(frame: &mut [T]) {
@@ -577,8 +801,60 @@ pub(crate) fn test_playback_with_voices(
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let frames = samples.len() / file_channels;
     let renderer = Renderer {
-        samples,
-        file_channels,
+        buffers: Buffers::Legacy {
+            samples,
+            file_channels,
+        },
+        device_channels,
+        frames,
+        playhead: 0,
+        shared: shared.clone(),
+        tap: producer,
+        reference: Feed::new(reference_producer, reference_meta_producer),
+    };
+    let handle = PlaybackHandle {
+        shared,
+        visual: consumer,
+        reference,
+        reference_meta,
+        reference_channels: device_channels.min(2),
+        output_rate,
+        output_device: output_device.to_string(),
+        file_name: file_name.to_string(),
+        voices,
+    };
+    (handle, renderer)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_playback_with_modes(
+    dry: Vec<f32>,
+    spatial: Vec<f32>,
+    centred: Vec<f32>,
+    device_channels: usize,
+    output_rate: u32,
+    visual_capacity: usize,
+    reference_capacity: usize,
+    output_device: &str,
+    file_name: &str,
+    voices: Vec<String>,
+) -> (PlaybackHandle, Renderer) {
+    let shared = Arc::new(Shared::new());
+    let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
+    let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
+    let (reference_meta_producer, reference_meta) =
+        HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+    let frames = dry.len() / 2;
+    let renderer = Renderer {
+        buffers: Buffers::Modes {
+            dry,
+            spatial,
+            centred,
+            current: RenderMode::Spatial,
+            fade: None,
+            fade_frames: crossfade_frames(output_rate),
+        },
         device_channels,
         frames,
         playhead: 0,
@@ -603,10 +879,13 @@ pub(crate) fn test_playback_with_voices(
 #[cfg(test)]
 mod tests {
     use super::{
-        PlaybackError, PlaybackHandle, PlaybackState, Renderer, State, ensure_supported_format,
-        load_source, test_playback,
+        PlaybackError, PlaybackHandle, PlaybackState, RenderMode, Renderer, Source, State,
+        crossfade_frames, ensure_supported_format, load_source, test_playback,
+        test_playback_with_modes,
     };
+    use crate::audio::brir::Brirs;
     use crate::audio::clip::ClipError;
+    use crate::audio::spatial;
     use crate::tuning::PEAK_CEILING;
     use cpal::SampleFormat;
     use ringbuf::traits::Consumer;
@@ -1164,16 +1443,28 @@ mod tests {
             .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
     }
 
+    fn voice_buffers(source: Source) -> Vec<Vec<f32>> {
+        match source {
+            Source::Voices { buffers, .. } => buffers,
+            other => panic!("expected a voice-mix source, got {other:?}"),
+        }
+    }
+
+    fn render_modes(buffers: &[Vec<f32>]) -> spatial::ModeBuffers {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let seat_irs: Vec<&[f32]> = brirs.assign(buffers.len()).iter().map(|s| s.ir()).collect();
+        spatial::render(buffers, &seat_irs, brirs.centre().ir())
+    }
+
     #[test]
-    fn two_mono_files_mix_to_the_longest_length() {
+    fn two_mono_files_load_as_per_voice_buffers() {
         let dir = temp_dir("two_mono_mix");
         let a = dir.join("a.wav");
         let b = dir.join("b.wav");
         write_wav(&a, 1, 48_000, &[0.5, 0.25, 0.125]);
         write_wav(&b, 1, 48_000, &[0.25]);
-        let source = load_source(&[a, b], 48_000).unwrap();
-        assert_eq!(source.channels, 1);
-        assert_eq!(source.samples, vec![0.75, 0.25, 0.125]);
+        let buffers = voice_buffers(load_source(&[a, b], 48_000).unwrap());
+        assert_eq!(buffers, vec![vec![0.5, 0.25, 0.125], vec![0.25]]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1183,10 +1474,12 @@ mod tests {
         let path = dir.join("music.wav");
         let samples = vec![0.5, -0.5, 0.25, -0.25];
         write_wav(&path, 2, 48_000, &samples);
-        let source = load_source(&[path], 48_000).unwrap();
-        assert_eq!(source.channels, 2);
-        assert_eq!(source.samples, samples);
-        assert!(source.voices.is_empty());
+        match load_source(&[path], 48_000).unwrap() {
+            Source::Stereo {
+                samples: rendered, ..
+            } => assert_eq!(rendered, samples),
+            other => panic!("expected stereo passthrough, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1196,9 +1489,12 @@ mod tests {
         let path = dir.join("hot.wav");
         let samples = vec![0.95, -0.95, 0.9, -0.9];
         write_wav(&path, 2, 48_000, &samples);
-        let source = load_source(&[path], 48_000).unwrap();
-        assert_eq!(source.channels, 2);
-        assert_eq!(source.samples, samples);
+        match load_source(&[path], 48_000).unwrap() {
+            Source::Stereo {
+                samples: rendered, ..
+            } => assert_eq!(rendered, samples),
+            other => panic!("expected stereo passthrough, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1254,14 +1550,19 @@ mod tests {
     }
 
     #[test]
-    fn lone_mono_file_is_a_one_voice_mix() {
+    fn lone_mono_file_loads_as_one_voice() {
         let dir = temp_dir("lone_mono");
         let path = dir.join("alice.wav");
         write_wav(&path, 1, 48_000, &[0.5, 0.25, 0.125]);
-        let source = load_source(&[path], 48_000).unwrap();
-        assert_eq!(source.channels, 1);
-        assert_eq!(source.samples, vec![0.5, 0.25, 0.125]);
-        assert_eq!(source.voices, vec!["alice".to_string()]);
+        match load_source(&[path], 48_000).unwrap() {
+            Source::Voices {
+                buffers, voices, ..
+            } => {
+                assert_eq!(buffers, vec![vec![0.5, 0.25, 0.125]]);
+                assert_eq!(voices, vec!["alice".to_string()]);
+            }
+            other => panic!("expected a one-voice mix, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1270,10 +1571,13 @@ mod tests {
         let dir = temp_dir("lone_mono_hot");
         let path = dir.join("hot.wav");
         write_wav(&path, 1, 48_000, &[0.95, -0.5]);
-        let source = load_source(&[path], 48_000).unwrap();
-        assert_eq!(source.channels, 1);
-        assert!(peak(&source.samples) <= PEAK_CEILING);
-        assert!((peak(&source.samples) - PEAK_CEILING).abs() < 1e-6);
+        let buffers = voice_buffers(load_source(&[path], 48_000).unwrap());
+        let modes = render_modes(&buffers);
+        assert!(peak(&modes.dry) <= PEAK_CEILING);
+        assert!(
+            (peak(&modes.dry) - PEAK_CEILING).abs() < 1e-6,
+            "the shared calibration factor lands the dry peak on the ceiling"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1284,10 +1588,401 @@ mod tests {
         let b = dir.join("bob.wav");
         write_wav(&a, 1, 48_000, &[0.1]);
         write_wav(&b, 1, 48_000, &[0.2]);
-        let source = load_source(&[a, b], 48_000).unwrap();
-        assert_eq!(source.voices, vec!["alice".to_string(), "bob".to_string()]);
-        assert_eq!(source.file_name, "alice.wav");
+        match load_source(&[a, b], 48_000).unwrap() {
+            Source::Voices {
+                voices, file_name, ..
+            } => {
+                assert_eq!(voices, vec!["alice".to_string(), "bob".to_string()]);
+                assert_eq!(file_name, "alice.wav");
+            }
+            other => panic!("expected voices, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn modes_harness(
+        dry: Vec<f32>,
+        spatial: Vec<f32>,
+        centred: Vec<f32>,
+        device_channels: usize,
+        rate: u32,
+    ) -> (PlaybackHandle, Renderer) {
+        test_playback_with_modes(
+            dry,
+            spatial,
+            centred,
+            device_channels,
+            rate,
+            4096,
+            4096,
+            "test output",
+            "test.wav",
+            vec!["alice".to_string(), "bob".to_string()],
+        )
+    }
+
+    #[test]
+    fn fresh_modes_renderer_plays_spatial_by_default() {
+        let (handle, mut renderer) =
+            modes_harness(vec![0.8; 6], vec![0.2; 6], vec![0.5; 6], 2, 48_000);
+        handle.request_play();
+        let mut out = [9.0f32; 6];
+        renderer.render(&mut out);
+        assert_eq!(
+            out.to_vec(),
+            vec![0.2; 6],
+            "the default is spatial renderer-side, without any request"
+        );
+    }
+
+    #[test]
+    fn each_mode_renders_its_own_buffer() {
+        for (mode, value) in [
+            (RenderMode::Spatial, 0.2f32),
+            (RenderMode::Centred, 0.5),
+            (RenderMode::Dry, 0.8),
+        ] {
+            let (handle, mut renderer) =
+                modes_harness(vec![0.8; 6], vec![0.2; 6], vec![0.5; 6], 2, 48_000);
+            handle.request_mode(mode);
+            handle.request_play();
+            let mut out = [9.0f32; 6];
+            renderer.render(&mut out);
+            assert_eq!(out.to_vec(), vec![value; 6], "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn mid_play_switch_crossfades_with_the_pinned_lerp() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 40;
+        let (handle, mut renderer) = modes_harness(
+            vec![0.8; frames * 2],
+            vec![0.2; frames * 2],
+            vec![0.5; frames * 2],
+            2,
+            rate,
+        );
+        handle.request_play();
+
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2], "the frame before the fade is 100% old");
+
+        handle.request_mode(RenderMode::Dry);
+        for i in 0..n {
+            let mut f = [9.0f32; 2];
+            renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "fade frame {i}: {} vs {expected}",
+                f[0]
+            );
+            assert_eq!(f[0], f[1]);
+        }
+
+        let mut after = [9.0f32; 2];
+        renderer.render(&mut after);
+        assert_eq!(
+            after,
+            [0.8, 0.8],
+            "the final fade frame is 100% new; no extra discontinuity sample"
+        );
+    }
+
+    #[test]
+    fn switch_near_end_fades_until_the_buffer_ends() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 6;
+        let (handle, mut renderer) = modes_harness(
+            vec![0.8; frames * 2],
+            vec![0.2; frames * 2],
+            vec![0.5; frames * 2],
+            2,
+            rate,
+        );
+        handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2]);
+
+        let remaining = frames - 1;
+        assert!(
+            remaining < n,
+            "the switch must land fewer than N frames before the end"
+        );
+        handle.request_mode(RenderMode::Dry);
+
+        let mut out = vec![9.0f32; remaining * 2 + 4];
+        renderer.render(&mut out);
+        for i in 0..remaining {
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!(
+                (out[2 * i] - expected).abs() < 1e-6,
+                "truncated fade frame {i}: {} vs {expected}",
+                out[2 * i]
+            );
+        }
+        assert_eq!(
+            &out[remaining * 2..],
+            &[0.0, 0.0, 0.0, 0.0],
+            "EOF pads silence"
+        );
+        assert_eq!(
+            handle.state(),
+            PlaybackState::Ended,
+            "Ended fires at the unchanged buffer end"
+        );
+    }
+
+    #[test]
+    fn request_during_fade_is_deferred_and_coalesced() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 60;
+        let (handle, mut renderer) = modes_harness(
+            vec![0.8; frames * 2],
+            vec![0.2; frames * 2],
+            vec![0.5; frames * 2],
+            2,
+            rate,
+        );
+        handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2]);
+        handle.request_mode(RenderMode::Dry);
+
+        for i in 0..3 {
+            let mut f = [9.0f32; 2];
+            renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!((f[0] - expected).abs() < 1e-6);
+        }
+
+        // Two quick requests mid-fade: the in-flight fade is untouched, only the latest survives.
+        handle.request_mode(RenderMode::Centred);
+        handle.request_mode(RenderMode::Spatial);
+
+        for i in 3..n {
+            let mut f = [9.0f32; 2];
+            renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "the in-flight fade was altered at frame {i}"
+            );
+        }
+
+        // On completion a new fade to the coalesced request (spatial) starts from dry.
+        for i in 0..n {
+            let mut f = [9.0f32; 2];
+            renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.8 * (1.0 - w) + 0.2 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "the coalesced fade is wrong at frame {i}"
+            );
+        }
+
+        let mut after = [9.0f32; 2];
+        renderer.render(&mut after);
+        assert_eq!(after, [0.2, 0.2], "converged to the latest request only");
+    }
+
+    #[test]
+    fn request_while_not_playing_selects_next_play_without_fade() {
+        let (handle, mut renderer) =
+            modes_harness(vec![0.8; 6], vec![0.2; 6], vec![0.5; 6], 2, 48_000);
+        handle.request_mode(RenderMode::Dry);
+        handle.request_play();
+        let mut out = [9.0f32; 6];
+        renderer.render(&mut out);
+        assert_eq!(out.to_vec(), vec![0.8; 6], "dry from frame zero, no fade");
+        assert_eq!(handle.state(), PlaybackState::Ended);
+
+        handle.request_mode(RenderMode::Centred);
+        handle.request_play();
+        let mut again = [9.0f32; 6];
+        renderer.render(&mut again);
+        assert_eq!(
+            again.to_vec(),
+            vec![0.5; 6],
+            "centred from frame zero, no fade"
+        );
+    }
+
+    #[test]
+    fn ended_fires_at_buffer_end_in_every_mode() {
+        for mode in [RenderMode::Spatial, RenderMode::Centred, RenderMode::Dry] {
+            let frames = 4;
+            let (handle, mut renderer) = modes_harness(
+                vec![0.8; frames * 2],
+                vec![0.2; frames * 2],
+                vec![0.5; frames * 2],
+                2,
+                48_000,
+            );
+            handle.request_mode(mode);
+            handle.request_play();
+            let mut out = vec![9.0f32; frames * 2];
+            renderer.render(&mut out);
+            assert_eq!(handle.state(), PlaybackState::Ended, "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn replay_restarts_at_zero_with_no_fade_after_a_switch() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 4;
+        assert!(frames < n, "the fade must be truncated by the buffer end");
+        let (handle, mut renderer) = modes_harness(
+            vec![0.8; frames * 2],
+            vec![0.2; frames * 2],
+            vec![0.5; frames * 2],
+            2,
+            rate,
+        );
+        handle.request_play();
+        handle.request_mode(RenderMode::Dry);
+        let mut out = vec![9.0f32; frames * 2];
+        renderer.render(&mut out);
+        assert_eq!(handle.state(), PlaybackState::Ended);
+
+        handle.request_play();
+        let mut again = [9.0f32; 2];
+        renderer.render(&mut again);
+        assert_eq!(
+            again,
+            [0.8, 0.8],
+            "replay clears the truncated fade and latches current = requested at frame zero"
+        );
+    }
+
+    #[test]
+    fn taps_carry_crossfaded_stereo_and_the_mono_average_during_a_fade() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let frames = 20;
+        let mut spatial = Vec::new();
+        let mut dry = Vec::new();
+        for _ in 0..frames {
+            spatial.push(0.2);
+            spatial.push(0.4);
+            dry.push(0.8);
+            dry.push(0.6);
+        }
+        let (mut handle, mut renderer) =
+            modes_harness(dry, spatial, vec![0.0; frames * 2], 2, rate);
+        handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        handle.request_mode(RenderMode::Dry);
+        let mut f = [9.0f32; 2];
+        renderer.render(&mut f);
+
+        let w = 1.0 / n as f32;
+        let l = 0.2 * (1.0 - w) + 0.8 * w;
+        let r = 0.4 * (1.0 - w) + 0.6 * w;
+
+        let reference = drain_reference(&mut handle);
+        assert_eq!(reference.len(), 2);
+        assert!(
+            (reference[1][0] - l).abs() < 1e-6,
+            "reference L carries the fade"
+        );
+        assert!(
+            (reference[1][1] - r).abs() < 1e-6,
+            "reference R carries the fade"
+        );
+
+        let visual = drain(&mut handle);
+        assert_eq!(visual.len(), 2);
+        assert!(
+            (visual[1] - 0.5 * (l + r)).abs() < 1e-6,
+            "the visual tap is the mono average of the crossfaded frame"
+        );
+    }
+
+    #[test]
+    fn mono_device_output_is_the_lr_average() {
+        let (handle, mut renderer) = modes_harness(
+            vec![0.8; 4],
+            vec![0.6, 0.2, 0.6, 0.2],
+            vec![0.5; 4],
+            1,
+            48_000,
+        );
+        handle.request_play();
+        let mut out = [9.0f32; 2];
+        renderer.render(&mut out);
+        assert!((out[0] - 0.4).abs() < 1e-6, "got {}", out[0]);
+        assert!((out[1] - 0.4).abs() < 1e-6, "got {}", out[1]);
+    }
+
+    #[test]
+    fn crossfade_is_ten_milliseconds_at_the_device_rate() {
+        assert_eq!(crossfade_frames(48_000), 480);
+        assert_eq!(crossfade_frames(44_100), 441);
+        assert_eq!(
+            crossfade_frames(40),
+            1,
+            "the fade never rounds to zero frames"
+        );
+    }
+
+    #[test]
+    fn single_frame_fade_reaches_the_new_mode_immediately() {
+        let rate = 40;
+        assert_eq!(crossfade_frames(rate), 1);
+        let (handle, mut renderer) =
+            modes_harness(vec![0.8; 8], vec![0.2; 8], vec![0.5; 8], 2, rate);
+        handle.request_play();
+        let mut lead = [9.0f32; 2];
+        renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2]);
+
+        handle.request_mode(RenderMode::Dry);
+        let mut fade = [9.0f32; 2];
+        renderer.render(&mut fade);
+        assert_eq!(
+            fade,
+            [0.8, 0.8],
+            "with N = 1 the first fade frame is 100% new"
+        );
+
+        let mut after = [9.0f32; 2];
+        renderer.render(&mut after);
+        assert_eq!(after, [0.8, 0.8]);
+    }
+
+    #[test]
+    fn request_mode_on_the_legacy_path_is_inert() {
+        let samples = vec![0.5f32, -0.5, 0.25, 0.75];
+        let (handle, mut renderer) = harness(samples, 2, 2, 4096);
+        handle.request_mode(RenderMode::Dry);
+        handle.request_play();
+        let mut out = [9.0f32; 2];
+        renderer.render(&mut out);
+        assert_eq!(out, [0.5, -0.5]);
+
+        handle.request_mode(RenderMode::Centred);
+        let mut rest = [9.0f32; 2];
+        renderer.render(&mut rest);
+        assert_eq!(
+            rest,
+            [0.25, 0.75],
+            "mode requests must not alter lone-stereo output"
+        );
     }
 
     #[test]
@@ -1297,28 +1992,62 @@ mod tests {
         let b = dir.join("bob.wav");
         write_wav(&a, 1, 48_000, &[0.5, 0.25, 0.125]);
         write_wav(&b, 1, 48_000, &[0.25, 0.125]);
-        let source = load_source(&[a, b], 48_000).unwrap();
-        assert_eq!(source.channels, 1);
+        let buffers = voice_buffers(load_source(&[a, b], 48_000).unwrap());
+        let modes = render_modes(&buffers);
 
-        let (handle, mut renderer) = harness(source.samples, source.channels, 2, 4096);
+        const IR_FRAMES: usize = 16_384;
+        let longest = 3;
+        let out_frames = longest + IR_FRAMES - 1;
+        assert_eq!(modes.dry.len(), out_frames * 2);
+
+        let (handle, mut renderer) = test_playback_with_modes(
+            modes.dry,
+            modes.spatial,
+            modes.centred,
+            2,
+            48_000,
+            4096,
+            4096,
+            "test output",
+            "test.wav",
+            vec!["alice".to_string(), "bob".to_string()],
+        );
+        handle.request_mode(RenderMode::Dry);
         handle.request_play();
 
-        let mut summed = [9.0f32; 4];
+        let mut summed = [9.0f32; 6];
         renderer.render(&mut summed);
-        assert_eq!(summed.to_vec(), vec![0.75, 0.75, 0.375, 0.375]);
+        assert_eq!(
+            summed.to_vec(),
+            vec![0.75, 0.75, 0.375, 0.375, 0.125, 0.125],
+            "a below-ceiling dry buffer is the bit-exact per-sample sum, L = R"
+        );
         assert_eq!(handle.state(), PlaybackState::Playing);
 
-        let mut tail = [9.0f32; 4];
-        renderer.render(&mut tail);
-        assert_eq!(tail.to_vec(), vec![0.125, 0.125, 0.0, 0.0]);
-        assert_eq!(handle.state(), PlaybackState::Ended);
+        let mut rest = vec![9.0f32; (out_frames - 3) * 2];
+        renderer.render(&mut rest);
+        assert_eq!(
+            handle.state(),
+            PlaybackState::Ended,
+            "Ended fires at longest + ir - 1 frames"
+        );
 
         handle.request_play();
-        let mut again = [9.0f32; 4];
+        let mut again = [9.0f32; 6];
         renderer.render(&mut again);
-        assert_eq!(again.to_vec(), vec![0.75, 0.75, 0.375, 0.375]);
+        assert_eq!(again.to_vec(), vec![0.75, 0.75, 0.375, 0.375, 0.125, 0.125]);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn brir_error_message_is_actionable() {
+        let err = PlaybackError::Brir(ClipError::Prepare("resampler init failed".to_string()));
+        assert_eq!(
+            err.message(),
+            "Could not prepare the spatial audio filters for this output device: resampler init \
+             failed. Try an output device configured for 44.1 kHz or 48 kHz."
+        );
     }
 
     #[test]

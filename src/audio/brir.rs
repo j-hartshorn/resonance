@@ -61,7 +61,7 @@ impl Brirs {
     }
 }
 
-// Scales sum of squares over both channels to 1.0; f64 throughout as in mix::mix so f32 rounding can't drift the energy.
+// Scales sum of squares over both channels to 1.0; f64 throughout so f32 rounding can't drift the energy.
 fn normalise(mut samples: Vec<f32>) -> Vec<f32> {
     let energy: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     if energy > 0.0 {

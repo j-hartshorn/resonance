@@ -407,6 +407,27 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_sums_stay_finite_at_the_shared_ceiling() {
+        let voices = vec![vec![f32::MAX, 0.5], vec![f32::MAX, 0.5]];
+        let ir_frames = 2;
+        let seat0 = impulse_ir(ir_frames, 0, 0.6, 0.4);
+        let seat1 = impulse_ir(ir_frames, 1, 0.3, 0.7);
+        let centre = impulse_ir(ir_frames, 0, 0.5, 0.5);
+        let seat_irs: Vec<&[f32]> = vec![&seat0, &seat1];
+        let out = render(&voices, &seat_irs, &centre);
+        for buf in [&out.dry, &out.spatial, &out.centred] {
+            assert!(buf.iter().all(|s| s.is_finite()), "non-finite present");
+        }
+        let joint = peak_of(&out.dry)
+            .max(peak_of(&out.spatial))
+            .max(peak_of(&out.centred));
+        assert!(
+            (joint - PEAK_CEILING).abs() < 1e-4,
+            "joint peak {joint} vs ceiling {PEAK_CEILING}"
+        );
+    }
+
+    #[test]
     fn all_silent_voices_produce_silent_finite_buffers() {
         let voices = vec![vec![0.0f32; 4], vec![0.0; 4]];
         let ir_frames = 3;
