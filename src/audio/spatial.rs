@@ -11,6 +11,7 @@ pub(crate) struct ModeBuffers {
 
 pub(crate) fn render(voices: &[Vec<f32>], seat_irs: &[&[f32]], centre_ir: &[f32]) -> ModeBuffers {
     assert_eq!(voices.len(), seat_irs.len());
+    assert!(seat_irs.iter().all(|ir| ir.len() == centre_ir.len()));
     let ir_frames = centre_ir.len() / 2;
     let longest = voices.iter().map(Vec::len).max().unwrap_or(0);
     let out_frames = longest + ir_frames - 1;
@@ -368,6 +369,10 @@ mod tests {
             .max(peak_of(&out.spatial))
             .max(peak_of(&out.centred));
         assert!(
+            joint <= PEAK_CEILING,
+            "joint peak {joint} must never exceed the ceiling"
+        );
+        assert!(
             (joint - PEAK_CEILING).abs() < 1e-4,
             "joint peak {joint} vs ceiling {PEAK_CEILING}"
         );
@@ -421,6 +426,10 @@ mod tests {
         let joint = peak_of(&out.dry)
             .max(peak_of(&out.spatial))
             .max(peak_of(&out.centred));
+        assert!(
+            joint <= PEAK_CEILING,
+            "joint peak {joint} must never exceed the ceiling"
+        );
         assert!(
             (joint - PEAK_CEILING).abs() < 1e-4,
             "joint peak {joint} vs ceiling {PEAK_CEILING}"
