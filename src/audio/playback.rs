@@ -197,65 +197,74 @@ impl Playback {
         let config = supported.config();
 
         let source = load_source(paths, device_rate)?;
-        let output_rate = device_rate;
+        let (renderer, handle) =
+            prepare_playback(source, device_rate, device_channels, output_device)?;
 
-        let shared = Arc::new(Shared::new());
-        let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(output_rate)).split();
-        let (reference_producer, reference) =
-            HeapRb::<[f32; 2]>::new(ring_capacity(output_rate)).split();
-        let (reference_meta_producer, reference_meta) =
-            HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
-        let feed = Feed::new(reference_producer, reference_meta_producer);
-        let (renderer, file_name, voices, seat_labels) = match source {
-            Source::Stereo { samples, file_name } => (
-                Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed),
-                file_name,
-                Vec::new(),
-                Vec::new(),
-            ),
-            Source::Voices {
-                buffers,
-                voices,
-                file_name,
-            } => {
-                let brirs = Brirs::prepare(device_rate).map_err(PlaybackError::Brir)?;
-                let assigned = brirs.assign(buffers.len());
-                let seat_irs: Vec<&[f32]> = assigned.iter().map(|s| s.ir()).collect();
-                let seat_labels: Vec<&'static str> = assigned.iter().map(Seat::label).collect();
-                let modes = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
-                (
-                    Renderer::modes(
-                        modes,
-                        device_channels,
-                        device_rate,
-                        shared.clone(),
-                        producer,
-                        feed,
-                    ),
-                    file_name,
-                    voices,
-                    seat_labels,
-                )
-            }
-        };
-
-        let stream = build_stream(&device, config, format, renderer, shared.clone())?;
+        let stream = build_stream(&device, config, format, renderer, handle.shared.clone())?;
         stream.play().map_err(PlaybackError::PlayStream)?;
 
-        let handle = PlaybackHandle {
-            shared,
-            visual: consumer,
-            reference,
-            reference_meta,
-            reference_channels: device_channels.min(2),
-            output_rate,
-            output_device,
-            file_name,
-            voices,
-            seat_labels,
-        };
         Ok(Playback { stream, handle })
     }
+}
+
+fn prepare_playback(
+    source: Source,
+    device_rate: u32,
+    device_channels: usize,
+    output_device: String,
+) -> Result<(Renderer, PlaybackHandle), PlaybackError> {
+    let shared = Arc::new(Shared::new());
+    let (producer, consumer) = HeapRb::<f32>::new(ring_capacity(device_rate)).split();
+    let (reference_producer, reference) =
+        HeapRb::<[f32; 2]>::new(ring_capacity(device_rate)).split();
+    let (reference_meta_producer, reference_meta) =
+        HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+    let feed = Feed::new(reference_producer, reference_meta_producer);
+    let (renderer, file_name, voices, seat_labels) = match source {
+        Source::Stereo { samples, file_name } => (
+            Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed),
+            file_name,
+            Vec::new(),
+            Vec::new(),
+        ),
+        Source::Voices {
+            buffers,
+            voices,
+            file_name,
+        } => {
+            let brirs = Brirs::prepare(device_rate).map_err(PlaybackError::Brir)?;
+            let assigned = brirs.assign(buffers.len());
+            let seat_irs: Vec<&[f32]> = assigned.iter().map(|s| s.ir()).collect();
+            let seat_labels: Vec<&'static str> = assigned.iter().map(Seat::label).collect();
+            let modes = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
+            (
+                Renderer::modes(
+                    modes,
+                    device_channels,
+                    device_rate,
+                    shared.clone(),
+                    producer,
+                    feed,
+                ),
+                file_name,
+                voices,
+                seat_labels,
+            )
+        }
+    };
+    let handle = PlaybackHandle {
+        shared,
+        visual: consumer,
+        reference,
+        reference_meta,
+        reference_channels: device_channels.min(2),
+        output_rate: device_rate,
+        output_device,
+        file_name,
+        voices,
+        seat_labels,
+    };
+    Ok((renderer, handle))
 }
 
 #[derive(Debug)]
@@ -899,7 +908,7 @@ pub(crate) fn test_playback_with_modes(
 mod tests {
     use super::{
         PlaybackError, PlaybackHandle, PlaybackState, RenderMode, Renderer, Source, State,
-        crossfade_frames, ensure_supported_format, load_source, test_playback,
+        crossfade_frames, ensure_supported_format, load_source, prepare_playback, test_playback,
         test_playback_with_modes,
     };
     use crate::audio::brir::Brirs;
@@ -1469,10 +1478,11 @@ mod tests {
         }
     }
 
-    fn render_modes(buffers: &[Vec<f32>]) -> spatial::ModeBuffers {
-        let brirs = Brirs::prepare(48_000).unwrap();
-        let seat_irs: Vec<&[f32]> = brirs.assign(buffers.len()).iter().map(|s| s.ir()).collect();
-        spatial::render(buffers, &seat_irs, brirs.centre().ir())
+    fn prepared(paths: &[PathBuf], device_channels: usize) -> (PlaybackHandle, Renderer) {
+        let source = load_source(paths, 48_000).unwrap();
+        let (renderer, handle) =
+            prepare_playback(source, 48_000, device_channels, "test output".to_string()).unwrap();
+        (handle, renderer)
     }
 
     #[test]
@@ -1590,11 +1600,14 @@ mod tests {
         let dir = temp_dir("lone_mono_hot");
         let path = dir.join("hot.wav");
         write_wav(&path, 1, 48_000, &[0.95, -0.5]);
-        let buffers = voice_buffers(load_source(&[path], 48_000).unwrap());
-        let modes = render_modes(&buffers);
-        assert!(peak(&modes.dry) <= PEAK_CEILING);
+        let (handle, mut renderer) = prepared(&[path], 2);
+        handle.request_mode(RenderMode::Dry);
+        handle.request_play();
+        let mut out = vec![9.0f32; (2 + 16_384 - 1) * 2];
+        renderer.render(&mut out);
+        assert!(peak(&out) <= PEAK_CEILING);
         assert!(
-            (peak(&modes.dry) - PEAK_CEILING).abs() < 1e-6,
+            (peak(&out) - PEAK_CEILING).abs() < 1e-6,
             "the shared calibration factor lands the dry peak on the ceiling"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2064,27 +2077,15 @@ mod tests {
         let b = dir.join("bob.wav");
         write_wav(&a, 1, 48_000, &[0.5, 0.25, 0.125]);
         write_wav(&b, 1, 48_000, &[0.25, 0.125]);
-        let buffers = voice_buffers(load_source(&[a, b], 48_000).unwrap());
-        let modes = render_modes(&buffers);
 
         const IR_FRAMES: usize = 16_384;
         let longest = 3;
         let out_frames = longest + IR_FRAMES - 1;
-        assert_eq!(modes.dry.len(), out_frames * 2);
 
-        let (handle, mut renderer) = test_playback_with_modes(
-            modes.dry,
-            modes.spatial,
-            modes.centred,
-            2,
-            48_000,
-            4096,
-            4096,
-            "test output",
-            "test.wav",
-            vec!["alice".to_string(), "bob".to_string()],
-            vec!["R30\u{b0}", "L30\u{b0}"],
-        );
+        let (handle, mut renderer) = prepared(&[a, b], 2);
+        assert_eq!(handle.voices(), ["alice".to_string(), "bob".to_string()]);
+        assert_eq!(handle.seat_labels(), ["R30\u{b0}", "L30\u{b0}"]);
+        assert_eq!(handle.file_name(), "alice.wav");
         handle.request_mode(RenderMode::Dry);
         handle.request_play();
 
@@ -2110,6 +2111,51 @@ mod tests {
         renderer.render(&mut again);
         assert_eq!(again.to_vec(), vec![0.75, 0.75, 0.375, 0.375, 0.125, 0.125]);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepared_spatial_output_matches_the_composed_render() {
+        let dir = temp_dir("prepared_spatial");
+        let a = dir.join("alice.wav");
+        let b = dir.join("bob.wav");
+        write_wav(&a, 1, 48_000, &[0.5, -0.25]);
+        write_wav(&b, 1, 48_000, &[0.25]);
+
+        let buffers = voice_buffers(load_source(&[a.clone(), b.clone()], 48_000).unwrap());
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let seat_irs: Vec<&[f32]> = brirs.assign(2).iter().map(|s| s.ir()).collect();
+        let expected = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
+
+        let (handle, mut renderer) = prepared(&[a, b], 2);
+        handle.request_play();
+        let mut out = vec![9.0f32; expected.spatial.len()];
+        renderer.render(&mut out);
+        assert_eq!(
+            out, expected.spatial,
+            "production wiring must convolve voice k with seat k"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepared_lone_stereo_takes_the_legacy_path() {
+        let dir = temp_dir("prepared_stereo");
+        let path = dir.join("music.wav");
+        write_wav(&path, 2, 48_000, &[0.95, -0.5, 0.25, 0.75]);
+        let (handle, mut renderer) = prepared(&[path], 2);
+        assert!(handle.voices().is_empty());
+        assert!(handle.seat_labels().is_empty());
+        handle.request_mode(RenderMode::Dry);
+        handle.request_play();
+        let mut out = [9.0f32; 4];
+        renderer.render(&mut out);
+        assert_eq!(
+            out,
+            [0.95, -0.5, 0.25, 0.75],
+            "a lone stereo file passes through bit-for-bit with modes inert"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
