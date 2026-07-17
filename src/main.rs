@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod cli;
 mod dsp;
+mod net;
 mod tuning;
 mod ui;
 
