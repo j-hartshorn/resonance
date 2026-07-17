@@ -90,6 +90,44 @@ fn scripted_peer_sees_mute_transitions_and_clean_exit() {
     );
 }
 
+#[test]
+fn stalled_peer_exit_after_gone() {
+    let dir = TempDir::new("stalled");
+    let fixture = dir.file("tone_440.wav");
+    // ~1 s source: EOF stops sending well before the peer's silence marks it gone, so
+    // the exit must key off the peer going gone, not source exhaustion.
+    write_tone_wav(&fixture, 440.0, 1.0);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test peer socket");
+    let s_addr = socket.local_addr().expect("test peer local addr");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let events = with_retries(|attempt| {
+        run_stalled_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
+    });
+
+    let events = String::from_utf8(events).expect("event log is utf-8");
+    let log = parse_log(&events);
+    assert!(!log.is_empty(), "event log is empty");
+    for pair in log.windows(2) {
+        assert!(
+            pair[1].t >= pair[0].t,
+            "t must be non-decreasing: {} then {}",
+            pair[0].t,
+            pair[1].t
+        );
+    }
+    assert!(
+        log.iter().filter(|l| l.event == "peer_connected").count() >= 1,
+        "at least one peer_connected"
+    );
+    assert_eq!(
+        log.iter().filter(|l| l.event == "peer_lost").count(),
+        1,
+        "exactly one peer_lost after the peer goes silent"
+    );
+}
+
 // --- Attempt drivers (spawn, deadline, bind-failure retry) -----------------
 
 struct ExchangeOutputs {
@@ -248,6 +286,73 @@ fn run_scripted_attempt(
             kill(&mut child);
             panic!(
                 "instance did not exit after going silent\n{}",
+                drain_stderr(&mut child)
+            );
+        }
+        drain_for(socket, Duration::from_millis(20));
+    }
+}
+
+/// Spawns one instance, keeps the scripted peer alive ~1 s, then goes silent so the
+/// instance's liveness timeout marks it gone and it exits on its own. Returns the
+/// flushed event log on a clean exit, `None` on a bind failure.
+fn run_stalled_attempt(
+    deadline: Instant,
+    dir: &TempDir,
+    attempt: u32,
+    socket: &UdpSocket,
+    s_addr: SocketAddr,
+    fixture: &Path,
+) -> Option<Vec<u8>> {
+    let port = free_port();
+    let events = dir.file(&format!("stalled_events_{attempt}.jsonl"));
+    let mut child = spawn_instance(port, s_addr, fixture, None, &events);
+
+    if !wait_for_startup(socket, &mut child, deadline) {
+        match child.try_wait().expect("try_wait stalled") {
+            Some(status) => {
+                let err = drain_stderr(&mut child);
+                if is_bind_failure(&err) {
+                    return None;
+                }
+                panic!("instance exited before it came up: {status:?}\n{err}");
+            }
+            None => {
+                kill(&mut child);
+                panic!(
+                    "instance never sent a startup ping\n{}",
+                    drain_stderr(&mut child)
+                );
+            }
+        }
+    }
+
+    let target = peer(port);
+    // Keep the peer alive for ~1 s with advancing sequences, then go silent: the
+    // instance's liveness timeout (>3 s) must then mark it gone and drive a clean exit.
+    let mut seq = 1;
+    send_ping(socket, target, seq, false);
+    for _ in 0..2 {
+        seq += 1;
+        drain_for(socket, Duration::from_millis(400));
+        send_ping(socket, target, seq, false);
+    }
+
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait stalled") {
+            if status.success() {
+                return Some(std::fs::read(&events).expect("read stalled events"));
+            }
+            let err = drain_stderr(&mut child);
+            if is_bind_failure(&err) {
+                return None;
+            }
+            panic!("instance exited nonzero: {status:?}\n{err}");
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            panic!(
+                "instance did not exit after the peer went silent\n{}",
                 drain_stderr(&mut child)
             );
         }

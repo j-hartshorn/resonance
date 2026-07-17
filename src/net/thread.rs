@@ -57,6 +57,7 @@ pub(crate) struct Counters {
 struct PublishedState {
     connection: AtomicU8,
     peer_muted: AtomicBool,
+    ever_gone: AtomicBool,
 }
 
 fn connection_to_u8(connection: Connection) -> u8 {
@@ -120,6 +121,10 @@ impl NetworkHandle {
 
     pub(crate) fn peer_muted(&self) -> bool {
         self.state.peer_muted.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn peer_ever_gone(&self) -> bool {
+        self.state.ever_gone.load(Ordering::Relaxed)
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<PeerEvent> {
@@ -419,22 +424,27 @@ impl Ingress {
         }
     }
 
-    // The event ring is best-effort edge notification; on overflow the state atomics still
-    // converge to the latest state, so consumers derive current state from those.
+    // The event ring is best-effort edge notification; each state atomic is stored BEFORE its
+    // event is pushed, so a consumer that drains a gone event then polls can never read a stale
+    // connected and fabricate a reconnect. On overflow the atomics still converge to the latest
+    // state, so consumers derive current state from those.
     fn publish(&mut self, transition: Option<Transition>, mute: Option<bool>) {
         if let Some(transition) = transition {
             let (event, connection) = match transition {
                 Transition::Connected => (PeerEvent::Connected, Connection::Connected),
                 Transition::Gone => (PeerEvent::Gone, Connection::Gone),
             };
-            let _ = self.events.try_push(event);
             self.state
                 .connection
                 .store(connection_to_u8(connection), Ordering::Relaxed);
+            if transition == Transition::Gone {
+                self.state.ever_gone.store(true, Ordering::Relaxed);
+            }
+            let _ = self.events.try_push(event);
         }
         if let Some(muted) = mute {
-            let _ = self.events.try_push(PeerEvent::Muted(muted));
             self.state.peer_muted.store(muted, Ordering::Relaxed);
+            let _ = self.events.try_push(PeerEvent::Muted(muted));
         }
     }
 }
@@ -452,6 +462,9 @@ impl TestHandleRig {
         self.state
             .connection
             .store(connection_to_u8(connection), Ordering::Relaxed);
+        if connection == Connection::Gone {
+            self.state.ever_gone.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn set_peer_muted(&self, muted: bool) {
@@ -687,6 +700,69 @@ mod tests {
             seen,
             vec![PeerEvent::Connected, PeerEvent::Gone, PeerEvent::Connected],
             "gone fires before the adoption reconnects"
+        );
+    }
+
+    #[test]
+    fn gone_stores_the_state_atomic_before_the_event() {
+        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (mut ingress, mut events, _counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_ping(100, 0, false)));
+        drain_playout(&mut playout);
+        let _ = events.try_pop(); // discard the connected edge
+
+        // The timeout boundary with no follow-up packet fires gone on its own.
+        ingress.step(t0 + timeout, None);
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Gone,
+            "the timeout stores the gone atomic"
+        );
+        let seen: Vec<PeerEvent> = std::iter::from_fn(|| events.try_pop()).collect();
+        assert_eq!(
+            seen,
+            vec![PeerEvent::Gone],
+            "a drained gone event implies the atomic already reads gone"
+        );
+    }
+
+    #[test]
+    fn ever_gone_sticks_across_a_reconnect() {
+        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (mut ingress, _events, _counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &[0.1; 4])));
+        assert!(
+            !state.ever_gone.load(Ordering::Relaxed),
+            "a live peer has never gone"
+        );
+
+        ingress.step(t0 + timeout, None);
+        assert!(
+            state.ever_gone.load(Ordering::Relaxed),
+            "the timeout sets the sticky flag"
+        );
+
+        ingress.step(
+            t0 + timeout * 2,
+            Some(&encode_audio(100, 1, 48_000, &[0.2; 4])),
+        );
+        drain_playout(&mut playout);
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Connected,
+            "the peer reconnects on the next accepted packet"
+        );
+        assert!(
+            state.ever_gone.load(Ordering::Relaxed),
+            "a reconnect never clears the sticky flag"
         );
     }
 
