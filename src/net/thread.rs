@@ -294,7 +294,8 @@ fn run(
             }
         }
         while accum.len() >= frame_len {
-            if !muted_now {
+            // Re-read per frame: a backlog must not flush on a stale snapshot after [m].
+            if !muted.load(Ordering::Relaxed) {
                 let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
                 audio_seq += 1;
                 let _ = socket.send_to(&packet, peer);
@@ -302,6 +303,7 @@ fn run(
             accum.drain(..frame_len);
         }
 
+        let muted_now = muted.load(Ordering::Relaxed);
         if muted_now != last_pinged_mute
             || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval)
         {
