@@ -13,6 +13,10 @@ pub const fn fft_length(sample_rate: u32) -> usize {
     }
     length
 }
+/// Converts a millisecond duration to a sample count at the given rate, rounding up.
+pub const fn samples_at_rate(ms: u64, sample_rate: u32) -> usize {
+    (sample_rate as u64 * ms).div_ceil(1000) as usize
+}
 /// Bottom of the displayed range in Hz; first bucket starts here.
 pub const F_LOW: f32 = 75.0;
 /// Top of the displayed range in Hz; clamped to Nyquist on low-rate devices.
@@ -41,3 +45,7 @@ pub const PEAK_CEILING: f32 = 0.891_250_9;
 pub const CROSSFADE_S: f32 = 0.010;
 /// Marks the peer gone after this long with no accepted packet of either type.
 pub const PEER_TIMEOUT_MS: u64 = 3_000;
+/// Playout prebuffer target; audio stays silent until this many samples are queued and refills after an underrun.
+pub const PREBUFFER_MS: u64 = 30;
+/// Playout ring capacity; absorbs delivery jitter and resampler bursts comfortably above the prebuffer.
+pub const PLAYOUT_RING_MS: u64 = 250;
