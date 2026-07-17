@@ -85,6 +85,7 @@ pub(crate) struct NetworkHandle {
     peer_addr: SocketAddr,
     #[allow(dead_code)]
     local_addr: SocketAddr,
+    send_stopped: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -102,6 +103,12 @@ impl NetworkHandle {
 
     pub(crate) fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    // Terminal: once set the thread never sends another datagram of either type this process.
+    #[allow(dead_code)]
+    pub(crate) fn stop_sending(&self) {
+        self.send_stopped.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn muted(&self) -> bool {
@@ -187,6 +194,7 @@ pub(crate) fn start(
     let muted = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
     let state = Arc::new(PublishedState::default());
+    let send_stopped = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
 
     let ingress = Ingress {
@@ -204,6 +212,7 @@ pub(crate) fn start(
 
     let thread = std::thread::spawn({
         let muted = muted.clone();
+        let send_stopped = send_stopped.clone();
         let stop = stop.clone();
         move || {
             run(
@@ -213,6 +222,7 @@ pub(crate) fn start(
                 capture_rate,
                 outbound_cons,
                 muted,
+                send_stopped,
                 stop,
                 ingress,
             )
@@ -228,6 +238,7 @@ pub(crate) fn start(
         state,
         peer_addr: peer,
         local_addr,
+        send_stopped,
         stop,
         thread: Some(thread),
     })
@@ -255,6 +266,7 @@ fn run(
     capture_rate: u32,
     mut outbound: HeapCons<f32>,
     muted: Arc<AtomicBool>,
+    send_stopped: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     mut ingress: Ingress,
 ) {
@@ -280,38 +292,47 @@ fn run(
         let now = Instant::now();
         ingress.step(now, datagram.map(|len| &buf[..len]));
 
-        let muted_now = muted.load(Ordering::Relaxed);
-        if muted_now && !prev_muted {
-            accum.clear();
-        }
-        prev_muted = muted_now;
-
-        loop {
-            let popped = outbound.pop_slice(&mut pop);
-            accum.extend_from_slice(&pop[..popped]);
-            if popped < pop.len() {
-                break;
+        // Terminal send stop (source EOF): skip all send work outright, leaving the
+        // outbound ring undrained since it never resumes. Receive above stays live.
+        if !send_stopped.load(Ordering::Relaxed) {
+            let muted_now = muted.load(Ordering::Relaxed);
+            if muted_now && !prev_muted {
+                accum.clear();
             }
-        }
-        while accum.len() >= frame_len {
-            // Re-read per frame: a backlog must not flush on a stale snapshot after [m].
-            if !muted.load(Ordering::Relaxed) {
-                let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
-                audio_seq += 1;
+            prev_muted = muted_now;
+
+            loop {
+                let popped = outbound.pop_slice(&mut pop);
+                accum.extend_from_slice(&pop[..popped]);
+                if popped < pop.len() {
+                    break;
+                }
+            }
+            while accum.len() >= frame_len {
+                // Re-read per frame: a backlog must not flush on a stale snapshot
+                // after [m] or a stop-sending signal.
+                if send_stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !muted.load(Ordering::Relaxed) {
+                    let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
+                    audio_seq += 1;
+                    let _ = socket.send_to(&packet, peer);
+                }
+                accum.drain(..frame_len);
+            }
+
+            let muted_now = muted.load(Ordering::Relaxed);
+            if (muted_now != last_pinged_mute
+                || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
+                && !send_stopped.load(Ordering::Relaxed)
+            {
+                let packet = encode_ping(epoch, ping_seq, muted_now);
+                ping_seq += 1;
                 let _ = socket.send_to(&packet, peer);
+                last_ping = Some(now);
+                last_pinged_mute = muted_now;
             }
-            accum.drain(..frame_len);
-        }
-
-        let muted_now = muted.load(Ordering::Relaxed);
-        if muted_now != last_pinged_mute
-            || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval)
-        {
-            let packet = encode_ping(epoch, ping_seq, muted_now);
-            ping_seq += 1;
-            let _ = socket.send_to(&packet, peer);
-            last_ping = Some(now);
-            last_pinged_mute = muted_now;
         }
 
         if stop.load(Ordering::Relaxed) {
@@ -460,6 +481,7 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
         state: state.clone(),
         peer_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        send_stopped: Arc::new(AtomicBool::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -938,6 +960,68 @@ mod tests {
         handle.push_samples(&vec![0.2f32; frame_len * 4]);
         let after = collect_for(&peer, Duration::from_millis(300));
         assert!(after.iter().any(|p| is_audio(p)), "audio resumes on unmute");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_silences_audio_and_pings() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
+        let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
+
+        handle.push_samples(&vec![0.2f32; frame_len * 4]);
+        let before = collect_for(&peer, Duration::from_millis(150));
+        assert!(
+            before.iter().any(|p| is_audio(p)),
+            "audio flows before the stop"
+        );
+
+        // muted stays false (the default): stop-sending must win over the unmuted flag.
+        assert!(!handle.muted());
+        handle.stop_sending();
+
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let _ = collect_for(&peer, Duration::from_millis(settle));
+
+        handle.push_samples(&vec![0.2f32; frame_len * 4]);
+        let after = collect_for(&peer, Duration::from_millis(PING_INTERVAL_MS * 3));
+        assert!(
+            after.is_empty(),
+            "no datagram of either type after stop-sending, even with fresh samples"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_keeps_the_receive_side_live() {
+        let peer = bind_loopback();
+        let handle = start_handle(peer.local_addr().unwrap(), 48_000);
+
+        handle.stop_sending();
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let _ = collect_for(&peer, Duration::from_millis(settle));
+
+        peer.send_to(&encode_ping(1, 0, true), loopback_dest(&handle))
+            .unwrap();
+
+        let deadline = Instant::now();
+        while deadline.elapsed() < Duration::from_secs(2) {
+            if handle.connection() == Connection::Connected && handle.peer_muted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            handle.connection(),
+            Connection::Connected,
+            "an inbound ping still connects after stop-sending"
+        );
+        assert!(
+            handle.peer_muted(),
+            "an inbound ping still updates mute state after stop-sending"
+        );
 
         handle.shutdown();
     }
