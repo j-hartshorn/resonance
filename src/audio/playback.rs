@@ -435,7 +435,6 @@ fn prepare_live(
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn live_core(
     output_rate: u32,
     device_channels: usize,

@@ -106,7 +106,6 @@ impl NetworkHandle {
     }
 
     // Terminal: once set the thread never sends another datagram of either type this process.
-    #[allow(dead_code)]
     pub(crate) fn stop_sending(&self) {
         self.send_stopped.store(true, Ordering::Relaxed);
     }
@@ -131,27 +130,22 @@ impl NetworkHandle {
         events
     }
 
-    #[allow(dead_code)]
     pub(crate) fn outbound_overflows(&self) -> u64 {
         self.counters.outbound_overflows.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn playout_overflows(&self) -> u64 {
         self.counters.playout_overflows.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn malformed(&self) -> u64 {
         self.counters.malformed.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn stale(&self) -> u64 {
         self.counters.stale.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
