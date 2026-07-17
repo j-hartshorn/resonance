@@ -403,6 +403,51 @@ impl Ingress {
 }
 
 #[cfg(test)]
+pub(crate) struct TestHandleRig {
+    pub(crate) outbound: HeapCons<f32>,
+    pub(crate) events: HeapProd<PeerEvent>,
+    state: Arc<PublishedState>,
+}
+
+#[cfg(test)]
+impl TestHandleRig {
+    pub(crate) fn set_connection(&self, connection: Connection) {
+        self.state
+            .connection
+            .store(connection_to_u8(connection), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_peer_muted(&self, muted: bool) {
+        self.state.peer_muted.store(muted, Ordering::Relaxed);
+    }
+}
+
+// A handle with no live thread draining its rings, so app-loop tests can inspect the
+// outbound ring, feed the event ring, and set the published atomics directly.
+#[cfg(test)]
+pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandleRig) {
+    let (outbound_prod, outbound_cons) = HeapRb::<f32>::new(outbound_capacity).split();
+    let (events_prod, events_cons) = HeapRb::<PeerEvent>::new(EVENT_RING_CAPACITY).split();
+    let state = Arc::new(PublishedState::default());
+    let handle = NetworkHandle {
+        outbound: outbound_prod,
+        muted: Arc::new(AtomicBool::new(false)),
+        counters: Arc::new(Counters::default()),
+        events: events_cons,
+        state: state.clone(),
+        local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: None,
+    };
+    let rig = TestHandleRig {
+        outbound: outbound_cons,
+        events: events_prod,
+        state,
+    };
+    (handle, rig)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::playback::{LiveCore, live_core};

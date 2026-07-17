@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let terminal = ratatui::init();
-    let result = app::run(terminal, capture, playback).await;
+    let result = app::run(terminal, capture, playback, None).await;
     ratatui::restore();
     result
 }
