@@ -39,3 +39,5 @@ pub const MIN_RING_CAPACITY: usize = 16_384;
 pub const PEAK_CEILING: f32 = 0.891_250_9;
 /// Linear crossfade duration on a render-mode switch, in seconds; long enough to defeat a click, short enough to feel instant.
 pub const CROSSFADE_S: f32 = 0.010;
+/// Marks the peer gone after this long with no accepted packet of either type.
+pub const PEER_TIMEOUT_MS: u64 = 3_000;
