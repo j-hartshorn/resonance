@@ -82,6 +82,7 @@ pub(crate) struct NetworkHandle {
     events: HeapCons<PeerEvent>,
     state: Arc<PublishedState>,
     peer_addr: SocketAddr,
+    #[allow(dead_code)]
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -122,18 +123,22 @@ impl NetworkHandle {
         events
     }
 
+    #[allow(dead_code)]
     pub(crate) fn outbound_overflows(&self) -> u64 {
         self.counters.outbound_overflows.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn playout_overflows(&self) -> u64 {
         self.counters.playout_overflows.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn malformed(&self) -> u64 {
         self.counters.malformed.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stale(&self) -> u64 {
         self.counters.stale.load(Ordering::Relaxed)
     }
@@ -142,6 +147,7 @@ impl NetworkHandle {
         self.peer_addr
     }
 
+    #[allow(dead_code)]
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }

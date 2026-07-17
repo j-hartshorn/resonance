@@ -186,12 +186,10 @@ pub(crate) struct Playback {
 }
 
 /// Shared playout reset generation; the network thread bumps it, the output callback re-arms on a change.
-#[allow(dead_code)]
 pub(crate) struct ResetControl {
     generation: Arc<AtomicU64>,
 }
 
-#[allow(dead_code)]
 impl ResetControl {
     fn new() -> ResetControl {
         ResetControl {
@@ -210,16 +208,15 @@ impl ResetControl {
 }
 
 /// A live output stream plus the seams the network thread drives it through.
-#[allow(dead_code)]
 pub(crate) struct LivePlayback {
     pub(crate) playback: Playback,
     pub(crate) playout: PlayoutProducer,
     pub(crate) reset: ResetControl,
+    #[allow(dead_code)]
     pub(crate) underruns: Arc<AtomicU64>,
 }
 
 /// The hardware-free live render core: the callback plus the seams that feed and observe it.
-#[allow(dead_code)]
 pub(crate) struct LiveCore {
     pub(crate) handle: PlaybackHandle,
     pub(crate) renderer: Renderer,
@@ -258,7 +255,6 @@ impl Playback {
         Ok(Playback { stream, handle })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn start_live() -> Result<LivePlayback, PlaybackError> {
         let host = cpal::default_host();
         let device = host
@@ -389,7 +385,6 @@ fn prepare_playback(
     Ok((renderer, handle))
 }
 
-#[allow(dead_code)]
 fn prepare_live(
     output_rate: u32,
     device_channels: usize,

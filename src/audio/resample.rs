@@ -4,7 +4,7 @@ use rubato::{Fft, FixedSync, Resampler};
 const CHUNK_FRAMES: usize = 1024;
 
 #[derive(Debug)]
-pub(crate) struct ResampleError(String);
+pub(crate) struct ResampleError(#[allow(dead_code)] String);
 
 pub(crate) struct StreamResampler {
     source_rate: u32,

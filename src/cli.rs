@@ -1,7 +1,8 @@
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -9,6 +10,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     let mut args = args.into_iter();
     let mut input_files: Vec<PathBuf> = Vec::new();
     let mut render_to: Option<PathBuf> = None;
+    let mut port: Option<u16> = None;
+    let mut peer: Option<SocketAddr> = None;
     while let Some(arg) = args.next() {
         if arg == "--render-to" {
             if render_to.is_some() {
@@ -34,6 +37,43 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 return Err(CliError::new("Missing value for --input-file."));
             }
             input_files.push(PathBuf::from(value));
+        } else if arg == "--port" {
+            if port.is_some() {
+                return Err(CliError::new("Only one --port argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --port."))?;
+            if value == "--port" {
+                return Err(CliError::new("Missing value for --port."));
+            }
+            port = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<u16>().ok())
+                    .filter(|&n| n != 0)
+                    .ok_or_else(|| CliError::new("--port must be a number between 1 and 65535."))?,
+            );
+        } else if arg == "--peer" {
+            if peer.is_some() {
+                return Err(CliError::new("Only one --peer argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --peer."))?;
+            if value == "--peer" {
+                return Err(CliError::new("Missing value for --peer."));
+            }
+            peer = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<SocketAddr>().ok())
+                    .ok_or_else(|| {
+                        CliError::new(
+                            "--peer must be an address like 127.0.0.1:7002 or [::1]:7002.",
+                        )
+                    })?,
+            );
         } else {
             return Err(CliError::new(format!(
                 "Unexpected argument '{}'.",
@@ -41,16 +81,30 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
             )));
         }
     }
-    match (input_files.is_empty(), render_to) {
-        (true, None) => Ok(Launch::MicOnly),
-        (false, None) => Ok(Launch::Playback(input_files)),
-        (false, Some(output)) => Ok(Launch::Render {
-            input_files,
-            output,
-        }),
-        (true, Some(_)) => Err(CliError::new(
-            "--render-to requires at least one --input-file.",
-        )),
+    let file_present = !input_files.is_empty() || render_to.is_some();
+    match (port, peer) {
+        (Some(port), Some(peer)) => {
+            if file_present {
+                Err(CliError::new(
+                    "Network mode cannot be combined with --input-file or --render-to.",
+                ))
+            } else {
+                Ok(Launch::Network { port, peer })
+            }
+        }
+        (Some(_), None) => Err(CliError::new("--port requires --peer.")),
+        (None, Some(_)) => Err(CliError::new("--peer requires --port.")),
+        (None, None) => match (input_files.is_empty(), render_to) {
+            (true, None) => Ok(Launch::MicOnly),
+            (false, None) => Ok(Launch::Playback(input_files)),
+            (false, Some(output)) => Ok(Launch::Render {
+                input_files,
+                output,
+            }),
+            (true, Some(_)) => Err(CliError::new(
+                "--render-to requires at least one --input-file.",
+            )),
+        },
     }
 }
 
@@ -61,6 +115,10 @@ pub enum Launch {
     Render {
         input_files: Vec<PathBuf>,
         output: PathBuf,
+    },
+    Network {
+        port: u16,
+        peer: SocketAddr,
     },
 }
 
@@ -91,7 +149,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -359,6 +417,161 @@ mod tests {
             format!("Unexpected argument 'extra'.\n{USAGE}")
         );
         assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn port_and_peer_select_network_over_ipv4() {
+        assert_eq!(
+            parse(args(&["--port", "7001", "--peer", "127.0.0.1:7002"])),
+            Ok(Launch::Network {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn port_and_peer_select_network_over_ipv6() {
+        assert_eq!(
+            parse(args(&["--port", "7001", "--peer", "[::1]:7002"])),
+            Ok(Launch::Network {
+                port: 7001,
+                peer: "[::1]:7002".parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn port_without_peer_is_a_usage_error() {
+        let error = err(&["--port", "7001"]);
+        assert_eq!(error.report(), format!("--port requires --peer.\n{USAGE}"));
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn peer_without_port_is_a_usage_error() {
+        let error = err(&["--peer", "127.0.0.1:7002"]);
+        assert_eq!(error.report(), format!("--peer requires --port.\n{USAGE}"));
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn port_missing_value_is_a_usage_error() {
+        for items in [vec!["--port"], vec!["--port", "--port"]] {
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --port.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn peer_missing_value_is_a_usage_error() {
+        for items in [vec!["--peer"], vec!["--peer", "--peer"]] {
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --peer.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn second_port_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--port",
+            "7003",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --port argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn second_peer_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--peer",
+            "127.0.0.1:7003",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --peer argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn zero_out_of_range_and_non_numeric_ports_are_usage_errors() {
+        for port in ["0", "70000", "abc"] {
+            let error = err(&["--port", port, "--peer", "127.0.0.1:7002"]);
+            assert_eq!(
+                error.report(),
+                format!("--port must be a number between 1 and 65535.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn unparseable_peer_is_a_usage_error() {
+        for peer in ["localhost", "garbage"] {
+            let error = err(&["--port", "7001", "--peer", peer]);
+            assert_eq!(
+                error.report(),
+                format!("--peer must be an address like 127.0.0.1:7002 or [::1]:7002.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn network_flags_conflict_with_input_file_in_either_order() {
+        let reason = "Network mode cannot be combined with --input-file or --render-to.";
+        let network_first = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--input-file",
+            "a.wav",
+        ]);
+        assert_eq!(network_first.report(), format!("{reason}\n{USAGE}"));
+        let file_first = err(&[
+            "--input-file",
+            "a.wav",
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+        ]);
+        assert_eq!(file_first.report(), format!("{reason}\n{USAGE}"));
+    }
+
+    #[test]
+    fn network_flags_conflict_with_render_to() {
+        let error = err(&[
+            "--render-to",
+            "out.wav",
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Network mode cannot be combined with --input-file or --render-to.\n{USAGE}")
+        );
     }
 
     fn playback_path(items: &[OsString]) -> PathBuf {

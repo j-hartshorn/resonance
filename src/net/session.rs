@@ -42,10 +42,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[allow(dead_code)]
     pub(crate) fn connection(&self) -> Connection {
         self.connection
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_muted(&self) -> bool {
         self.muted
     }
