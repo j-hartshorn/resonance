@@ -79,6 +79,7 @@ pub(crate) struct NetworkHandle {
     outbound: HeapProd<f32>,
     muted: Arc<AtomicBool>,
     counters: Arc<Counters>,
+    underruns: Arc<AtomicU64>,
     events: HeapCons<PeerEvent>,
     state: Arc<PublishedState>,
     peer_addr: SocketAddr,
@@ -143,6 +144,11 @@ impl NetworkHandle {
         self.counters.stale.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }
@@ -167,6 +173,7 @@ pub(crate) fn start(
     output_rate: u32,
     playout: PlayoutProducer,
     reset: ResetControl,
+    underruns: Arc<AtomicU64>,
 ) -> Result<NetworkHandle, NetworkError> {
     let socket = UdpSocket::bind(unspecified_addr(peer, port)).map_err(NetworkError::Bind)?;
     socket
@@ -216,6 +223,7 @@ pub(crate) fn start(
         outbound: outbound_prod,
         muted,
         counters,
+        underruns,
         events: events_cons,
         state,
         peer_addr: peer,
@@ -445,6 +453,7 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
         outbound: outbound_prod,
         muted: Arc::new(AtomicBool::new(false)),
         counters: Arc::new(Counters::default()),
+        underruns: Arc::new(AtomicU64::new(0)),
         events: events_cons,
         state: state.clone(),
         peer_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -769,7 +778,16 @@ mod tests {
             1 << 16,
             1 << 16,
         );
-        start(0, peer, capture_rate, 48_000, core.playout, core.reset).unwrap()
+        start(
+            0,
+            peer,
+            capture_rate,
+            48_000,
+            core.playout,
+            core.reset,
+            core.underruns,
+        )
+        .unwrap()
     }
 
     fn is_audio(datagram: &[u8]) -> bool {
@@ -934,6 +952,7 @@ mod tests {
             48_000,
             playout_prod,
             reset_control(),
+            Arc::new(AtomicU64::new(0)),
         )
         .unwrap();
 
@@ -969,6 +988,7 @@ mod tests {
             48_000,
             playout_prod,
             reset_control(),
+            Arc::new(AtomicU64::new(0)),
         )
         .unwrap();
 

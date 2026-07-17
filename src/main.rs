@@ -59,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
                 playback,
                 playout,
                 reset,
-                ..
+                underruns,
             } = live;
             let output_rate = playback.handle.output_rate();
             let network = match net::thread::start(
@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
                 output_rate,
                 playout,
                 reset,
+                underruns,
             ) {
                 Ok(network) => network,
                 Err(err) => {

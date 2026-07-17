@@ -2535,7 +2535,16 @@ mod tests {
 
     fn attach_real_handle(app: &mut App, peer: SocketAddr) {
         let core = live_core(48_000, 1, 1 << 16, 1 << 16, 1 << 16);
-        let handle = start(0, peer, 48_000, 48_000, core.playout, core.reset).unwrap();
+        let handle = start(
+            0,
+            peer,
+            48_000,
+            48_000,
+            core.playout,
+            core.reset,
+            core.underruns,
+        )
+        .unwrap();
         app.attach_network(handle);
     }
 

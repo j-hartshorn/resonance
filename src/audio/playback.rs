@@ -212,7 +212,6 @@ pub(crate) struct LivePlayback {
     pub(crate) playback: Playback,
     pub(crate) playout: PlayoutProducer,
     pub(crate) reset: ResetControl,
-    #[allow(dead_code)]
     pub(crate) underruns: Arc<AtomicU64>,
 }
 
