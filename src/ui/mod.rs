@@ -5,7 +5,7 @@ mod settings;
 mod theme;
 mod visual;
 
-pub use layout::{LatencyView, PlaybackView, panels, render, visual_content};
+pub use layout::{LatencyView, NetworkView, PlaybackView, panels, render, visual_content};
 
 pub(crate) fn single_line(value: &str) -> String {
     value

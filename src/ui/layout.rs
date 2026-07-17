@@ -8,6 +8,7 @@ use super::settings::Settings;
 use super::visual::Visual;
 use crate::audio::playback::{PlaybackState, RenderMode};
 use crate::dsp::VisualMode;
+use crate::net::session::Connection;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
@@ -27,6 +28,15 @@ pub struct PlaybackView<'a> {
 pub struct LatencyView {
     pub input: Option<u64>,
     pub output: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkView<'a> {
+    pub peer: &'a str,
+    pub announced: bool,
+    pub connection: Connection,
+    pub peer_muted: bool,
+    pub self_muted: bool,
 }
 
 pub struct Panels {
@@ -115,6 +125,7 @@ pub fn render(
     mic_error: bool,
     show_settings: bool,
     playback: Option<PlaybackView>,
+    network: Option<NetworkView>,
     latency: LatencyView,
     aec: bool,
 ) {
@@ -132,22 +143,27 @@ pub fn render(
     let voices = playback.map(|v| v.voices).unwrap_or(&[]);
     let seat_labels = playback.map(|v| v.seat_labels).unwrap_or(&[]);
     frame.render_widget(
-        Participants::new(latency, voices, seat_labels),
+        Participants::new(latency, voices, seat_labels, network),
         p.participants,
     );
     if show_settings {
         frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
     } else {
-        frame.render_widget(Controls::new(playback.map(|v| v.state)), p.right);
+        frame.render_widget(
+            Controls::new(playback.map(|v| v.state), network.map(|v| v.self_muted)),
+            p.right,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LatencyView, PlaybackView, RenderMode, VisualMode, is_wide, panels, render, visual_content,
+        LatencyView, NetworkView, PlaybackView, RenderMode, VisualMode, is_wide, panels, render,
+        visual_content,
     };
     use crate::audio::playback::PlaybackState;
+    use crate::net::session::Connection;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -232,6 +248,57 @@ mod tests {
                     mic_error,
                     show_settings,
                     view,
+                    None,
+                    latency,
+                    false,
+                )
+            })
+            .unwrap();
+        terminal
+    }
+
+    fn draw_with_network(
+        width: u16,
+        height: u16,
+        announced: bool,
+        connection: Connection,
+        peer_muted: bool,
+        self_muted: bool,
+    ) -> Terminal<TestBackend> {
+        let levels = input_levels();
+        let output = output_levels();
+        let latency = LatencyView {
+            input: Some(8),
+            output: Some(12),
+        };
+        let view = PlaybackView {
+            state: PlaybackState::Ready,
+            output_device: "Test Speakers",
+            file_name: "",
+            output_levels: &output,
+            voices: &[],
+            mode: RenderMode::Spatial,
+            seat_labels: &[],
+        };
+        let network = NetworkView {
+            peer: "127.0.0.1:7002",
+            announced,
+            connection,
+            peer_muted,
+            self_muted,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    &levels,
+                    VisualMode::Spectrum,
+                    "Test Microphone",
+                    false,
+                    false,
+                    Some(view),
+                    Some(network),
                     latency,
                     false,
                 )
@@ -577,6 +644,41 @@ mod tests {
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("in 8 ms"), "in line must not truncate");
         assert!(rendered.contains("out 12 ms"), "out line must not truncate");
+    }
+
+    #[test]
+    fn wide_network_waiting_layout() {
+        insta::assert_snapshot!(
+            draw_with_network(150, 30, false, Connection::Waiting, false, false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_network_announced_layout() {
+        insta::assert_snapshot!(
+            draw_with_network(150, 30, true, Connection::Connected, false, false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_network_self_muted_layout() {
+        insta::assert_snapshot!(
+            draw_with_network(150, 30, true, Connection::Connected, false, true).backend()
+        );
+    }
+
+    #[test]
+    fn wide_network_peer_muted_layout() {
+        insta::assert_snapshot!(
+            draw_with_network(150, 30, true, Connection::Connected, true, false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_network_gone_layout() {
+        insta::assert_snapshot!(
+            draw_with_network(150, 30, true, Connection::Gone, false, false).backend()
+        );
     }
 
     #[test]

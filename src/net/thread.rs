@@ -81,6 +81,7 @@ pub(crate) struct NetworkHandle {
     counters: Arc<Counters>,
     events: HeapCons<PeerEvent>,
     state: Arc<PublishedState>,
+    peer_addr: SocketAddr,
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -135,6 +136,10 @@ impl NetworkHandle {
 
     pub(crate) fn stale(&self) -> u64 {
         self.counters.stale.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -207,6 +212,7 @@ pub(crate) fn start(
         counters,
         events: events_cons,
         state,
+        peer_addr: peer,
         local_addr,
         stop,
         thread: Some(thread),
@@ -435,6 +441,7 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
         counters: Arc::new(Counters::default()),
         events: events_cons,
         state: state.clone(),
+        peer_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,

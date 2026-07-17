@@ -4,13 +4,15 @@ use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Padding, Paragraph, Widget};
 
-use super::layout::LatencyView;
+use super::layout::{LatencyView, NetworkView};
 use super::single_line;
+use crate::net::session::Connection;
 
 pub struct Participants<'a> {
     latency: LatencyView,
     voices: &'a [String],
     seat_labels: &'a [&'static str],
+    network: Option<NetworkView<'a>>,
 }
 
 impl<'a> Participants<'a> {
@@ -18,11 +20,13 @@ impl<'a> Participants<'a> {
         latency: LatencyView,
         voices: &'a [String],
         seat_labels: &'a [&'static str],
+        network: Option<NetworkView<'a>>,
     ) -> Self {
         Self {
             latency,
             voices,
             seat_labels,
+            network,
         }
     }
 }
@@ -32,8 +36,12 @@ impl Widget for Participants<'_> {
         let block = Block::bordered()
             .title(" Participants ")
             .padding(Padding::horizontal(1));
+        let you = match self.network {
+            Some(net) if net.self_muted => "◉ you (muted)",
+            _ => "◉ you",
+        };
         let mut lines = vec![
-            Line::raw("◉ you"),
+            Line::raw(you),
             latency_line("in", self.latency.input),
             latency_line("out", self.latency.output),
         ];
@@ -45,8 +53,20 @@ impl Widget for Participants<'_> {
             };
             lines.push(Line::raw(line));
         }
+        if let Some(net) = self.network.filter(|net| net.announced) {
+            lines.push(Line::raw(peer_row(net)));
+        }
         Paragraph::new(lines).block(block).render(area, buf);
     }
+}
+
+fn peer_row(net: NetworkView) -> String {
+    let marker = match net.connection {
+        Connection::Gone => " (gone)",
+        _ if net.peer_muted => " (muted)",
+        _ => "",
+    };
+    format!("○ {}{marker}", net.peer)
 }
 
 fn latency_line(label: &str, value: Option<u64>) -> Line<'static> {
@@ -59,7 +79,7 @@ fn latency_line(label: &str, value: Option<u64>) -> Line<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LatencyView, Participants};
+    use super::{Connection, LatencyView, NetworkView, Participants};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::style::Modifier;
@@ -68,7 +88,29 @@ mod tests {
     fn render(latency: LatencyView, width: u16) -> Buffer {
         let area = Rect::new(0, 0, width, 6);
         let mut buf = Buffer::empty(area);
-        Participants::new(latency, &[], &[]).render(area, &mut buf);
+        Participants::new(latency, &[], &[], None).render(area, &mut buf);
+        buf
+    }
+
+    fn peer_view(
+        announced: bool,
+        connection: Connection,
+        peer_muted: bool,
+        self_muted: bool,
+    ) -> NetworkView<'static> {
+        NetworkView {
+            peer: "127.0.0.1:7002",
+            announced,
+            connection,
+            peer_muted,
+            self_muted,
+        }
+    }
+
+    fn render_network(network: NetworkView) -> Buffer {
+        let area = Rect::new(0, 0, 40, 6);
+        let mut buf = Buffer::empty(area);
+        Participants::new(view(Some(8), Some(12)), &[], &[], Some(network)).render(area, &mut buf);
         buf
     }
 
@@ -80,7 +122,7 @@ mod tests {
     ) -> Buffer {
         let area = Rect::new(0, 0, 20, height);
         let mut buf = Buffer::empty(area);
-        Participants::new(latency, voices, seat_labels).render(area, &mut buf);
+        Participants::new(latency, voices, seat_labels, None).render(area, &mut buf);
         buf
     }
 
@@ -209,6 +251,50 @@ mod tests {
             content(&buf, 5).is_empty(),
             "the labelled stem must not spill onto a second line"
         );
+    }
+
+    #[test]
+    fn waiting_renders_no_peer_row() {
+        let buf = render_network(peer_view(false, Connection::Waiting, false, false));
+        assert!(row(&buf, 1).contains("◉ you"));
+        assert!(row(&buf, 2).contains("in 8 ms"));
+        assert!(row(&buf, 3).contains("out 12 ms"));
+        assert!(
+            content(&buf, 4).is_empty(),
+            "no peer row before the first accepted packet"
+        );
+    }
+
+    #[test]
+    fn announced_renders_the_peer_address() {
+        let buf = render_network(peer_view(true, Connection::Connected, false, false));
+        assert_eq!(content(&buf, 4), "○ 127.0.0.1:7002");
+    }
+
+    #[test]
+    fn self_mute_marks_the_you_row_and_keeps_latency_lines() {
+        let buf = render_network(peer_view(true, Connection::Connected, false, true));
+        assert_eq!(content(&buf, 1), "◉ you (muted)");
+        assert!(row(&buf, 2).contains("in 8 ms"));
+        assert!(row(&buf, 3).contains("out 12 ms"));
+    }
+
+    #[test]
+    fn peer_mute_marks_the_peer_row() {
+        let buf = render_network(peer_view(true, Connection::Connected, true, false));
+        assert_eq!(content(&buf, 4), "○ 127.0.0.1:7002 (muted)");
+    }
+
+    #[test]
+    fn gone_keeps_the_peer_row_marked_gone() {
+        let buf = render_network(peer_view(true, Connection::Gone, false, false));
+        assert_eq!(content(&buf, 4), "○ 127.0.0.1:7002 (gone)");
+    }
+
+    #[test]
+    fn the_peer_row_is_not_dimmed() {
+        let buf = render_network(peer_view(true, Connection::Connected, false, false));
+        assert!(!buf[(2, 4)].modifier.contains(Modifier::DIM));
     }
 
     #[test]

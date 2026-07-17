@@ -52,6 +52,7 @@ struct Aec {
 
 struct Net {
     handle: NetworkHandle,
+    peer_label: String,
     announced: bool,
     connection: Connection,
     peer_muted: bool,
@@ -120,8 +121,10 @@ impl App {
     }
 
     fn attach_network(&mut self, handle: NetworkHandle) {
+        let peer_label = handle.peer_addr().to_string();
         self.network = Some(Net {
             handle,
+            peer_label,
             announced: false,
             connection: Connection::Waiting,
             peer_muted: false,
@@ -156,6 +159,16 @@ impl App {
             }),
             _ => None,
         }
+    }
+
+    fn network_view(&self) -> Option<ui::NetworkView<'_>> {
+        self.network.as_ref().map(|net| ui::NetworkView {
+            peer: &net.peer_label,
+            announced: net.announced,
+            connection: net.connection,
+            peer_muted: net.peer_muted,
+            self_muted: net.handle.muted(),
+        })
     }
 
     fn error_observable(&self) -> bool {
@@ -459,6 +472,7 @@ pub async fn run(
                     let latency = app.latency_view();
                     let aec = app.aec.is_some();
                     let playback = app.playback_view();
+                    let network = app.network_view();
                     terminal.draw(|frame| {
                         ui::render(
                             frame,
@@ -468,6 +482,7 @@ pub async fn run(
                             mic_error,
                             show_settings,
                             playback,
+                            network,
                             latency,
                             aec,
                         )
