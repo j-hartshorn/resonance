@@ -2,6 +2,8 @@ mod app;
 mod audio;
 mod cli;
 mod dsp;
+#[allow(dead_code)]
+mod headless;
 mod net;
 mod tuning;
 mod ui;
