@@ -49,3 +49,7 @@ pub const PEER_TIMEOUT_MS: u64 = 3_000;
 pub const PREBUFFER_MS: u64 = 30;
 /// Playout ring capacity; absorbs delivery jitter and resampler bursts comfortably above the prebuffer.
 pub const PLAYOUT_RING_MS: u64 = 250;
+/// Audio frame duration; the send path packetises this many milliseconds of capture per datagram.
+pub const AUDIO_FRAME_MS: u64 = 10;
+/// Ping cadence; liveness/mute pings are sent this often and immediately on a mute change.
+pub const PING_INTERVAL_MS: u64 = 200;
