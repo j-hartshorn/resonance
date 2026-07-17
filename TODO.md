@@ -28,3 +28,4 @@ Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio
 - [ ] Network: seat assignment + spatialisation of remote voices
 - [ ] Network: per-peer volume adjustment
 - [ ] Network: combine a call with --input-file playback (mutually exclusive this rung)
+- [ ] Headless: source EOF does not flush the trailing sub-frame remainder to the peer (the send path emits only full ~10 ms frames, and the terminal stop can cut off a queued backlog under scheduler stalls; a sub-frame-length source sends no audio at all). Revisit when framing is redone at the codec rung.
