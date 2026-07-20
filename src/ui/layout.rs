@@ -37,6 +37,10 @@ pub struct NetworkView<'a> {
     pub connection: Connection,
     pub peer_muted: bool,
     pub self_muted: bool,
+    pub own_seat: Option<u8>,
+    pub peer_seat: Option<u8>,
+    pub direction: Option<&'static str>,
+    pub conflict: bool,
 }
 
 pub struct Panels {
@@ -304,6 +308,10 @@ mod tests {
             connection,
             peer_muted,
             self_muted,
+            own_seat: None,
+            peer_seat: None,
+            direction: None,
+            conflict: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -315,6 +323,57 @@ mod tests {
                     "Test Microphone",
                     false,
                     show_settings,
+                    Some(view),
+                    Some(network),
+                    latency,
+                    false,
+                )
+            })
+            .unwrap();
+        terminal
+    }
+
+    fn draw_network_seats(
+        own_seat: Option<u8>,
+        peer_seat: Option<u8>,
+        direction: Option<&'static str>,
+    ) -> Terminal<TestBackend> {
+        let levels = input_levels();
+        let output = output_levels();
+        let latency = LatencyView {
+            input: Some(8),
+            output: Some(12),
+        };
+        let view = PlaybackView {
+            state: PlaybackState::Ready,
+            output_device: "Test Speakers",
+            file_name: "",
+            output_levels: &output,
+            voices: &[],
+            mode: RenderMode::Spatial,
+            seat_labels: &[],
+        };
+        let network = NetworkView {
+            peer: "127.0.0.1:7002",
+            announced: true,
+            connection: Connection::Connected,
+            peer_muted: false,
+            self_muted: false,
+            own_seat,
+            peer_seat,
+            direction,
+            conflict: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    &levels,
+                    VisualMode::Spectrum,
+                    "Test Microphone",
+                    false,
+                    false,
                     Some(view),
                     Some(network),
                     latency,
@@ -704,6 +763,11 @@ mod tests {
         insta::assert_snapshot!(
             draw_with_network(150, 30, true, Connection::Gone, false, false).backend()
         );
+    }
+
+    #[test]
+    fn wide_network_seats_layout() {
+        insta::assert_snapshot!(draw_network_seats(Some(0), Some(2), Some("L60\u{b0}")).backend());
     }
 
     #[test]

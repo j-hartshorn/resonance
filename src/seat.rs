@@ -10,7 +10,6 @@ pub(crate) enum Direction {
 }
 
 impl Direction {
-    #[allow(dead_code)]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Direction::Right60 => "R60°",

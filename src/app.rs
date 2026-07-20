@@ -17,6 +17,7 @@ use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::net::session::Connection;
 use crate::net::thread::{NetworkHandle, PeerEvent, seat_conflict_message};
+use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
 use crate::ui;
 
@@ -56,6 +57,9 @@ struct Net {
     announced: bool,
     connection: Connection,
     peer_muted: bool,
+    own_seat: Option<u8>,
+    peer_seat: Option<u8>,
+    conflict: bool,
 }
 
 struct App {
@@ -128,6 +132,9 @@ impl App {
             announced: false,
             connection: Connection::Waiting,
             peer_muted: false,
+            own_seat: None,
+            peer_seat: None,
+            conflict: false,
         });
     }
 
@@ -168,6 +175,10 @@ impl App {
             connection: net.connection,
             peer_muted: net.peer_muted,
             self_muted: net.handle.muted(),
+            own_seat: net.own_seat,
+            peer_seat: net.peer_seat,
+            direction: heard_direction(net.own_seat, net.peer_seat),
+            conflict: net.conflict,
         })
     }
 
@@ -324,6 +335,9 @@ impl App {
         }
         net.connection = net.handle.connection();
         net.peer_muted = net.handle.peer_muted();
+        net.own_seat = net.handle.own_seat();
+        net.peer_seat = net.handle.peer_seat();
+        net.conflict = net.handle.peer_conflict();
         net.announced |= net.connection != Connection::Waiting;
     }
 
@@ -436,6 +450,14 @@ impl App {
 
 fn round_ms(latency: Duration) -> u64 {
     ((latency.as_micros() + 500) / 1000) as u64
+}
+
+// relative_azimuth asserts distinct seats < 6, so only resolved, differing seats reach it.
+fn heard_direction(own: Option<u8>, peer: Option<u8>) -> Option<&'static str> {
+    match (own, peer) {
+        (Some(own), Some(peer)) if own != peer => Some(relative_azimuth(own, peer).label()),
+        _ => None,
+    }
 }
 
 pub async fn run(
@@ -2615,6 +2637,57 @@ mod tests {
             app.seat_conflict(),
             Some(seat_conflict_message(3)),
             "a dropped event must not lose the polled exit verdict"
+        );
+    }
+
+    #[test]
+    fn drain_network_surfaces_seats_and_conflict() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(2);
+        rig.set_peer_seat(3);
+        rig.set_peer_conflict(true);
+
+        app.frame(WIDTH);
+
+        let view = app.network_view().unwrap();
+        assert_eq!(view.own_seat, Some(2));
+        assert_eq!(view.peer_seat, Some(3));
+        assert!(view.conflict);
+    }
+
+    #[test]
+    fn network_view_computes_the_heard_direction_for_a_resolved_pair() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(0);
+        rig.set_peer_seat(2);
+
+        app.frame(WIDTH);
+
+        assert_eq!(
+            app.network_view().unwrap().direction,
+            Some("L60\u{b0}"),
+            "seat 0 hears seat 2 at L60\u{b0}"
+        );
+    }
+
+    #[test]
+    fn network_view_yields_no_direction_for_equal_seats() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(1);
+        rig.set_peer_seat(1);
+
+        app.frame(WIDTH);
+
+        assert_eq!(
+            app.network_view().unwrap().direction,
+            None,
+            "equal seats never call relative_azimuth"
         );
     }
 

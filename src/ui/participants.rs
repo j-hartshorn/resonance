@@ -36,10 +36,7 @@ impl Widget for Participants<'_> {
         let block = Block::bordered()
             .title(" Participants ")
             .padding(Padding::horizontal(1));
-        let you = match self.network {
-            Some(net) if net.self_muted => "◉ you (muted)",
-            _ => "◉ you",
-        };
+        let you = you_row(self.network);
         let mut lines = vec![
             Line::raw(you),
             latency_line("in", self.latency.input),
@@ -60,13 +57,35 @@ impl Widget for Participants<'_> {
     }
 }
 
+fn you_row(net: Option<NetworkView>) -> String {
+    let seat = match net.and_then(|n| n.own_seat) {
+        Some(n) => format!(" #{n}"),
+        None => String::new(),
+    };
+    let muted = if net.is_some_and(|n| n.self_muted) {
+        " (muted)"
+    } else {
+        ""
+    };
+    format!("◉ you{seat}{muted}")
+}
+
 fn peer_row(net: NetworkView) -> String {
+    let seat = match net.peer_seat {
+        Some(n) => format!(" #{n}"),
+        None => String::new(),
+    };
+    let direction = match net.direction {
+        Some(d) => format!(" {d}"),
+        None => String::new(),
+    };
     let marker = match net.connection {
         Connection::Gone => " (gone)",
         _ if net.peer_muted => " (muted)",
         _ => "",
     };
-    format!("○ {}{marker}", net.peer)
+    let conflict = if net.conflict { " (seat conflict)" } else { "" };
+    format!("○ {}{seat}{direction}{marker}{conflict}", net.peer)
 }
 
 fn latency_line(label: &str, value: Option<u64>) -> Line<'static> {
@@ -104,11 +123,15 @@ mod tests {
             connection,
             peer_muted,
             self_muted,
+            own_seat: None,
+            peer_seat: None,
+            direction: None,
+            conflict: false,
         }
     }
 
     fn render_network(network: NetworkView) -> Buffer {
-        let area = Rect::new(0, 0, 40, 6);
+        let area = Rect::new(0, 0, 50, 6);
         let mut buf = Buffer::empty(area);
         Participants::new(view(Some(8), Some(12)), &[], &[], Some(network)).render(area, &mut buf);
         buf
@@ -295,6 +318,106 @@ mod tests {
     fn the_peer_row_is_not_dimmed() {
         let buf = render_network(peer_view(true, Connection::Connected, false, false));
         assert!(!buf[(2, 4)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn own_seat_marks_the_you_row() {
+        let net = NetworkView {
+            own_seat: Some(2),
+            ..peer_view(true, Connection::Connected, false, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 1), "\u{25c9} you #2");
+    }
+
+    #[test]
+    fn own_seat_composes_with_self_mute_on_the_you_row() {
+        let net = NetworkView {
+            own_seat: Some(2),
+            ..peer_view(true, Connection::Connected, false, true)
+        };
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 1), "\u{25c9} you #2 (muted)");
+    }
+
+    #[test]
+    fn peer_seat_and_direction_mark_the_peer_row() {
+        let net = NetworkView {
+            peer_seat: Some(3),
+            direction: Some("L60\u{b0}"),
+            ..peer_view(true, Connection::Connected, false, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 4), "\u{25cb} 127.0.0.1:7002 #3 L60\u{b0}");
+    }
+
+    #[test]
+    fn peer_seat_and_direction_compose_with_the_mute_marker() {
+        let net = NetworkView {
+            peer_seat: Some(3),
+            direction: Some("L60\u{b0}"),
+            ..peer_view(true, Connection::Connected, true, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(
+            content(&buf, 4),
+            "\u{25cb} 127.0.0.1:7002 #3 L60\u{b0} (muted)"
+        );
+    }
+
+    #[test]
+    fn peer_seat_and_direction_compose_with_gone_winning_over_muted() {
+        let net = NetworkView {
+            peer_seat: Some(3),
+            direction: Some("L60\u{b0}"),
+            ..peer_view(true, Connection::Gone, true, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(
+            content(&buf, 4),
+            "\u{25cb} 127.0.0.1:7002 #3 L60\u{b0} (gone)"
+        );
+    }
+
+    #[test]
+    fn peer_row_without_resolved_seats_is_unchanged() {
+        let net = peer_view(true, Connection::Connected, false, false);
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 4), "\u{25cb} 127.0.0.1:7002");
+    }
+
+    #[test]
+    fn direction_absent_renders_the_peer_seat_without_a_direction() {
+        let net = NetworkView {
+            peer_seat: Some(3),
+            direction: None,
+            ..peer_view(true, Connection::Connected, false, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 4), "\u{25cb} 127.0.0.1:7002 #3");
+    }
+
+    #[test]
+    fn conflict_marks_the_peer_row() {
+        let net = NetworkView {
+            conflict: true,
+            ..peer_view(true, Connection::Connected, false, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(content(&buf, 4), "\u{25cb} 127.0.0.1:7002 (seat conflict)");
+    }
+
+    #[test]
+    fn conflict_composes_with_peer_mute() {
+        let net = NetworkView {
+            conflict: true,
+            ..peer_view(true, Connection::Connected, true, false)
+        };
+        let buf = render_network(net);
+        assert_eq!(
+            content(&buf, 4),
+            "\u{25cb} 127.0.0.1:7002 (muted) (seat conflict)"
+        );
     }
 
     #[test]

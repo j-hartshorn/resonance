@@ -168,12 +168,10 @@ impl NetworkHandle {
         self.state.ever_gone.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn own_seat(&self) -> Option<u8> {
         seat_from_u8(self.state.own_seat.load(Ordering::Relaxed))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn peer_seat(&self) -> Option<u8> {
         seat_from_u8(self.state.peer_seat.load(Ordering::Relaxed))
     }
@@ -182,7 +180,6 @@ impl NetworkHandle {
         seat_from_u8(self.state.conflict_seat.load(Ordering::Relaxed))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn peer_conflict(&self) -> bool {
         self.state.peer_conflict.load(Ordering::Relaxed)
     }
@@ -742,6 +739,18 @@ impl TestHandleRig {
 
     pub(crate) fn set_seat_conflict(&self, seat: u8) {
         self.state.conflict_seat.store(seat, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_own_seat(&self, seat: u8) {
+        self.state.own_seat.store(seat, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_peer_seat(&self, seat: u8) {
+        self.state.peer_seat.store(seat, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_peer_conflict(&self, conflict: bool) {
+        self.state.peer_conflict.store(conflict, Ordering::Relaxed);
     }
 }
 
