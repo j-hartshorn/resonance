@@ -7,6 +7,7 @@ use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,7 @@ enum Ear {
 
 #[test]
 fn two_instances_exchange_tones() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("exchange");
     let fixture_a = dir.file("a_440.wav");
     let fixture_b = dir.file("b_1000.wav");
@@ -108,6 +110,7 @@ fn two_instances_exchange_tones() {
 
 #[test]
 fn two_instances_seat_asymmetry_shows_opposite_near_ears() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("seat");
     let fixture_a = dir.file("a_2250.wav");
     let fixture_b = dir.file("b_1880.wav");
@@ -161,6 +164,7 @@ fn two_instances_seat_asymmetry_shows_opposite_near_ears() {
 
 #[test]
 fn scripted_peer_sees_mute_transitions_and_clean_exit() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("scripted");
     let fixture = dir.file("tone_440.wav");
     write_tone_wav(&fixture, 440.0, 1.0);
@@ -196,6 +200,7 @@ fn scripted_peer_sees_mute_transitions_and_clean_exit() {
 
 #[test]
 fn stalled_peer_exit_after_gone() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("stalled");
     let fixture = dir.file("tone_440.wav");
     // ~1 s source: EOF stops sending well before the peer's silence marks it gone, so
@@ -238,6 +243,7 @@ const V1_DATAGRAMS: u64 = 5;
 
 #[test]
 fn mixed_version_peer_never_connects_while_malformed_rises() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("mixed_version");
     let fixture = dir.file("tone_440.wav");
     write_tone_wav(&fixture, 440.0, 1.0);
@@ -284,6 +290,7 @@ const COLLISION_SEAT: u8 = 3;
 
 #[test]
 fn seat_collision_loser_exits_with_the_documented_message() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("collision");
     let fixture = dir.file("tone_440.wav");
     write_tone_wav(&fixture, 440.0, 1.0);
@@ -688,6 +695,17 @@ fn run_collision_attempt(
         send_claim_ping(socket, target, 1_000, seq, COLLISION_SEAT);
         drain_for(socket, Duration::from_millis(50));
     }
+}
+
+// Realtime process-spawning tests are serialised: under the parallel test harness up to six
+// pairs of realtime binaries otherwise contend for the CPU, starving the paced sources and
+// flaking the tone analysis. Poisoning is ignored - a prior test's panic must not cascade.
+static REALTIME: Mutex<()> = Mutex::new(());
+
+fn realtime_lock() -> MutexGuard<'static, ()> {
+    REALTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
