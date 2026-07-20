@@ -65,7 +65,11 @@ mod tests {
             (5, "R60°"),
         ];
         for (source, label) in expected {
-            assert_eq!(relative_azimuth(0, source).label(), label, "seat 0 -> {source}");
+            assert_eq!(
+                relative_azimuth(0, source).label(),
+                label,
+                "seat 0 -> {source}"
+            );
         }
     }
 
