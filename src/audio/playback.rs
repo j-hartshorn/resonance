@@ -2946,7 +2946,7 @@ mod tests {
 
         // Request dry while still buffering, then fill the prebuffer.
         core.handle.request_mode(RenderMode::Dry);
-        core.playout.push_slice(&vec![quintet; 4]);
+        core.playout.push_slice(&[quintet; 4]);
         let mut out = [9.0f32; 2];
         core.renderer.render(&mut out);
         assert_eq!(

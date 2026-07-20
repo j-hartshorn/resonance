@@ -1019,9 +1019,9 @@ mod tests {
         );
     }
 
-    fn drain_lanes(
-        playout: &mut HeapCons<[f32; 5]>,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    type Lanes = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+    fn drain_lanes(playout: &mut HeapCons<[f32; 5]>) -> Lanes {
         let mut dry = Vec::new();
         let mut cl = Vec::new();
         let mut cr = Vec::new();

@@ -976,6 +976,7 @@ fn analyse_sink(
 /// Asserts the peer tone dominates the near ear over the far ear in the sink. `k` is the
 /// measured near/far energy ratio with margin; the floor is the same anti-silence anchor as
 /// the default run. Reciprocity is asserted by the two sinks carrying opposite `near_ear`.
+#[allow(clippy::too_many_arguments)]
 fn analyse_seat_sink(
     sink: &Path,
     own_connected_t: u64,
