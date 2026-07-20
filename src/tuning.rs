@@ -43,6 +43,9 @@ pub const MIN_RING_CAPACITY: usize = 16_384;
 pub const PEAK_CEILING: f32 = 0.891_250_9;
 /// Linear crossfade duration on a render-mode switch, in seconds; long enough to defeat a click, short enough to feel instant.
 pub const CROSSFADE_S: f32 = 0.010;
+/// Partitioned-convolution block size for the ingress BRIR convolver; the ingress accumulator emits blocks in multiples of this.
+#[allow(dead_code)]
+pub const CONVOLVE_PARTITION_LEN: usize = 64;
 /// Marks the peer gone after this long with no accepted packet of either type.
 pub const PEER_TIMEOUT_MS: u64 = 3_000;
 /// Playout prebuffer target; audio stays silent until this many samples are queued and refills after an underrun.
