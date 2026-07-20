@@ -377,6 +377,8 @@ fn run(
             // Ping before audio: the startup ping (and every seat claim) must precede any audio
             // datagram on the wire.
             let muted_now = muted.load(Ordering::Relaxed);
+            // Re-checked: a stop-sending signal arriving after the outer guard must still
+            // suppress this ping - the stop is terminal on the wire.
             if (muted_now != last_pinged_mute
                 || own_seat != last_pinged_seat
                 || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
@@ -1393,7 +1395,8 @@ mod tests {
     fn two_default_handles_resolve_opposite_seats_within_one_exchange() {
         // The zero-config path end to end: two real threads pointed at each other, no
         // explicit claims, must converge on seats 0 and 1 with each side seeing the other's.
-        let (a, b) = loop {
+        let mut pair = None;
+        for _ in 0..3 {
             let (port_a, port_b) = (free_port(), free_port());
             let core_a = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
             let core_b = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
@@ -1410,15 +1413,22 @@ mod tests {
                     core.underruns,
                 )
             };
-            // The free ports were released before the bind; retry the rare steal.
+            // The free ports were released before the bind; retry the rare steal, shutting
+            // down any half-started side so no thread outlives the attempt.
             match (
                 start_pair(port_a, port_b, core_a),
                 start_pair(port_b, port_a, core_b),
             ) {
-                (Ok(a), Ok(b)) => break (a, b),
-                _ => continue,
+                (Ok(a), Ok(b)) => {
+                    pair = Some((a, b));
+                    break;
+                }
+                (Ok(a), Err(_)) => a.shutdown(),
+                (Err(_), Ok(b)) => b.shutdown(),
+                (Err(_), Err(_)) => {}
             }
-        };
+        }
+        let (a, b) = pair.expect("three attempts hit a socket bind failure");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let converged = loop {
