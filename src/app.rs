@@ -1251,8 +1251,9 @@ mod tests {
         let (_mic, mut app) = mic_rig(WINDOW);
         let (handle, _rig) = test_handle(4);
         app.attach_network(handle);
-        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
-        app.attach_playback(playback);
+        // A live core's handle, as a real call carries - not a file-playback rig.
+        let core = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
+        app.attach_playback(core.handle);
         app.view = View::Settings;
         assert!(
             app.playback.as_ref().unwrap().voices().is_empty(),
