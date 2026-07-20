@@ -1381,6 +1381,71 @@ mod tests {
         start_handle_seat(peer, capture_rate, None)
     }
 
+    fn free_port() -> u16 {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn two_default_handles_resolve_opposite_seats_within_one_exchange() {
+        // The zero-config path end to end: two real threads pointed at each other, no
+        // explicit claims, must converge on seats 0 and 1 with each side seeing the other's.
+        let (a, b) = loop {
+            let (port_a, port_b) = (free_port(), free_port());
+            let core_a = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
+            let core_b = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
+            let start_pair = |port: u16, peer_port: u16, core: LiveCore| {
+                start(
+                    port,
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, peer_port)),
+                    48_000,
+                    48_000,
+                    None,
+                    Brirs::prepare(48_000).unwrap(),
+                    core.playout,
+                    core.reset,
+                    core.underruns,
+                )
+            };
+            // The free ports were released before the bind; retry the rare steal.
+            match (
+                start_pair(port_a, port_b, core_a),
+                start_pair(port_b, port_a, core_b),
+            ) {
+                (Ok(a), Ok(b)) => break (a, b),
+                _ => continue,
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let converged = loop {
+            let seats = (a.own_seat(), a.peer_seat(), b.own_seat(), b.peer_seat());
+            if let (Some(a_own), Some(a_peer), Some(b_own), Some(b_peer)) = seats {
+                break (a_own, a_peer, b_own, b_peer);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the two-default handshake never converged: {seats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let (a_own, a_peer, b_own, b_peer) = converged;
+        assert_eq!(a_peer, b_own, "A sees B's seat");
+        assert_eq!(b_peer, a_own, "B sees A's seat");
+        let mut pair = [a_own, b_own];
+        pair.sort_unstable();
+        assert_eq!(pair, [0, 1], "the default pair takes seats 0 and 1");
+        assert_eq!(a.seat_conflict(), None);
+        assert_eq!(b.seat_conflict(), None);
+
+        a.shutdown();
+        b.shutdown();
+    }
+
     fn start_handle_seat(peer: SocketAddr, capture_rate: u32, seat: Option<u8>) -> NetworkHandle {
         let core = live_core(
             48_000,
