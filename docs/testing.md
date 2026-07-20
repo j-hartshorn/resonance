@@ -6,35 +6,38 @@ Testability here is an architecture decision: three seams - each arriving when a
 
 ## The three seams
 
-1. **Audio source/sink as traits.** The pipeline reads from an `AudioSource` (live mic, or a WAV file paced in real time by the sample clock) and writes to an `AudioSink` (output device, or a WAV file capturing exactly what would have hit the headphones). Tests inject known audio and capture real output; CI needs no audio hardware.
+1. **Audio file source/sink.** The pipeline reads from an audio source (live mic, or a WAV file paced in real time by the sample clock) and writes to an audio sink (output device, or a WAV file capturing exactly what would have hit the headphones). Tests inject known audio and capture real output; CI needs no audio hardware.
 
-   The local WAV-playback rung deliberately does *not* adopt these general traits yet. Live mic capture is callback-pushed while file playback is output-callback-pulled, and forcing both timing models through one public trait is premature. Instead it verifies the output path through a timing-specific, hardware-free renderer seam in `audio::playback`: the exact callback core, driven directly by tests with no CPAL stream. General `AudioSource`/`AudioSink` ports move to the later client-core/headless/network rung that actually needs interchangeable sources and sinks.
+   The local WAV-playback rung deliberately adopted no general source/sink traits. Live mic capture is callback-pushed while file playback is output-callback-pulled, and forcing both timing models through one public trait is premature. Instead it verifies the output path through a timing-specific, hardware-free renderer seam in `audio::playback`: the exact callback core, driven directly by tests with no CPAL stream.
 
-   The spatial rung adopted the *sink half* concretely: `resonance --input-file ... --render-to out.wav` drives the exact production renderer offline at 48 kHz, faster than real time with no device, and writes the stereo WAV the headphones would have received. `tests/cli.rs` uses it for binary-level E2E: time-separated noise voices rendered through the real BRIRs must come out right-dominant then left-dominant (per-window L/R energy, ~5x measured ratios against 2x margins), inside the peak ceiling, at the exact padded length. The echo path is composed in-process instead: an app-level test feeds rendered playback back as a delayed mic echo through `App::frame` and asserts the canceller attenuates it. The mic-side file source still waits for the rung that needs it.
-2. **Headless mode.** The client runs without the TUI, driven by CLI flags, emitting the join link on stdout. The TUI is just one frontend over the same core.
-3. **Structured event log.** JSON-lines (`peer_connected`, `seat_assigned`, `link_minted`, latency/underrun stats). Tests assert on events, never scrape the TUI.
+   The spatial rung adopted the *sink half* concretely: `resonance --input-file ... --render-to out.wav` drives the exact production renderer offline at 48 kHz, faster than real time with no device, and writes the stereo WAV the headphones would have received. `tests/cli.rs` uses it for binary-level E2E: time-separated noise voices rendered through the real BRIRs must come out right-dominant then left-dominant (per-window L/R energy, ~5x measured ratios against 2x margins), inside the peak ceiling, at the exact padded length. The echo path is composed in-process instead: an app-level test feeds rendered playback back as a delayed mic echo through `App::frame` and asserts the canceller attenuates it.
 
-## The first E2E test: two clients, one audio file
+   The loopback network rung landed both halves for headless mode, still concretely rather than as general traits: `--source` (a mono WAV standing in for the mic, paced in real time at its native rate) and `--sink` (a 48 kHz stereo WAV of exactly what the output device would have received, leading silence included). A general trait pair stays deferred until a rung actually needs interchangeable sources and sinks beyond these.
+2. **Headless mode.** Landed at the loopback network rung: `resonance --port N --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]` runs without the TUI and touches no audio hardware. No join links yet - peer addresses are typed at the CLI until the joining rung. The TUI is just one frontend over the same core.
+3. **Structured event log.** Landed minimally at the loopback network rung: JSON-lines via `--events` with `peer_connected`, `peer_lost`, `peer_muted`, and per-second `stats` (five cumulative counters: underruns, outbound_overflows, playout_overflows, malformed, stale), each line carrying `t` as integer milliseconds since process start. Session events (`seat_assigned`, `link_minted`) and latency figures arrive with their rungs. Tests assert on events, never scrape the TUI.
+
+## The first E2E test: two instances, two tone fixtures
+
+Shipped as `tests/headless_e2e.rs` (layer 2 below):
 
 ```bash
-resonance host --headless --source alice.wav --sink /dev/null --events a.jsonl
-# harness reads the join link from stdout
-resonance join <link> --headless --source silence.wav --sink received.wav --events b.jsonl
+resonance --port 7001 --peer 127.0.0.1:7002 --headless --source a_440hz.wav --sink a_out.wav --events a.jsonl
+resonance --port 7002 --peer 127.0.0.1:7001 --headless --source b_1khz.wav --sink b_out.wav --events b.jsonl
 ```
 
-Run for a fixed duration, shut down, assert:
+Symmetric flags, no roles, no stdout link. The lifecycle is EOF-driven and deterministic - no fixed-duration timer controls completion (a 30 s harness deadline only bounds failure): each instance starts pacing its source when the peer first connects, stops sending entirely (audio and pings) at source EOF while continuing to receive, and exits 0 once the peer is marked gone. Two instances therefore wind down a liveness timeout after the longer file ends. Assert:
 
-- **Connection**: `peer_connected` in both event logs; clean exits. Identical on loopback (CI) and across two machines on the LAN.
-- **Latency**: align `received.wav` against `alice.wav` by cross-correlation (prepend a chirp for sharp alignment); the offset is pipeline+network latency; assert under budget. Caveat: file injection bypasses mic/speaker device latency - this measures the pipeline, not true mouth-to-ear.
-- **Dropouts**: scan aligned energy envelopes for gaps; assert none over threshold.
-- **Fidelity**: start with spectral distance / SNR on aligned signals; graduate to ViSQOL (open-source perceptual metric, MOS-like score, fullband) wrapped as an external binary when a human-correlated number is worth having.
+- **Connection**: `peer_connected` and `peer_lost` exactly once per event log; both processes exit 0; every log line is a flat JSON object whose `t` values never decrease.
+- **Stats**: a `stats` line per elapsed second (minus one for cadence slack), all five counters non-decreasing.
+- **Audio**: distinct pure-tone fixtures (440 Hz × 3 s and 1 kHz × 4 s; 48 kHz mono f32 at amplitude 0.5, so the E2E exercises the equal-rate path - the resampling receive path is covered at the seams in-process). Each sink's left channel is analysed in twenty non-overlapping 100 ms Goertzel windows anchored at that instance's own `peer_connected.t` × 48 samples/ms plus a 500 ms guard. A window passes when the peer's tone sits above a positive floor (1% of the fixture's own per-window band energy, defeating an all-silent pass), at ≥ 10× the own-tone energy, with the own tone below the floor - a sink contains only peer audio by construction. ≥ 18 of 20 windows must pass per sink.
+- **Wire contract**: a second scenario scripts the peer side directly - hand-crafted spec-layout pings against one instance - asserting `peer_muted` true then false lands between `peer_connected` and `peer_lost`, and the instance exits 0 on its own (mute needs a keyboard, so the two-binary case cannot exercise it).
 
-This one test exercises capture → encode → encrypt → network → decrypt → decode → render.
+This exercises file source → outbound pacing → network → playout → render → file sink over raw PCM - there are no encode or encrypt stages yet; they join the pipeline at their rungs. Latency, dropout, and fidelity assertions (cross-correlation alignment, SNR, ViSQOL) are deferred to later rungs, when there is a latency budget to hold and a codec to judge.
 
 ## The four layers
 
-1. **In-process simulation** - multiple client cores in one test process, in-memory transport, mock clock. No sockets, no realtime, no flake. Home of session logic tests: seat assignment, link minting, host-leaves-session-continues, bad-link rejection. Milliseconds per test.
-2. **Process-level E2E** - the two-client test above, scaled to N clients. Real UDP, real codec, real timing, on loopback or LAN.
+1. **In-process simulation** - multiple client cores in one test process, in-memory transport, mock clock. No sockets, no realtime, no flake. Future home of session logic tests when those rungs land: seat assignment, link minting, host-leaves-session-continues, bad-link rejection. Milliseconds per test.
+2. **Process-level E2E** - the two-instance test above, scaled to N clients. Real UDP, real timing, on loopback or LAN; real codec when one exists.
 3. **Degraded networks** - same tests through simulated latency/jitter/loss. macOS: `dnctl`/`pfctl` (dummynet). Industrial option: Linux containers with `tc netem` per client, which also enables NAT-ish topologies for join-flow tests. Deferred until the happy path is solid.
 4. **Humans** - the spatial/centred toggle experiment from the vision. No harness replaces ears.
 
@@ -55,12 +58,12 @@ N overlapping sources at full level: output peak stays below 0 dBFS (limiter wor
 
 ### Session lifecycle
 
-Layer 1 primarily, re-run key paths at layer 2: host leaves → remaining peers still exchange audio; any member mints a fresh link → newcomer joins; wrong secret → rejected with the right event.
+Later rungs - there are no sessions, seats, or links yet. Layer 1 primarily, re-run key paths at layer 2: host leaves → remaining peers still exchange audio; any member mints a fresh link → newcomer joins; wrong secret → rejected with the right event.
 
 ### Soak
 
-One long-running layer 2 test (hours): no underruns, no drift-induced latency creep in the event log stats. Catches real-time audio's classic slow failures (sound-card clock drift, buffer creep).
+One long-running layer 2 test (hours): underrun and overflow counters staying flat in the event-log stats. On loopback that catches buffer creep in the pipeline itself; real-time audio's other classic slow failure - sound-card clock drift - needs a live-device long run and latency telemetry, both later rungs.
 
 ## Implication for the tracer bullets
 
-The two-client test above is a milestone, not the first slice - per AGENTS.md, we climb to it in fine-grained rungs (binary runs → local audio in → local audio out → loopback pair). The seams matter early though: `--headless`, file source/sink, and the event log are the product's spine, and each rung should adopt the ones it touches so every slice stays verifiable from the outside. Local WAV playback is the exception noted above - it proves the output path with a hardware-free renderer seam and leaves the general file source/sink ports to the later client-core/headless/network rung.
+The two-instance test above was a milestone, not the first slice - per AGENTS.md, we climbed to it in fine-grained rungs (binary runs → local audio in → local audio out → loopback pair). The seams mattered early: `--headless`, file source/sink, and the event log are the product's spine, and each rung adopted the ones it touched so every slice stayed verifiable from the outside. Local WAV playback was the exception noted above - it proved the output path with a hardware-free renderer seam; the concrete file source/sink arrived with the loopback network rung that needed them.

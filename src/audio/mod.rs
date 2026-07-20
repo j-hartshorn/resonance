@@ -7,4 +7,4 @@ pub mod playback;
 pub mod resample;
 mod spatial;
 
-pub(crate) use clip::MAX_AMPLITUDE;
+pub(crate) use clip::{ClipError, MAX_AMPLITUDE, PreparedClip};

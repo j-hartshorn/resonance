@@ -167,7 +167,7 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n"
+        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
     );
 }
 
@@ -189,6 +189,49 @@ fn network_flags_conflict_with_input_file_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n"
+        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
+    );
+}
+
+#[test]
+fn headless_without_source_is_a_usage_error_before_audio_startup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .args(["--port", "7001", "--peer", "127.0.0.1:7002", "--headless"])
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
+    );
+}
+
+#[test]
+fn headless_missing_source_file_exits_one_naming_the_file_without_device_or_socket() {
+    let missing = "/nonexistent/resonance-headless-source.wav";
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .args([
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            missing,
+        ])
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(missing),
+        "stderr must name the file: {stderr}"
+    );
+    assert!(
+        !stderr.contains("socket") && !stderr.contains("bind") && !stderr.contains("device"),
+        "the source error must precede any socket or device: {stderr}"
     );
 }

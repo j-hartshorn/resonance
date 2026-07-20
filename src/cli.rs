@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -12,6 +12,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     let mut render_to: Option<PathBuf> = None;
     let mut port: Option<u16> = None;
     let mut peer: Option<SocketAddr> = None;
+    let mut headless = false;
+    let mut source: Option<PathBuf> = None;
+    let mut sink: Option<PathBuf> = None;
+    let mut events: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--render-to" {
             if render_to.is_some() {
@@ -74,11 +78,60 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                         )
                     })?,
             );
+        } else if arg == "--headless" {
+            if headless {
+                return Err(CliError::new("Only one --headless argument is allowed."));
+            }
+            headless = true;
+        } else if arg == "--source" {
+            if source.is_some() {
+                return Err(CliError::new("Only one --source argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --source."))?;
+            if value == "--source" {
+                return Err(CliError::new("Missing value for --source."));
+            }
+            source = Some(PathBuf::from(value));
+        } else if arg == "--sink" {
+            if sink.is_some() {
+                return Err(CliError::new("Only one --sink argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --sink."))?;
+            if value == "--sink" {
+                return Err(CliError::new("Missing value for --sink."));
+            }
+            sink = Some(PathBuf::from(value));
+        } else if arg == "--events" {
+            if events.is_some() {
+                return Err(CliError::new("Only one --events argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --events."))?;
+            if value == "--events" {
+                return Err(CliError::new("Missing value for --events."));
+            }
+            events = Some(PathBuf::from(value));
         } else {
             return Err(CliError::new(format!(
                 "Unexpected argument '{}'.",
                 arg.to_string_lossy()
             )));
+        }
+    }
+    if !headless {
+        if source.is_some() {
+            return Err(CliError::new("--source requires --headless."));
+        }
+        if sink.is_some() {
+            return Err(CliError::new("--sink requires --headless."));
+        }
+        if events.is_some() {
+            return Err(CliError::new("--events requires --headless."));
         }
     }
     let file_present = !input_files.is_empty() || render_to.is_some();
@@ -88,12 +141,24 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 Err(CliError::new(
                     "Network mode cannot be combined with --input-file or --render-to.",
                 ))
+            } else if headless {
+                match source {
+                    Some(source) => Ok(Launch::Headless {
+                        port,
+                        peer,
+                        source,
+                        sink,
+                        events,
+                    }),
+                    None => Err(CliError::new("--headless requires --source.")),
+                }
             } else {
                 Ok(Launch::Network { port, peer })
             }
         }
         (Some(_), None) => Err(CliError::new("--port requires --peer.")),
         (None, Some(_)) => Err(CliError::new("--peer requires --port.")),
+        (None, None) if headless => Err(CliError::new("--headless requires --port and --peer.")),
         (None, None) => match (input_files.is_empty(), render_to) {
             (true, None) => Ok(Launch::MicOnly),
             (false, None) => Ok(Launch::Playback(input_files)),
@@ -119,6 +184,13 @@ pub enum Launch {
     Network {
         port: u16,
         peer: SocketAddr,
+    },
+    Headless {
+        port: u16,
+        peer: SocketAddr,
+        source: PathBuf,
+        sink: Option<PathBuf>,
+        events: Option<PathBuf>,
     },
 }
 
@@ -149,7 +221,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -536,6 +608,26 @@ mod tests {
     }
 
     #[test]
+    fn headless_launch_conflicts_with_input_file() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "f.wav",
+            "--input-file",
+            "a.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Network mode cannot be combined with --input-file or --render-to.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
     fn network_flags_conflict_with_input_file_in_either_order() {
         let reason = "Network mode cannot be combined with --input-file or --render-to.";
         let network_first = err(&[
@@ -615,5 +707,264 @@ mod tests {
         assert_eq!(std::fs::read(&parsed).unwrap(), b"payload");
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn headless_parses_with_every_flag() {
+        assert_eq!(
+            parse(args(&[
+                "--port",
+                "7001",
+                "--peer",
+                "127.0.0.1:7002",
+                "--headless",
+                "--source",
+                "in.wav",
+                "--sink",
+                "out.wav",
+                "--events",
+                "log.jsonl",
+            ])),
+            Ok(Launch::Headless {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+                source: PathBuf::from("in.wav"),
+                sink: Some(PathBuf::from("out.wav")),
+                events: Some(PathBuf::from("log.jsonl")),
+            })
+        );
+    }
+
+    #[test]
+    fn headless_parses_without_sink_or_events() {
+        assert_eq!(
+            parse(args(&[
+                "--port",
+                "7001",
+                "--peer",
+                "127.0.0.1:7002",
+                "--headless",
+                "--source",
+                "in.wav",
+            ])),
+            Ok(Launch::Headless {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+                source: PathBuf::from("in.wav"),
+                sink: None,
+                events: None,
+            })
+        );
+    }
+
+    #[test]
+    fn headless_without_network_names_the_network_requirement() {
+        let error = err(&["--headless", "--source", "f.wav"]);
+        assert_eq!(
+            error.report(),
+            format!("--headless requires --port and --peer.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn headless_without_source_is_a_usage_error() {
+        let error = err(&["--port", "7001", "--peer", "127.0.0.1:7002", "--headless"]);
+        assert_eq!(
+            error.report(),
+            format!("--headless requires --source.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn source_requires_headless() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--source",
+            "f.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("--source requires --headless.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn sink_requires_headless() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--sink",
+            "out.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("--sink requires --headless.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn events_requires_headless() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--events",
+            "log.jsonl",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("--events requires --headless.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn source_missing_value_is_a_usage_error() {
+        let context = ["--port", "7001", "--peer", "127.0.0.1:7002", "--headless"];
+        for tail in [vec!["--source"], vec!["--source", "--source"]] {
+            let mut items = context.to_vec();
+            items.extend(tail);
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --source.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn sink_missing_value_is_a_usage_error() {
+        let context = [
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "f.wav",
+        ];
+        for tail in [vec!["--sink"], vec!["--sink", "--sink"]] {
+            let mut items = context.to_vec();
+            items.extend(tail);
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --sink.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn events_missing_value_is_a_usage_error() {
+        let context = [
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "f.wav",
+        ];
+        for tail in [vec!["--events"], vec!["--events", "--events"]] {
+            let mut items = context.to_vec();
+            items.extend(tail);
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --events.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn second_headless_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--headless",
+            "--source",
+            "f.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --headless argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn second_source_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "a.wav",
+            "--source",
+            "b.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --source argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn second_sink_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "a.wav",
+            "--sink",
+            "one.wav",
+            "--sink",
+            "two.wav",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --sink argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn second_events_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--headless",
+            "--source",
+            "a.wav",
+            "--events",
+            "one.jsonl",
+            "--events",
+            "two.jsonl",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --events argument is allowed.\n{USAGE}")
+        );
     }
 }

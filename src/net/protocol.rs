@@ -3,8 +3,8 @@ const TYPE_AUDIO: u8 = 1;
 const TYPE_PING: u8 = 2;
 const AUDIO_HEADER_LEN: usize = 22;
 const PING_LEN: usize = 23;
-const MIN_SAMPLE_RATE: u32 = 8_000;
-const MAX_SAMPLE_RATE: u32 = 192_000;
+pub(crate) const MIN_SAMPLE_RATE: u32 = 8_000;
+pub(crate) const MAX_SAMPLE_RATE: u32 = 192_000;
 const MAX_PAYLOAD_MS: u64 = 100;
 
 #[derive(Debug, PartialEq)]

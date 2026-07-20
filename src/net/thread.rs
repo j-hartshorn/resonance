@@ -57,6 +57,7 @@ pub(crate) struct Counters {
 struct PublishedState {
     connection: AtomicU8,
     peer_muted: AtomicBool,
+    ever_gone: AtomicBool,
 }
 
 fn connection_to_u8(connection: Connection) -> u8 {
@@ -85,6 +86,7 @@ pub(crate) struct NetworkHandle {
     peer_addr: SocketAddr,
     #[allow(dead_code)]
     local_addr: SocketAddr,
+    send_stopped: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -104,6 +106,11 @@ impl NetworkHandle {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
+    // Terminal: once set the thread never sends another datagram of either type this process.
+    pub(crate) fn stop_sending(&self) {
+        self.send_stopped.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
@@ -116,6 +123,10 @@ impl NetworkHandle {
         self.state.peer_muted.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn peer_ever_gone(&self) -> bool {
+        self.state.ever_gone.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<PeerEvent> {
         let mut events = Vec::new();
         while let Some(event) = self.events.try_pop() {
@@ -124,27 +135,22 @@ impl NetworkHandle {
         events
     }
 
-    #[allow(dead_code)]
     pub(crate) fn outbound_overflows(&self) -> u64 {
         self.counters.outbound_overflows.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn playout_overflows(&self) -> u64 {
         self.counters.playout_overflows.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn malformed(&self) -> u64 {
         self.counters.malformed.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn stale(&self) -> u64 {
         self.counters.stale.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
@@ -187,6 +193,7 @@ pub(crate) fn start(
     let muted = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
     let state = Arc::new(PublishedState::default());
+    let send_stopped = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
 
     let ingress = Ingress {
@@ -204,6 +211,7 @@ pub(crate) fn start(
 
     let thread = std::thread::spawn({
         let muted = muted.clone();
+        let send_stopped = send_stopped.clone();
         let stop = stop.clone();
         move || {
             run(
@@ -213,6 +221,7 @@ pub(crate) fn start(
                 capture_rate,
                 outbound_cons,
                 muted,
+                send_stopped,
                 stop,
                 ingress,
             )
@@ -228,6 +237,7 @@ pub(crate) fn start(
         state,
         peer_addr: peer,
         local_addr,
+        send_stopped,
         stop,
         thread: Some(thread),
     })
@@ -255,6 +265,7 @@ fn run(
     capture_rate: u32,
     mut outbound: HeapCons<f32>,
     muted: Arc<AtomicBool>,
+    send_stopped: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     mut ingress: Ingress,
 ) {
@@ -280,38 +291,47 @@ fn run(
         let now = Instant::now();
         ingress.step(now, datagram.map(|len| &buf[..len]));
 
-        let muted_now = muted.load(Ordering::Relaxed);
-        if muted_now && !prev_muted {
-            accum.clear();
-        }
-        prev_muted = muted_now;
-
-        loop {
-            let popped = outbound.pop_slice(&mut pop);
-            accum.extend_from_slice(&pop[..popped]);
-            if popped < pop.len() {
-                break;
+        // Terminal send stop (source EOF): skip all send work outright, leaving the
+        // outbound ring undrained since it never resumes. Receive above stays live.
+        if !send_stopped.load(Ordering::Relaxed) {
+            let muted_now = muted.load(Ordering::Relaxed);
+            if muted_now && !prev_muted {
+                accum.clear();
             }
-        }
-        while accum.len() >= frame_len {
-            // Re-read per frame: a backlog must not flush on a stale snapshot after [m].
-            if !muted.load(Ordering::Relaxed) {
-                let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
-                audio_seq += 1;
+            prev_muted = muted_now;
+
+            loop {
+                let popped = outbound.pop_slice(&mut pop);
+                accum.extend_from_slice(&pop[..popped]);
+                if popped < pop.len() {
+                    break;
+                }
+            }
+            while accum.len() >= frame_len {
+                // Re-read per frame: a backlog must not flush on a stale snapshot
+                // after [m] or a stop-sending signal.
+                if send_stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !muted.load(Ordering::Relaxed) {
+                    let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
+                    audio_seq += 1;
+                    let _ = socket.send_to(&packet, peer);
+                }
+                accum.drain(..frame_len);
+            }
+
+            let muted_now = muted.load(Ordering::Relaxed);
+            if (muted_now != last_pinged_mute
+                || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
+                && !send_stopped.load(Ordering::Relaxed)
+            {
+                let packet = encode_ping(epoch, ping_seq, muted_now);
+                ping_seq += 1;
                 let _ = socket.send_to(&packet, peer);
+                last_ping = Some(now);
+                last_pinged_mute = muted_now;
             }
-            accum.drain(..frame_len);
-        }
-
-        let muted_now = muted.load(Ordering::Relaxed);
-        if muted_now != last_pinged_mute
-            || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval)
-        {
-            let packet = encode_ping(epoch, ping_seq, muted_now);
-            ping_seq += 1;
-            let _ = socket.send_to(&packet, peer);
-            last_ping = Some(now);
-            last_pinged_mute = muted_now;
         }
 
         if stop.load(Ordering::Relaxed) {
@@ -404,22 +424,27 @@ impl Ingress {
         }
     }
 
-    // The event ring is best-effort edge notification; on overflow the state atomics still
-    // converge to the latest state, so consumers derive current state from those.
+    // The event ring is best-effort edge notification; each state atomic is stored BEFORE its
+    // event is pushed, so a consumer that drains a gone event then polls can never read a stale
+    // connected and fabricate a reconnect. On overflow the atomics still converge to the latest
+    // state, so consumers derive current state from those.
     fn publish(&mut self, transition: Option<Transition>, mute: Option<bool>) {
         if let Some(transition) = transition {
             let (event, connection) = match transition {
                 Transition::Connected => (PeerEvent::Connected, Connection::Connected),
                 Transition::Gone => (PeerEvent::Gone, Connection::Gone),
             };
-            let _ = self.events.try_push(event);
             self.state
                 .connection
                 .store(connection_to_u8(connection), Ordering::Relaxed);
+            if transition == Transition::Gone {
+                self.state.ever_gone.store(true, Ordering::Relaxed);
+            }
+            let _ = self.events.try_push(event);
         }
         if let Some(muted) = mute {
-            let _ = self.events.try_push(PeerEvent::Muted(muted));
             self.state.peer_muted.store(muted, Ordering::Relaxed);
+            let _ = self.events.try_push(PeerEvent::Muted(muted));
         }
     }
 }
@@ -437,6 +462,9 @@ impl TestHandleRig {
         self.state
             .connection
             .store(connection_to_u8(connection), Ordering::Relaxed);
+        if connection == Connection::Gone {
+            self.state.ever_gone.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn set_peer_muted(&self, muted: bool) {
@@ -460,6 +488,7 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
         state: state.clone(),
         peer_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        send_stopped: Arc::new(AtomicBool::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -671,6 +700,69 @@ mod tests {
             seen,
             vec![PeerEvent::Connected, PeerEvent::Gone, PeerEvent::Connected],
             "gone fires before the adoption reconnects"
+        );
+    }
+
+    #[test]
+    fn gone_stores_the_state_atomic_before_the_event() {
+        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (mut ingress, mut events, _counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_ping(100, 0, false)));
+        drain_playout(&mut playout);
+        let _ = events.try_pop(); // discard the connected edge
+
+        // The timeout boundary with no follow-up packet fires gone on its own.
+        ingress.step(t0 + timeout, None);
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Gone,
+            "the timeout stores the gone atomic"
+        );
+        let seen: Vec<PeerEvent> = std::iter::from_fn(|| events.try_pop()).collect();
+        assert_eq!(
+            seen,
+            vec![PeerEvent::Gone],
+            "a drained gone event implies the atomic already reads gone"
+        );
+    }
+
+    #[test]
+    fn ever_gone_sticks_across_a_reconnect() {
+        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (mut ingress, _events, _counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &[0.1; 4])));
+        assert!(
+            !state.ever_gone.load(Ordering::Relaxed),
+            "a live peer has never gone"
+        );
+
+        ingress.step(t0 + timeout, None);
+        assert!(
+            state.ever_gone.load(Ordering::Relaxed),
+            "the timeout sets the sticky flag"
+        );
+
+        ingress.step(
+            t0 + timeout * 2,
+            Some(&encode_audio(100, 1, 48_000, &[0.2; 4])),
+        );
+        drain_playout(&mut playout);
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Connected,
+            "the peer reconnects on the next accepted packet"
+        );
+        assert!(
+            state.ever_gone.load(Ordering::Relaxed),
+            "a reconnect never clears the sticky flag"
         );
     }
 
@@ -938,6 +1030,68 @@ mod tests {
         handle.push_samples(&vec![0.2f32; frame_len * 4]);
         let after = collect_for(&peer, Duration::from_millis(300));
         assert!(after.iter().any(|p| is_audio(p)), "audio resumes on unmute");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_silences_audio_and_pings() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
+        let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
+
+        handle.push_samples(&vec![0.2f32; frame_len * 4]);
+        let before = collect_for(&peer, Duration::from_millis(150));
+        assert!(
+            before.iter().any(|p| is_audio(p)),
+            "audio flows before the stop"
+        );
+
+        // muted stays false (the default): stop-sending must win over the unmuted flag.
+        assert!(!handle.muted());
+        handle.stop_sending();
+
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let _ = collect_for(&peer, Duration::from_millis(settle));
+
+        handle.push_samples(&vec![0.2f32; frame_len * 4]);
+        let after = collect_for(&peer, Duration::from_millis(PING_INTERVAL_MS * 3));
+        assert!(
+            after.is_empty(),
+            "no datagram of either type after stop-sending, even with fresh samples"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_keeps_the_receive_side_live() {
+        let peer = bind_loopback();
+        let handle = start_handle(peer.local_addr().unwrap(), 48_000);
+
+        handle.stop_sending();
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let _ = collect_for(&peer, Duration::from_millis(settle));
+
+        peer.send_to(&encode_ping(1, 0, true), loopback_dest(&handle))
+            .unwrap();
+
+        let deadline = Instant::now();
+        while deadline.elapsed() < Duration::from_secs(2) {
+            if handle.connection() == Connection::Connected && handle.peer_muted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            handle.connection(),
+            Connection::Connected,
+            "an inbound ping still connects after stop-sending"
+        );
+        assert!(
+            handle.peer_muted(),
+            "an inbound ping still updates mute state after stop-sending"
+        );
 
         handle.shutdown();
     }
