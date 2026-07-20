@@ -3,7 +3,7 @@
 Manual list of things to add eventually, so I can keep track.
 
 - [x] New visualisation, scrolling amplitude history
-- [ ] Move the output visualisation to the whole device output?
+- [x] Move the output visualisation to the whole device output? IMPOSSIBLE
 - [ ] Mute with "m" toggle (being delivered by docs/2026-07-15_loopback-peer-audio)
 - [ ] Settings pop over as opposed to replace, better visual indication that a new menu is open
 - [ ] Reset sound in settings on error, to recover from issues
