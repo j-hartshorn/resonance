@@ -3,12 +3,10 @@ use sofar::render::Renderer;
 
 use crate::tuning::CONVOLVE_PARTITION_LEN;
 
-#[allow(dead_code)]
 pub(crate) struct Convolver {
     renderer: Renderer,
 }
 
-#[allow(dead_code)]
 impl Convolver {
     pub(crate) fn new(ir: &[f32]) -> Convolver {
         let (left, right) = deinterleave(ir);
@@ -45,7 +43,6 @@ impl Convolver {
     }
 }
 
-#[allow(dead_code)]
 fn deinterleave(ir: &[f32]) -> (Box<[f32]>, Box<[f32]>) {
     let frames = ir.len() / 2;
     let mut left = Vec::with_capacity(frames);

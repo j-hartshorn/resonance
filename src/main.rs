@@ -12,8 +12,9 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::time::Instant;
 
+use audio::brir::Brirs;
 use audio::capture::Capture;
-use audio::playback::{LiveCore, LivePlayback, Playback, live_core};
+use audio::playback::{LiveCore, LivePlayback, Playback, PlaybackError, live_core};
 use cli::Launch;
 use headless::events::EventWriter;
 use headless::sink::Sink;
@@ -60,11 +61,19 @@ async fn main() -> anyhow::Result<()> {
                 tap_capacity,
                 tap_capacity,
             );
+            let brirs = match Brirs::prepare(48_000) {
+                Ok(brirs) => brirs,
+                Err(err) => {
+                    eprintln!("{}", PlaybackError::Brir(err).message());
+                    std::process::exit(1);
+                }
+            };
             let handle = match net::thread::start(
                 *port,
                 *peer,
                 audio_source.rate(),
                 48_000,
+                brirs,
                 playout,
                 reset,
                 underruns,
@@ -144,11 +153,19 @@ async fn main() -> anyhow::Result<()> {
                 underruns,
             } = live;
             let output_rate = playback.handle.output_rate();
+            let brirs = match Brirs::prepare(output_rate) {
+                Ok(brirs) => brirs,
+                Err(err) => {
+                    eprintln!("{}", PlaybackError::Brir(err).message());
+                    std::process::exit(1);
+                }
+            };
             let network = match net::thread::start(
                 port,
                 peer,
                 capture.sample_rate,
                 output_rate,
+                brirs,
                 playout,
                 reset,
                 underruns,

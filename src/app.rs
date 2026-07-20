@@ -511,6 +511,7 @@ pub async fn run(
 mod tests {
     use super::{App, Net, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
+    use crate::audio::brir::Brirs;
     use crate::audio::playback::{
         PlaybackHandle, PlaybackState, RenderMode, Renderer, live_core, test_playback,
         test_playback_with_modes, test_playback_with_voices,
@@ -2540,6 +2541,7 @@ mod tests {
             peer,
             48_000,
             48_000,
+            Brirs::prepare(48_000).unwrap(),
             core.playout,
             core.reset,
             core.underruns,

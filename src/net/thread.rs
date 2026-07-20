@@ -8,12 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use crate::audio::brir::Brirs;
+use crate::audio::convolve::Convolver;
 use crate::audio::playback::{PlayoutProducer, ResetControl};
 use crate::audio::resample::StreamResampler;
 use crate::net::protocol::{Packet, decode, encode_audio, encode_ping};
 use crate::net::session::{Connection, Session, Transition, Verdict};
 use crate::tuning::{
-    AUDIO_FRAME_MS, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS, samples_at_rate,
+    AUDIO_FRAME_MS, CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS,
+    samples_at_rate,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
@@ -179,6 +182,7 @@ pub(crate) fn start(
     peer: SocketAddr,
     capture_rate: u32,
     output_rate: u32,
+    brirs: Brirs,
     playout: PlayoutProducer,
     reset: ResetControl,
     underruns: Arc<AtomicU64>,
@@ -209,6 +213,10 @@ pub(crate) fn start(
         events: events_prod,
         state: state.clone(),
         scratch: Vec::new(),
+        accum: Vec::new(),
+        centre: Convolver::new(brirs.centre().ir()),
+        centre_l: Vec::new(),
+        centre_r: Vec::new(),
         quintets: Vec::new(),
     };
 
@@ -354,6 +362,10 @@ struct Ingress {
     events: HeapProd<PeerEvent>,
     state: Arc<PublishedState>,
     scratch: Vec<f32>,
+    accum: Vec<f32>,
+    centre: Convolver,
+    centre_l: Vec<f32>,
+    centre_r: Vec<f32>,
     quintets: Vec<[f32; 5]>,
 }
 
@@ -387,6 +399,8 @@ impl Ingress {
             self.reset.bump();
             self.last_rate = None;
             self.resampler = None;
+            self.accum.clear();
+            self.centre.reset();
         }
         let Packet::Audio { rate, samples, .. } = packet else {
             return;
@@ -395,6 +409,8 @@ impl Ingress {
         if !reset && self.last_rate.is_some() && self.last_rate != Some(rate) {
             self.reset.bump();
             self.resampler = None;
+            self.accum.clear();
+            self.centre.reset();
         }
         self.set_resampler(rate);
         self.last_rate = Some(rate);
@@ -404,11 +420,29 @@ impl Ingress {
             Some(engine) => engine.push(samples, &mut self.scratch),
             None => self.scratch.extend_from_slice(samples),
         }
+        self.accum.extend_from_slice(&self.scratch);
+
+        // Keep the sub-partition tail so all lanes stay aligned.
+        let block_len = self.accum.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
+        if block_len == 0 {
+            return;
+        }
+        self.centre_l.resize(block_len, 0.0);
+        self.centre_r.resize(block_len, 0.0);
+        self.centre.process(
+            &self.accum[..block_len],
+            &mut self.centre_l,
+            &mut self.centre_r,
+        );
+
         self.quintets.clear();
-        self.quintets.extend(self.scratch.iter().map(|&s| {
-            let dry = s * DRY_LANE_SCALE;
-            [dry, dry, dry, dry, dry]
-        }));
+        for i in 0..block_len {
+            // Centred lanes carry the unit-energy IR output; the dry and spatial lanes carry the
+            // 1/√2 calibration. The spatial lanes copy the dry value until a seat filter engages.
+            let dry = self.accum[i] * DRY_LANE_SCALE;
+            self.quintets
+                .push([dry, self.centre_l[i], self.centre_r[i], dry, dry]);
+        }
         let pushed = self.playout.push_slice(&self.quintets);
         let dropped = self.quintets.len() - pushed;
         if dropped > 0 {
@@ -416,6 +450,7 @@ impl Ingress {
                 .playout_overflows
                 .fetch_add(dropped as u64, Ordering::Relaxed);
         }
+        self.accum.drain(..block_len);
     }
 
     fn set_resampler(&mut self, rate: u32) {
@@ -516,9 +551,21 @@ mod tests {
     use crate::tuning::{PEER_TIMEOUT_MS, PLAYOUT_RING_MS};
     use ringbuf::traits::Observer;
 
-    // Every ingress-pushed lane is the same value; the dry lane carries the ingress calibration.
+    // The dry lane carries the ingress calibration.
     fn scaled(values: &[f32]) -> Vec<f32> {
         values.iter().map(|&v| v * DRY_LANE_SCALE).collect()
+    }
+
+    fn noise(seed: u64, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
     }
 
     fn reset_control() -> ResetControl {
@@ -540,6 +587,7 @@ mod tests {
         let counters = Arc::new(Counters::default());
         let state = Arc::new(PublishedState::default());
         let (events, events_cons) = HeapRb::<PeerEvent>::new(EVENT_RING_CAPACITY).split();
+        let brirs = Brirs::prepare(output_rate).unwrap();
         let ingress = Ingress {
             session: Session::default(),
             resampler: None,
@@ -551,6 +599,10 @@ mod tests {
             events,
             state: state.clone(),
             scratch: Vec::new(),
+            accum: Vec::new(),
+            centre: Convolver::new(brirs.centre().ir()),
+            centre_l: Vec::new(),
+            centre_r: Vec::new(),
             quintets: Vec::new(),
         };
         (ingress, events_cons, counters, state)
@@ -605,13 +657,11 @@ mod tests {
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
 
-        ingress.step(
-            t0,
-            Some(&encode_audio(100, 5, 48_000, &[0.1, 0.2, 0.3, 0.4])),
-        );
-        assert_eq!(drain_playout(&mut playout), scaled(&[0.1, 0.2, 0.3, 0.4]));
+        let first: Vec<f32> = (0..64).map(|i| i as f32 * 0.01).collect();
+        ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &first)));
+        assert_eq!(drain_playout(&mut playout), scaled(&first));
 
-        ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &[0.9, 0.9])));
+        ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &[0.9; 64])));
         assert_eq!(counters.stale.load(Ordering::Relaxed), 1);
         assert_eq!(drain_playout(&mut playout).len(), 0);
     }
@@ -651,9 +701,9 @@ mod tests {
 
         ingress.step(
             Instant::now(),
-            Some(&encode_audio(1, 0, 48_000, &[0.5; 10])),
+            Some(&encode_audio(1, 0, 48_000, &[0.5; 64])),
         );
-        assert_eq!(counters.playout_overflows.load(Ordering::Relaxed), 6);
+        assert_eq!(counters.playout_overflows.load(Ordering::Relaxed), 60);
     }
 
     #[test]
@@ -683,14 +733,173 @@ mod tests {
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
 
-        ingress.step(t0, Some(&encode_audio(1, 0, 48_000, &[0.1, 0.2, 0.3, 0.4])));
-        ingress.step(t0, Some(&encode_audio(1, 2, 48_000, &[0.5, 0.6, 0.7, 0.8])));
+        let a: Vec<f32> = (0..64).map(|i| 0.1 + i as f32 * 0.001).collect();
+        let b: Vec<f32> = (0..64).map(|i| 0.5 + i as f32 * 0.001).collect();
+        ingress.step(t0, Some(&encode_audio(1, 0, 48_000, &a)));
+        ingress.step(t0, Some(&encode_audio(1, 2, 48_000, &b)));
 
+        let mut expected = a.clone();
+        expected.extend_from_slice(&b);
         assert_eq!(
             drain_playout(&mut playout),
-            scaled(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
+            scaled(&expected),
             "the gap compacts; no silence is inserted for the missing sequence"
         );
+    }
+
+    fn drain_lanes(
+        playout: &mut HeapCons<[f32; 5]>,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut dry = Vec::new();
+        let mut cl = Vec::new();
+        let mut cr = Vec::new();
+        let mut sl = Vec::new();
+        let mut sr = Vec::new();
+        while let Some(q) = playout.try_pop() {
+            dry.push(q[0]);
+            cl.push(q[1]);
+            cr.push(q[2]);
+            sl.push(q[3]);
+            sr.push(q[4]);
+        }
+        (dry, cl, cr, sl, sr)
+    }
+
+    fn centre_oracle(input: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let mut conv = Convolver::new(brirs.centre().ir());
+        let mut left = vec![0.0f32; input.len()];
+        let mut right = vec![0.0f32; input.len()];
+        conv.process(input, &mut left, &mut right);
+        (left, right)
+    }
+
+    #[test]
+    fn centred_lanes_match_a_fresh_centre_convolver() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+
+        let raw: Vec<f32> = (0..64 * 8).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        ingress.step(Instant::now(), Some(&encode_audio(100, 0, 48_000, &raw)));
+
+        let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
+        assert_eq!(dry.len(), raw.len());
+        let (oracle_l, oracle_r) = centre_oracle(&raw);
+        assert_eq!(
+            cl, oracle_l,
+            "centred left lane is the centre convolver output"
+        );
+        assert_eq!(
+            cr, oracle_r,
+            "centred right lane is the centre convolver output"
+        );
+        assert_ne!(cl, dry, "the centred lane is not a copy of the dry lane");
+    }
+
+    #[test]
+    fn spatial_lanes_copy_the_dry_lane() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+
+        let raw: Vec<f32> = (0..64 * 4).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+        ingress.step(Instant::now(), Some(&encode_audio(100, 0, 48_000, &raw)));
+
+        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        assert!(!dry.is_empty(), "frames were pushed");
+        assert_eq!(sl, dry, "spatial left copies the dry lane");
+        assert_eq!(sr, dry, "spatial right copies the dry lane");
+    }
+
+    #[test]
+    fn ragged_packets_emit_floor_aligned_blocks_with_lanes_in_step() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+
+        let sizes = [40usize, 100, 24, 92];
+        let mut input: Vec<f32> = Vec::new();
+        let mut dry_out: Vec<f32> = Vec::new();
+        for (seq, &size) in sizes.iter().enumerate() {
+            let packet: Vec<f32> = (0..size)
+                .map(|i| ((input.len() + i) as f32 * 0.01).sin())
+                .collect();
+            input.extend_from_slice(&packet);
+            ingress.step(t0, Some(&encode_audio(100, seq as u64, 48_000, &packet)));
+
+            let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+            assert_eq!(sl, dry, "spatial left stays in step");
+            assert_eq!(sr, dry, "spatial right stays in step");
+            dry_out.extend_from_slice(&dry);
+
+            let expected = input.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
+            assert_eq!(
+                dry_out.len(),
+                expected,
+                "cumulative emitted count is floor-aligned to the partition length"
+            );
+        }
+        assert_eq!(
+            dry_out,
+            scaled(&input[..dry_out.len()]),
+            "the accumulator loses or reorders no sample"
+        );
+    }
+
+    #[test]
+    fn broadband_lane_energies_match_within_tolerance() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 20).split();
+        let (mut ingress, _events, _counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+
+        // ~2 s of noise across many partition-aligned packets (each under the 100 ms cap).
+        let raw = noise(0xABCD_1234, 64 * 1500);
+        let t0 = Instant::now();
+        for (seq, packet) in raw.chunks(64 * 50).enumerate() {
+            ingress.step(t0, Some(&encode_audio(100, seq as u64, 48_000, packet)));
+        }
+
+        let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
+        let dry_energy: f64 = dry.iter().map(|&d| 2.0 * f64::from(d) * f64::from(d)).sum();
+        let centred_energy: f64 = cl
+            .iter()
+            .zip(&cr)
+            .map(|(&l, &r)| f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r))
+            .sum();
+        let ratio = dry_energy / centred_energy;
+        assert!(
+            (0.8..=1.25).contains(&ratio),
+            "dry/centred broadband energy ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn reset_clears_the_accumulator_and_convolver_history() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+
+        // A loud burst with a non-multiple tail: 64 emit, 36 wait in the accumulator.
+        let loud = vec![0.9f32; 100];
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &loud)));
+        assert_eq!(drain_playout(&mut playout), scaled(&[0.9; 64]));
+
+        // A higher epoch resets: the 36-sample remainder and the convolver tail must vanish.
+        let fresh: Vec<f32> = (0..64 * 3).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &fresh)));
+
+        let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
+        assert_eq!(
+            dry,
+            scaled(&fresh),
+            "the old remainder never leaks into the new stream"
+        );
+        let (oracle_l, oracle_r) = centre_oracle(&fresh);
+        assert_eq!(cl, oracle_l, "no convolver tail survives the reset");
+        assert_eq!(cr, oracle_r, "no convolver tail survives the reset");
     }
 
     #[test]
@@ -701,13 +910,13 @@ mod tests {
         let t0 = Instant::now();
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
-        ingress.step(t0, Some(&encode_audio(100, 9, 48_000, &[0.1; 4])));
+        ingress.step(t0, Some(&encode_audio(100, 9, 48_000, &[0.1; 64])));
         drain_playout(&mut playout);
 
-        ingress.step(t0 + timeout, Some(&encode_audio(50, 0, 48_000, &[0.7; 4])));
+        ingress.step(t0 + timeout, Some(&encode_audio(50, 0, 48_000, &[0.7; 64])));
         assert_eq!(
             drain_playout(&mut playout),
-            scaled(&[0.7; 4]),
+            scaled(&[0.7; 64]),
             "the late lower-epoch packet is adopted, not dropped as stale"
         );
         let seen: Vec<PeerEvent> = std::iter::from_fn(|| events.try_pop()).collect();
@@ -892,6 +1101,7 @@ mod tests {
             peer,
             capture_rate,
             48_000,
+            Brirs::prepare(48_000).unwrap(),
             core.playout,
             core.reset,
             core.underruns,
@@ -1121,6 +1331,7 @@ mod tests {
             peer.local_addr().unwrap(),
             48_000,
             48_000,
+            Brirs::prepare(48_000).unwrap(),
             playout_prod,
             reset_control(),
             Arc::new(AtomicU64::new(0)),
@@ -1157,6 +1368,7 @@ mod tests {
             peer.local_addr().unwrap(),
             48_000,
             48_000,
+            Brirs::prepare(48_000).unwrap(),
             playout_prod,
             reset_control(),
             Arc::new(AtomicU64::new(0)),
@@ -1170,18 +1382,43 @@ mod tests {
         assert_eq!(datagram.len(), 9_214);
         peer.send_to(&datagram, loopback_dest(&handle)).unwrap();
 
+        // The accumulator emits whole partitions; the 58-sample tail waits for the next packet.
+        let expected = samples.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
         let start = Instant::now();
         let mut got = 0;
         while start.elapsed() < Duration::from_secs(2) {
             got = playout.occupied_len();
-            if got >= samples.len() {
+            if got >= expected {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            got, 2298,
-            "the whole datagram resamples 1:1 into the playout ring"
+            got, expected,
+            "the aligned prefix resamples 1:1 into the playout ring"
+        );
+
+        // A truncated first datagram would have lost its tail: only the intact 58-sample
+        // remainder plus these 6 samples can complete one more partition.
+        let tail = samples.len() - expected;
+        let follow_up = vec![0.1f32; CONVOLVE_PARTITION_LEN - tail];
+        peer.send_to(
+            &encode_audio(7, 1, 48_000, &follow_up),
+            loopback_dest(&handle),
+        )
+        .unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            got = playout.occupied_len();
+            if got >= expected + CONVOLVE_PARTITION_LEN {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            got,
+            expected + CONVOLVE_PARTITION_LEN,
+            "the held tail plus the follow-up completes exactly one more partition, so the whole first datagram arrived"
         );
 
         handle.shutdown();
