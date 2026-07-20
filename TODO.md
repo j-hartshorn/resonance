@@ -4,7 +4,7 @@ Manual list of things to add eventually, so I can keep track.
 
 - [x] New visualisation, scrolling amplitude history
 - [ ] Move the output visualisation to the whole device output?
-- [ ] Mute with "m" toggle
+- [ ] Mute with "m" toggle (being delivered by docs/2026-07-15_loopback-peer-audio)
 - [ ] Settings pop over as opposed to replace, better visual indication that a new menu is open
 - [ ] Reset sound in settings on error, to recover from issues
 - [ ] Select mic source and sound out
@@ -14,3 +14,17 @@ Manual list of things to add eventually, so I can keep track.
 - [ ] intercept and react to signals properly. ([CTRL+C], [CTRL+D])
 - [ ] gain management
 - [ ] noise suppression
+
+Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio/):
+
+- [ ] Network: codec choice + implementation (raw PCM this rung; not settled on Opus - research the options first)
+- [ ] Network: encryption + the transport decision (see docs/research/2026-07-15_webrtc-transport.md) - the loopback rung ships a recorded exception to vision pillar 4 (raw audio to any --peer address); encryption removes it
+- [ ] Network: adaptive jitter buffer (fixed prebuffer this rung)
+- [ ] Network: packet loss concealment + per-gap silence insertion (lost packets compact the stream this rung)
+- [ ] Network: NAT binding refresh - ping cadence exists from the loopback rung, but verify it against real NAT timers (RFC 4787) at the real-networks rung
+- [ ] Network: voice activity detection (unmuted sends continuously this rung)
+- [ ] Network: learn peer addresses from incoming packets (symmetric preconfigured addresses this rung; ephemeral/NAT-mapped source ports need it)
+- [ ] Network: more than two peers - full mesh
+- [ ] Network: seat assignment + spatialisation of remote voices
+- [ ] Network: per-peer volume adjustment
+- [ ] Network: combine a call with --input-file playback (mutually exclusive this rung)

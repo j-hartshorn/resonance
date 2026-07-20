@@ -9,7 +9,7 @@ const RESAMPLE_CHUNK_FRAMES: usize = 1024;
 
 // Bound pathological reduced blocks before Rubato allocates its FFT buffers.
 const MAX_RESAMPLE_FFT_FRAMES: usize = 1 << 20;
-const MAX_AMPLITUDE: f32 = 4.0;
+pub(crate) const MAX_AMPLITUDE: f32 = 4.0;
 
 #[derive(Debug)]
 pub(crate) enum ClipError {

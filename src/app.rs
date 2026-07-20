@@ -15,6 +15,8 @@ use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState, RenderMode
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
+use crate::net::session::Connection;
+use crate::net::thread::{NetworkHandle, PeerEvent};
 use crate::tuning::FPS;
 use crate::ui;
 
@@ -48,6 +50,14 @@ struct Aec {
     fed_by_playback: bool,
 }
 
+struct Net {
+    handle: NetworkHandle,
+    peer_label: String,
+    announced: bool,
+    connection: Connection,
+    peer_muted: bool,
+}
+
 struct App {
     mode: VisualMode,
     visualiser: Box<dyn Visualiser>,
@@ -65,6 +75,7 @@ struct App {
     playback: Option<PlaybackHandle>,
     output: Option<Output>,
     aec: Option<Aec>,
+    network: Option<Net>,
 }
 
 impl App {
@@ -92,6 +103,7 @@ impl App {
             playback: None,
             output: None,
             aec: None,
+            network: None,
         }
     }
 
@@ -106,6 +118,17 @@ impl App {
             latency: None,
         });
         self.playback = Some(handle);
+    }
+
+    fn attach_network(&mut self, handle: NetworkHandle) {
+        let peer_label = handle.peer_addr().to_string();
+        self.network = Some(Net {
+            handle,
+            peer_label,
+            announced: false,
+            connection: Connection::Waiting,
+            peer_muted: false,
+        });
     }
 
     fn adapter(mode: VisualMode, sample_rate: u32) -> Box<dyn Visualiser> {
@@ -136,6 +159,16 @@ impl App {
             }),
             _ => None,
         }
+    }
+
+    fn network_view(&self) -> Option<ui::NetworkView<'_>> {
+        self.network.as_ref().map(|net| ui::NetworkView {
+            peer: &net.peer_label,
+            announced: net.announced,
+            connection: net.connection,
+            peer_muted: net.peer_muted,
+            self_muted: net.handle.muted(),
+        })
     }
 
     fn error_observable(&self) -> bool {
@@ -229,6 +262,12 @@ impl App {
                 }
                 Outcome::Continue
             }
+            KeyCode::Char('m') => {
+                if let Some(net) = &self.network {
+                    net.handle.set_muted(!net.handle.muted());
+                }
+                Outcome::Continue
+            }
             KeyCode::Char('q') => Outcome::Quit,
             _ => Outcome::Continue,
         }
@@ -254,6 +293,7 @@ impl App {
     fn frame(&mut self, bucket_width: usize) {
         self.frozen = self.frozen || self.error.get().is_some();
         self.latch_output();
+        self.drain_network();
         self.drain_reference();
         if self.frozen {
             self.input_latency = None;
@@ -262,6 +302,20 @@ impl App {
             self.levels = self.visualiser.tick(bucket_width).to_vec();
         }
         self.drain_output_visual(bucket_width);
+    }
+
+    fn drain_network(&mut self) {
+        let Some(net) = &mut self.network else {
+            return;
+        };
+        for event in net.handle.drain_events() {
+            if event == PeerEvent::Connected {
+                net.announced = true;
+            }
+        }
+        net.connection = net.handle.connection();
+        net.peer_muted = net.handle.peer_muted();
+        net.announced |= net.connection != Connection::Waiting;
     }
 
     fn latch_output(&mut self) {
@@ -321,6 +375,7 @@ impl App {
 
     fn drain_mic(&mut self) {
         let visualiser = &mut self.visualiser;
+        let network = &mut self.network;
         let outcome = match &mut self.aec {
             Some(aec) => {
                 let session = &mut aec.session;
@@ -331,12 +386,18 @@ impl App {
                             session.push_capture(chunk, attribution, &mut processed);
                         });
                 visualiser.push_samples(&processed);
+                if let Some(net) = network.as_mut() {
+                    net.handle.push_samples(&processed);
+                }
                 outcome
             }
             None => self
                 .pairing
                 .drain(&mut self.meta, &mut self.consumer, |chunk, _| {
-                    visualiser.push_samples(chunk)
+                    visualiser.push_samples(chunk);
+                    if let Some(net) = network.as_mut() {
+                        net.handle.push_samples(chunk);
+                    }
                 }),
         };
         if outcome.discontinuity {
@@ -372,6 +433,7 @@ pub async fn run(
     mut terminal: DefaultTerminal,
     capture: Capture,
     playback: Option<Playback>,
+    network: Option<NetworkHandle>,
 ) -> Result<()> {
     let Capture {
         stream: _stream,
@@ -389,64 +451,81 @@ pub async fn run(
     if let Some(handle) = playback_handle {
         app.attach_playback(handle);
     }
+    if let Some(handle) = network {
+        app.attach_network(handle);
+    }
     let mut ticker = interval(FRAME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut events = EventStream::new();
 
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let size = terminal.size()?;
-                let area = Rect::new(0, 0, size.width, size.height);
-                let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
-                app.frame(bucket_width);
-                let mic_error = app.mic_error();
-                let show_settings = app.show_settings();
-                let latency = app.latency_view();
-                let aec = app.aec.is_some();
-                let playback = app.playback_view();
-                terminal.draw(|frame| {
-                    ui::render(
-                        frame,
-                        &app.levels,
-                        app.mode,
-                        &device_name,
-                        mic_error,
-                        show_settings,
-                        playback,
-                        latency,
-                        aec,
-                    )
-                })?;
-            }
-            Some(event) = events.next() => {
-                if let Event::Key(key) = event?
-                    && app.on_key(key) == Outcome::Quit
-                {
-                    break;
+    // The inner block funnels every exit path, error or quit, past the network shutdown.
+    let result = async {
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let size = terminal.size()?;
+                    let area = Rect::new(0, 0, size.width, size.height);
+                    let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
+                    app.frame(bucket_width);
+                    let mic_error = app.mic_error();
+                    let show_settings = app.show_settings();
+                    let latency = app.latency_view();
+                    let aec = app.aec.is_some();
+                    let playback = app.playback_view();
+                    let network = app.network_view();
+                    terminal.draw(|frame| {
+                        ui::render(
+                            frame,
+                            &app.levels,
+                            app.mode,
+                            &device_name,
+                            mic_error,
+                            show_settings,
+                            playback,
+                            network,
+                            latency,
+                            aec,
+                        )
+                    })?;
+                }
+                Some(event) = events.next() => {
+                    if let Event::Key(key) = event?
+                        && app.on_key(key) == Outcome::Quit
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
     }
+    .await;
 
-    Ok(())
+    if let Some(net) = app.network.take() {
+        net.handle.shutdown();
+    }
+
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{App, Outcome, View};
+    use super::{App, Net, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
     use crate::audio::playback::{
-        PlaybackHandle, PlaybackState, RenderMode, Renderer, test_playback,
+        PlaybackHandle, PlaybackState, RenderMode, Renderer, live_core, test_playback,
         test_playback_with_modes, test_playback_with_voices,
     };
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
+    use crate::net::protocol::encode_ping;
+    use crate::net::session::Connection;
+    use crate::net::thread::{PeerEvent, start, test_handle};
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
-    use ringbuf::traits::{Observer, Producer, Split};
+    use ringbuf::traits::{Consumer, Observer, Producer, Split};
     use std::cell::RefCell;
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::rc::Rc;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
@@ -2283,5 +2362,298 @@ mod tests {
 
         app.frame(WIDTH);
         assert_eq!(view_state(&app), PlaybackState::Ended);
+    }
+
+    fn drain_ring(ring: &mut ringbuf::HeapCons<f32>) -> Vec<f32> {
+        let mut out = Vec::new();
+        while let Some(sample) = ring.try_pop() {
+            out.push(sample);
+        }
+        out
+    }
+
+    fn self_muted(app: &App) -> bool {
+        app.network.as_ref().unwrap().handle.muted()
+    }
+
+    fn net(app: &App) -> &Net {
+        app.network.as_ref().unwrap()
+    }
+
+    #[test]
+    fn frame_forwards_mic_samples_to_the_outbound_ring() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let (handle, mut rig) = test_handle(4 * WINDOW);
+        app.attach_network(handle);
+
+        let samples = bin_sine(21, WINDOW);
+        push_mic(&mut mic, &samples);
+        app.frame(WIDTH);
+
+        assert_eq!(
+            drain_ring(&mut rig.outbound),
+            samples,
+            "the raw capture is forwarded verbatim"
+        );
+    }
+
+    #[test]
+    fn aec_forwards_processed_capture_not_the_raw_ring() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let (handle, mut rig) = test_handle(4 * WINDOW);
+        app.attach_network(handle);
+        enable_aec(&mut app);
+        let tap = tap_visualiser(&mut app);
+
+        let raw = bin_sine(21, 480);
+        push_mic(&mut mic, &raw);
+        app.frame(WIDTH);
+
+        let forwarded = drain_ring(&mut rig.outbound);
+        assert!(!forwarded.is_empty(), "a full 10 ms frame forwards");
+        assert_eq!(
+            forwarded,
+            tap.borrow().clone(),
+            "the outbound ring carries exactly the AEC-processed output"
+        );
+        assert_ne!(
+            forwarded, raw,
+            "the forwarded samples are processed, not the raw ring contents"
+        );
+    }
+
+    #[test]
+    fn full_outbound_ring_drops_newest_and_counts() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let (handle, mut rig) = test_handle(4);
+        app.attach_network(handle);
+
+        push_mic(&mut mic, &[0.5f32; 10]);
+        app.frame(WIDTH);
+
+        assert_eq!(
+            drain_ring(&mut rig.outbound).len(),
+            4,
+            "only ring-capacity samples are kept"
+        );
+        assert_eq!(
+            net(&app).handle.outbound_overflows(),
+            6,
+            "the six newest samples are dropped and counted"
+        );
+    }
+
+    #[test]
+    fn without_network_no_forwarding_and_m_is_inert() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        assert!(app.network.is_none());
+        push_mic(&mut mic, &bin_sine(21, WINDOW));
+        app.frame(WIDTH);
+
+        for view in [View::Controls, View::Settings] {
+            app.view = view;
+            assert_eq!(app.on_key(press(KeyCode::Char('m'))), Outcome::Continue);
+            assert_eq!(app.view, view, "m must not change the view");
+        }
+        assert!(app.network.is_none());
+    }
+
+    #[test]
+    fn m_toggles_the_shared_mute_flag_from_both_views() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        assert!(!self_muted(&app));
+
+        app.on_key(press(KeyCode::Char('m')));
+        assert!(self_muted(&app), "m mutes from controls");
+        app.on_key(press(KeyCode::Char('m')));
+        assert!(!self_muted(&app), "m unmutes again");
+
+        app.view = View::Settings;
+        app.on_key(press(KeyCode::Char('m')));
+        assert!(self_muted(&app), "m also toggles from settings");
+    }
+
+    #[test]
+    fn m_repeat_and_release_are_inert() {
+        for start in [View::Controls, View::Settings] {
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let (_mic, mut app) = mic_rig(WINDOW);
+                let (handle, _rig) = test_handle(4);
+                app.attach_network(handle);
+                app.view = start;
+                let key = KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, kind);
+                app.on_key(key);
+                assert!(
+                    !self_muted(&app),
+                    "{kind:?} from {start:?} must not toggle mute"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_surfaces_peer_transitions_and_mute() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, mut rig) = test_handle(4);
+        app.attach_network(handle);
+
+        app.frame(WIDTH);
+        assert!(!net(&app).announced);
+        assert_eq!(net(&app).connection, Connection::Waiting);
+
+        rig.events.try_push(PeerEvent::Connected).unwrap();
+        rig.set_connection(Connection::Connected);
+        app.frame(WIDTH);
+        assert!(net(&app).announced);
+        assert_eq!(net(&app).connection, Connection::Connected);
+
+        rig.events.try_push(PeerEvent::Muted(true)).unwrap();
+        rig.set_peer_muted(true);
+        app.frame(WIDTH);
+        assert!(net(&app).peer_muted);
+
+        rig.events.try_push(PeerEvent::Gone).unwrap();
+        rig.set_connection(Connection::Gone);
+        app.frame(WIDTH);
+        assert!(net(&app).announced, "announced persists across gone");
+        assert_eq!(net(&app).connection, Connection::Gone);
+
+        rig.events.try_push(PeerEvent::Connected).unwrap();
+        rig.set_connection(Connection::Connected);
+        rig.set_peer_muted(false);
+        rig.events.try_push(PeerEvent::Muted(false)).unwrap();
+        app.frame(WIDTH);
+        assert_eq!(net(&app).connection, Connection::Connected);
+        assert!(!net(&app).peer_muted);
+    }
+
+    fn bind_loopback() -> UdpSocket {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    fn attach_real_handle(app: &mut App, peer: SocketAddr) {
+        let core = live_core(48_000, 1, 1 << 16, 1 << 16, 1 << 16);
+        let handle = start(
+            0,
+            peer,
+            48_000,
+            48_000,
+            core.playout,
+            core.reset,
+            core.underruns,
+        )
+        .unwrap();
+        app.attach_network(handle);
+    }
+
+    fn handle_dest(app: &App) -> SocketAddr {
+        let port = net(app).handle.local_addr().port();
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    }
+
+    fn poll_until(app: &mut App, cap: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            app.frame(WIDTH);
+            if done(app) {
+                return true;
+            }
+            if start.elapsed() >= cap {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn shutdown_network(app: &mut App) {
+        if let Some(net) = app.network.take() {
+            net.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn restart_recovers_a_muted_peer_in_the_view() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let peer = bind_loopback();
+        attach_real_handle(&mut app, peer.local_addr().unwrap());
+        let dest = handle_dest(&app);
+        let cap = Duration::from_secs(10);
+
+        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).connection
+                == Connection::Connected
+                && net(a).peer_muted),
+            "the muted peer connects and shows muted"
+        );
+
+        peer.send_to(&encode_ping(2_000, 0, false), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).connection
+                == Connection::Connected
+                && !net(a).peer_muted),
+            "a higher-epoch restart lands connected and unmuted"
+        );
+        assert!(net(&app).announced);
+
+        shutdown_network(&mut app);
+    }
+
+    #[test]
+    fn gone_adoption_recovers_a_muted_peer_in_the_view() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let peer = bind_loopback();
+        attach_real_handle(&mut app, peer.local_addr().unwrap());
+        let dest = handle_dest(&app);
+        let cap = Duration::from_secs(10);
+
+        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).peer_muted),
+            "the muted peer surfaces as peer-muted"
+        );
+
+        // Stop sending; only the real ~3 s liveness timeout can mark the peer gone.
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).connection == Connection::Gone),
+            "the peer goes gone after the liveness timeout"
+        );
+
+        peer.send_to(&encode_ping(1_000, 9, false), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).connection
+                == Connection::Connected
+                && !net(a).peer_muted),
+            "gone-adoption lands connected and unmuted"
+        );
+        assert!(net(&app).announced);
+
+        shutdown_network(&mut app);
+    }
+
+    #[test]
+    fn peer_mute_propagates_through_the_frame() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let peer = bind_loopback();
+        attach_real_handle(&mut app, peer.local_addr().unwrap());
+        let dest = handle_dest(&app);
+        let cap = Duration::from_secs(10);
+
+        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| net(a).peer_muted),
+            "a flagged ping surfaces as peer-muted"
+        );
+
+        peer.send_to(&encode_ping(1_000, 1, false), dest).unwrap();
+        assert!(
+            poll_until(&mut app, cap, |a| !net(a).peer_muted
+                && net(a).connection == Connection::Connected),
+            "an unflagged successor clears peer-muted"
+        );
+
+        shutdown_network(&mut app);
     }
 }

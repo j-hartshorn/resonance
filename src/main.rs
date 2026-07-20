@@ -2,11 +2,12 @@ mod app;
 mod audio;
 mod cli;
 mod dsp;
+mod net;
 mod tuning;
 mod ui;
 
 use audio::capture::Capture;
-use audio::playback::Playback;
+use audio::playback::{LivePlayback, Playback};
 use cli::Launch;
 
 #[tokio::main(flavor = "current_thread")]
@@ -19,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let playback = match &launch {
-        Launch::MicOnly => None,
+        Launch::MicOnly | Launch::Network { .. } => None,
         Launch::Playback(paths) => match Playback::start(paths) {
             Ok(playback) => Some(playback),
             Err(err) => {
@@ -45,8 +46,43 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    let (playback, network) = match launch {
+        Launch::Network { port, peer } => {
+            let live = match Playback::start_live() {
+                Ok(live) => live,
+                Err(err) => {
+                    eprintln!("{}", err.message());
+                    std::process::exit(1);
+                }
+            };
+            let LivePlayback {
+                playback,
+                playout,
+                reset,
+                underruns,
+            } = live;
+            let output_rate = playback.handle.output_rate();
+            let network = match net::thread::start(
+                port,
+                peer,
+                capture.sample_rate,
+                output_rate,
+                playout,
+                reset,
+                underruns,
+            ) {
+                Ok(network) => network,
+                Err(err) => {
+                    eprintln!("{}", err.message());
+                    std::process::exit(1);
+                }
+            };
+            (Some(playback), Some(network))
+        }
+        _ => (playback, None),
+    };
     let terminal = ratatui::init();
-    let result = app::run(terminal, capture, playback).await;
+    let result = app::run(terminal, capture, playback, network).await;
     ratatui::restore();
     result
 }

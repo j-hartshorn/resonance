@@ -6,17 +6,21 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
 use ringbuf::HeapRb;
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use super::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
 use super::brir::{Brirs, Seat};
 use super::clip::{ClipError, PreparedClip};
 use super::spatial::{self, ModeBuffers};
-use crate::tuning::{CROSSFADE_S, MIN_RING_CAPACITY, fft_length};
+use crate::tuning::{
+    CROSSFADE_S, MIN_RING_CAPACITY, PLAYOUT_RING_MS, PREBUFFER_MS, fft_length, samples_at_rate,
+};
 
 type VisualProducer = ringbuf::HeapProd<f32>;
 type VisualConsumer = ringbuf::HeapCons<f32>;
 pub(crate) type ReferenceConsumer = ringbuf::HeapCons<[f32; 2]>;
+pub(crate) type PlayoutProducer = ringbuf::HeapProd<f32>;
+type PlayoutConsumer = ringbuf::HeapCons<f32>;
 
 #[derive(Debug)]
 pub(crate) enum PlaybackError {
@@ -181,6 +185,45 @@ pub(crate) struct Playback {
     pub(crate) handle: PlaybackHandle,
 }
 
+/// Shared playout reset generation; the network thread bumps it, the output callback re-arms on a change.
+pub(crate) struct ResetControl {
+    generation: Arc<AtomicU64>,
+}
+
+impl ResetControl {
+    fn new() -> ResetControl {
+        ResetControl {
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+}
+
+/// A live output stream plus the seams the network thread drives it through.
+pub(crate) struct LivePlayback {
+    pub(crate) playback: Playback,
+    pub(crate) playout: PlayoutProducer,
+    pub(crate) reset: ResetControl,
+    pub(crate) underruns: Arc<AtomicU64>,
+}
+
+/// The hardware-free live render core: the callback plus the seams that feed and observe it.
+pub(crate) struct LiveCore {
+    pub(crate) handle: PlaybackHandle,
+    pub(crate) renderer: Renderer,
+    pub(crate) playout: PlayoutProducer,
+    pub(crate) reset: ResetControl,
+    pub(crate) underruns: Arc<AtomicU64>,
+}
+
 impl Playback {
     pub(crate) fn start(paths: &[PathBuf]) -> Result<Playback, PlaybackError> {
         let host = cpal::default_host();
@@ -210,6 +253,51 @@ impl Playback {
 
         Ok(Playback { stream, handle })
     }
+
+    pub(crate) fn start_live() -> Result<LivePlayback, PlaybackError> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or(PlaybackError::NoDefaultDevice)?;
+        let output_device = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let supported = device
+            .default_output_config()
+            .map_err(PlaybackError::DefaultOutputConfig)?;
+
+        let format = supported.sample_format();
+        ensure_supported_format(format)?;
+        let device_rate = supported.sample_rate();
+        let device_channels = supported.channels().max(1) as usize;
+        let config = supported.config();
+
+        let LiveCore {
+            handle,
+            renderer,
+            playout,
+            reset,
+            underruns,
+        } = prepare_live(
+            device_rate,
+            device_channels,
+            output_device,
+            samples_at_rate(PLAYOUT_RING_MS, device_rate),
+            ring_capacity(device_rate),
+            ring_capacity(device_rate),
+        );
+
+        let stream = build_stream(&device, config, format, renderer, handle.shared.clone())?;
+        stream.play().map_err(PlaybackError::PlayStream)?;
+
+        Ok(LivePlayback {
+            playback: Playback { stream, handle },
+            playout,
+            reset,
+            underruns,
+        })
+    }
 }
 
 pub(crate) fn render_to_file(paths: &[PathBuf], output: &Path) -> Result<(), PlaybackError> {
@@ -217,7 +305,7 @@ pub(crate) fn render_to_file(paths: &[PathBuf], output: &Path) -> Result<(), Pla
     let source = load_source(paths, RENDER_RATE)?;
     let (mut renderer, handle) = prepare_playback(source, RENDER_RATE, 2, String::new())?;
     handle.request_play();
-    let mut samples = vec![0.0f32; renderer.frames * 2];
+    let mut samples = vec![0.0f32; renderer.frames() * 2];
     renderer.render_at(&mut samples, Instant::now(), Duration::ZERO);
 
     let spec = hound::WavSpec {
@@ -294,6 +382,75 @@ fn prepare_playback(
         seat_labels,
     };
     Ok((renderer, handle))
+}
+
+fn prepare_live(
+    output_rate: u32,
+    device_channels: usize,
+    output_device: String,
+    playout_capacity: usize,
+    visual_capacity: usize,
+    reference_capacity: usize,
+) -> LiveCore {
+    let shared = Arc::new(Shared::new());
+    let (tap, visual) = HeapRb::<f32>::new(visual_capacity).split();
+    let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
+    let (reference_meta_producer, reference_meta) =
+        HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
+    let (playout_producer, playout) = HeapRb::<f32>::new(playout_capacity).split();
+    let reset = ResetControl::new();
+    let underruns = Arc::new(AtomicU64::new(0));
+    let renderer = Renderer {
+        kind: Kind::Live(LiveSource {
+            playout,
+            prebuffer: samples_at_rate(PREBUFFER_MS, output_rate),
+            buffering: true,
+            reset: reset.generation.clone(),
+            last_reset: 0,
+            underruns: underruns.clone(),
+        }),
+        device_channels,
+        shared: shared.clone(),
+        tap,
+        reference: Feed::new(reference_producer, reference_meta_producer),
+    };
+    let handle = PlaybackHandle {
+        shared,
+        visual,
+        reference,
+        reference_meta,
+        reference_channels: device_channels.min(2),
+        output_rate,
+        output_device,
+        file_name: String::new(),
+        voices: Vec::new(),
+        seat_labels: Vec::new(),
+    };
+    LiveCore {
+        handle,
+        renderer,
+        playout: playout_producer,
+        reset,
+        underruns,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn live_core(
+    output_rate: u32,
+    device_channels: usize,
+    playout_capacity: usize,
+    visual_capacity: usize,
+    reference_capacity: usize,
+) -> LiveCore {
+    prepare_live(
+        output_rate,
+        device_channels,
+        String::new(),
+        playout_capacity,
+        visual_capacity,
+        reference_capacity,
+    )
 }
 
 #[derive(Debug)]
@@ -530,13 +687,29 @@ impl Buffers {
 }
 
 pub(crate) struct Renderer {
-    buffers: Buffers,
+    kind: Kind,
     device_channels: usize,
-    frames: usize,
-    playhead: usize,
     shared: Arc<Shared>,
     tap: VisualProducer,
     reference: Feed<[f32; 2]>,
+}
+
+enum Kind {
+    File {
+        buffers: Buffers,
+        frames: usize,
+        playhead: usize,
+    },
+    Live(LiveSource),
+}
+
+struct LiveSource {
+    playout: PlayoutConsumer,
+    prebuffer: usize,
+    buffering: bool,
+    reset: Arc<AtomicU64>,
+    last_reset: u64,
+    underruns: Arc<AtomicU64>,
 }
 
 impl Renderer {
@@ -550,13 +723,15 @@ impl Renderer {
     ) -> Renderer {
         let frames = samples.len() / file_channels;
         Renderer {
-            buffers: Buffers::Legacy {
-                samples,
-                file_channels,
+            kind: Kind::File {
+                buffers: Buffers::Legacy {
+                    samples,
+                    file_channels,
+                },
+                frames,
+                playhead: 0,
             },
             device_channels,
-            frames,
-            playhead: 0,
             shared,
             tap,
             reference,
@@ -575,20 +750,29 @@ impl Renderer {
         assert_eq!(modes.centred.len(), modes.dry.len());
         let frames = modes.dry.len() / 2;
         Renderer {
-            buffers: Buffers::Modes {
-                dry: modes.dry,
-                spatial: modes.spatial,
-                centred: modes.centred,
-                current: RenderMode::Spatial,
-                fade: None,
-                fade_frames: crossfade_frames(rate),
+            kind: Kind::File {
+                buffers: Buffers::Modes {
+                    dry: modes.dry,
+                    spatial: modes.spatial,
+                    centred: modes.centred,
+                    current: RenderMode::Spatial,
+                    fade: None,
+                    fade_frames: crossfade_frames(rate),
+                },
+                frames,
+                playhead: 0,
             },
             device_channels,
-            frames,
-            playhead: 0,
             shared,
             tap,
             reference,
+        }
+    }
+
+    fn frames(&self) -> usize {
+        match &self.kind {
+            Kind::File { frames, .. } => *frames,
+            Kind::Live(_) => 0,
         }
     }
 
@@ -606,24 +790,38 @@ impl Renderer {
     {
         let (offered, admitted) = if self.shared.failed.load(Ordering::Acquire) {
             self.fill_silence(output)
+        } else if matches!(self.kind, Kind::Live(_)) {
+            self.render_live(output)
         } else {
-            let mut state = State::from_u8(self.shared.state.load(Ordering::Acquire));
-            if state == State::StartRequested {
-                self.playhead = 0;
-                let mode = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
-                self.buffers.latch_mode(mode);
-                state = State::Playing;
-                self.shared
-                    .state
-                    .store(State::Playing.as_u8(), Ordering::Release);
-            }
-            if state == State::Playing {
-                self.render_playing(output)
-            } else {
-                self.fill_silence(output)
-            }
+            self.render_file(output)
         };
         self.reference.commit(offered, admitted, instant, latency);
+    }
+
+    fn render_file<T>(&mut self, output: &mut [T]) -> (usize, usize)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let mut state = State::from_u8(self.shared.state.load(Ordering::Acquire));
+        if state == State::StartRequested {
+            if let Kind::File {
+                buffers, playhead, ..
+            } = &mut self.kind
+            {
+                *playhead = 0;
+                let mode = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
+                buffers.latch_mode(mode);
+            }
+            state = State::Playing;
+            self.shared
+                .state
+                .store(State::Playing.as_u8(), Ordering::Release);
+        }
+        if state == State::Playing {
+            self.render_playing(output)
+        } else {
+            self.fill_silence(output)
+        }
     }
 
     fn render_playing<T>(&mut self, output: &mut [T]) -> (usize, usize)
@@ -631,16 +829,22 @@ impl Renderer {
         T: SizedSample + FromSample<f32>,
     {
         let device_channels = self.device_channels;
-        let frames = self.frames;
+        let Kind::File {
+            buffers,
+            frames,
+            playhead,
+        } = &mut self.kind
+        else {
+            unreachable!("render_playing is only reached for file sources")
+        };
+        let frames = *frames;
         let mut offered = 0;
         let mut admitted = 0;
         for frame in output.chunks_mut(device_channels) {
-            let (pair, mono) = if self.playhead < frames {
+            let (pair, mono) = if *playhead < frames {
                 let requested = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
-                let rendered =
-                    self.buffers
-                        .render_frame(frame, self.playhead, requested, device_channels);
-                self.playhead += 1;
+                let rendered = buffers.render_frame(frame, *playhead, requested, device_channels);
+                *playhead += 1;
                 rendered
             } else {
                 write_silence(frame);
@@ -650,10 +854,51 @@ impl Renderer {
             offered += 1;
             admitted += usize::from(self.reference.samples.try_push(pair).is_ok());
         }
-        if self.playhead >= frames {
+        if *playhead >= frames {
             self.shared
                 .state
                 .store(State::Ended.as_u8(), Ordering::Release);
+        }
+        (offered, admitted)
+    }
+
+    fn render_live<T>(&mut self, output: &mut [T]) -> (usize, usize)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let device_channels = self.device_channels;
+        let Kind::Live(live) = &mut self.kind else {
+            unreachable!("render_live is only reached for live sources")
+        };
+        let generation = live.reset.load(Ordering::Relaxed);
+        if generation != live.last_reset {
+            live.last_reset = generation;
+            live.playout.clear();
+            live.buffering = true;
+        }
+        let mut offered = 0;
+        let mut admitted = 0;
+        for frame in output.chunks_mut(device_channels) {
+            if live.buffering && live.playout.occupied_len() >= live.prebuffer {
+                live.buffering = false;
+            }
+            let (pair, mono) = if live.buffering {
+                write_silence(frame);
+                ([0.0, 0.0], 0.0)
+            } else {
+                match live.playout.try_pop() {
+                    Some(sample) => write_frame(frame, &[sample], 0, 1, device_channels),
+                    None => {
+                        live.underruns.fetch_add(1, Ordering::Relaxed);
+                        live.buffering = true;
+                        write_silence(frame);
+                        ([0.0, 0.0], 0.0)
+                    }
+                }
+            };
+            let _ = self.tap.try_push(mono);
+            offered += 1;
+            admitted += usize::from(self.reference.samples.try_push(pair).is_ok());
         }
         (offered, admitted)
     }
@@ -856,13 +1101,15 @@ pub(crate) fn test_playback_with_voices(
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let frames = samples.len() / file_channels;
     let renderer = Renderer {
-        buffers: Buffers::Legacy {
-            samples,
-            file_channels,
+        kind: Kind::File {
+            buffers: Buffers::Legacy {
+                samples,
+                file_channels,
+            },
+            frames,
+            playhead: 0,
         },
         device_channels,
-        frames,
-        playhead: 0,
         shared: shared.clone(),
         tap: producer,
         reference: Feed::new(reference_producer, reference_meta_producer),
@@ -904,17 +1151,19 @@ pub(crate) fn test_playback_with_modes(
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let frames = dry.len() / 2;
     let renderer = Renderer {
-        buffers: Buffers::Modes {
-            dry,
-            spatial,
-            centred,
-            current: RenderMode::Spatial,
-            fade: None,
-            fade_frames: crossfade_frames(output_rate),
+        kind: Kind::File {
+            buffers: Buffers::Modes {
+                dry,
+                spatial,
+                centred,
+                current: RenderMode::Spatial,
+                fade: None,
+                fade_frames: crossfade_frames(output_rate),
+            },
+            frames,
+            playhead: 0,
         },
         device_channels,
-        frames,
-        playhead: 0,
         shared: shared.clone(),
         tap: producer,
         reference: Feed::new(reference_producer, reference_meta_producer),
@@ -937,19 +1186,19 @@ pub(crate) fn test_playback_with_modes(
 #[cfg(test)]
 mod tests {
     use super::{
-        PlaybackError, PlaybackHandle, PlaybackState, RenderMode, Renderer, Source, State,
-        crossfade_frames, ensure_supported_format, load_source, prepare_playback, test_playback,
-        test_playback_with_modes,
+        LiveCore, PlaybackError, PlaybackHandle, PlaybackState, RenderMode, Renderer, Source,
+        State, crossfade_frames, ensure_supported_format, live_core, load_source, prepare_playback,
+        test_playback, test_playback_with_modes,
     };
     use crate::audio::brir::Brirs;
     use crate::audio::clip::ClipError;
     use crate::audio::spatial;
-    use crate::tuning::PEAK_CEILING;
+    use crate::tuning::{PEAK_CEILING, PLAYOUT_RING_MS, PREBUFFER_MS, samples_at_rate};
     use cpal::SampleFormat;
-    use ringbuf::traits::Consumer;
+    use ringbuf::traits::{Consumer, Producer};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn harness(
         samples: Vec<f32>,
@@ -2269,6 +2518,229 @@ mod tests {
         assert_eq!(
             err.message(),
             "Input file 'music.wav' is stereo; multi-voice playback requires mono voices."
+        );
+    }
+
+    fn live_harness(output_rate: u32, device_channels: usize) -> LiveCore {
+        let capacity = samples_at_rate(PLAYOUT_RING_MS, output_rate);
+        live_core(output_rate, device_channels, capacity, 1 << 16, 1 << 16)
+    }
+
+    fn ramp(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| (i as f32 + 1.0) / (len as f32 + 1.0))
+            .collect()
+    }
+
+    #[test]
+    fn live_is_silent_until_the_prebuffer_fills() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        assert_eq!(
+            core.playout.push_slice(&vec![0.5f32; prebuffer - 1]),
+            prebuffer - 1
+        );
+        let mut out = vec![9.0f32; prebuffer - 1];
+        core.renderer.render(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "below the prebuffer renders silence"
+        );
+    }
+
+    #[test]
+    fn live_audio_flows_once_the_prebuffer_is_filled() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        let values = ramp(prebuffer);
+        core.playout.push_slice(&values);
+        let mut out = vec![9.0f32; prebuffer];
+        core.renderer.render(&mut out);
+        assert_eq!(
+            out, values,
+            "the queued samples render in order once filled"
+        );
+    }
+
+    #[test]
+    fn live_starvation_counts_one_underrun_per_episode() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        core.playout.push_slice(&vec![0.3f32; prebuffer]);
+        let mut out = vec![9.0f32; prebuffer + 1];
+        core.renderer.render(&mut out);
+        assert_eq!(&out[..prebuffer], &vec![0.3f32; prebuffer][..]);
+        assert_eq!(out[prebuffer], 0.0, "the starved frame renders silence");
+        assert_eq!(core.underruns.load(Ordering::Relaxed), 1);
+
+        let mut more = vec![9.0f32; 8];
+        core.renderer.render(&mut more);
+        assert!(more.iter().all(|&s| s == 0.0));
+        assert_eq!(
+            core.underruns.load(Ordering::Relaxed),
+            1,
+            "a further starved callback is the same episode"
+        );
+    }
+
+    #[test]
+    fn live_recovery_waits_for_the_prebuffer_again() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        core.playout.push_slice(&vec![0.3f32; prebuffer]);
+        let mut drain = vec![9.0f32; prebuffer + 1];
+        core.renderer.render(&mut drain);
+        assert_eq!(core.underruns.load(Ordering::Relaxed), 1);
+
+        core.playout.push_slice(&vec![0.7f32; prebuffer - 1]);
+        let mut partial = vec![9.0f32; 16];
+        core.renderer.render(&mut partial);
+        assert!(
+            partial.iter().all(|&s| s == 0.0),
+            "below the prebuffer stays silent"
+        );
+
+        core.playout.push_slice(&[0.7f32]);
+        let mut resumed = vec![9.0f32; 4];
+        core.renderer.render(&mut resumed);
+        assert!(
+            resumed.iter().all(|&s| s == 0.7),
+            "a refilled prebuffer resumes audio"
+        );
+        assert_eq!(
+            core.underruns.load(Ordering::Relaxed),
+            1,
+            "recovery is not a fresh underrun"
+        );
+    }
+
+    #[test]
+    fn live_prebuffer_gates_at_the_rate_derived_count() {
+        for (rate, expected) in [(44_100u32, 1323usize), (48_000, 1440)] {
+            let prebuffer = samples_at_rate(PREBUFFER_MS, rate);
+            assert_eq!(prebuffer, expected, "prebuffer count at {rate}");
+
+            let mut core = live_harness(rate, 1);
+            core.playout.push_slice(&vec![0.4f32; prebuffer - 1]);
+            let mut silent = vec![9.0f32; prebuffer - 1];
+            core.renderer.render(&mut silent);
+            assert!(
+                silent.iter().all(|&s| s == 0.0),
+                "prebuffer-1 at {rate} is silent"
+            );
+
+            core.playout.push_slice(&[0.4f32]);
+            let mut flowing = vec![9.0f32; 4];
+            core.renderer.render(&mut flowing);
+            assert!(
+                flowing.iter().all(|&s| s == 0.4),
+                "the prebuffer at {rate} flows"
+            );
+        }
+    }
+
+    #[test]
+    fn live_reset_bump_discards_queued_samples_and_rearms() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        core.playout.push_slice(&vec![0.7f32; prebuffer + 50]);
+        let mut played = vec![9.0f32; prebuffer + 10];
+        core.renderer.render(&mut played);
+        assert!(
+            played.iter().all(|&s| s == 0.7),
+            "the old stream plays before the reset"
+        );
+
+        core.reset.bump();
+        let mut after = vec![9.0f32; 32];
+        core.renderer.render(&mut after);
+        assert!(
+            after.iter().all(|&s| s == 0.0),
+            "the bump discards the remaining old samples"
+        );
+
+        core.playout.push_slice(&vec![-0.5f32; prebuffer]);
+        let mut fresh = vec![9.0f32; 8];
+        core.renderer.render(&mut fresh);
+        assert!(
+            fresh.iter().all(|&s| s == -0.5),
+            "only fresh post-reset samples appear"
+        );
+        assert_eq!(
+            core.underruns.load(Ordering::Relaxed),
+            0,
+            "a reset re-arms the prebuffer rather than counting an underrun"
+        );
+    }
+
+    #[test]
+    fn live_duplicates_mono_across_a_stereo_device() {
+        let mut core = live_harness(48_000, 2);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        let mono = ramp(prebuffer);
+        core.playout.push_slice(&mono);
+        let mut out = vec![9.0f32; prebuffer * 2];
+        core.renderer.render(&mut out);
+        for (i, pair) in out.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], pair[1], "channels equal at frame {i}");
+            assert_eq!(pair[0], mono[i]);
+        }
+    }
+
+    #[test]
+    fn live_taps_visual_and_reference_frames() {
+        let mut core = live_harness(48_000, 2);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        let mono = ramp(prebuffer);
+        core.playout.push_slice(&mono);
+        let mut out = vec![9.0f32; prebuffer * 2];
+        let instant = Instant::now();
+        core.renderer
+            .render_at(&mut out, instant, Duration::from_millis(7));
+
+        assert_eq!(
+            drain(&mut core.handle),
+            mono,
+            "the visual tap sees the mono stream"
+        );
+        assert_eq!(
+            drain_reference(&mut core.handle),
+            mono.iter().map(|&s| [s, s]).collect::<Vec<_>>(),
+            "the reference sees centred pairs"
+        );
+        let meta = core.handle.reference_meta.try_pop().unwrap();
+        assert_eq!(meta.admitted, prebuffer);
+        assert_eq!(meta.device_latency, Duration::from_millis(7));
+        assert!(
+            core.handle.reference_meta.try_pop().is_none(),
+            "exactly one meta commit per callback"
+        );
+    }
+
+    #[test]
+    fn live_request_play_is_inert() {
+        let mut core = live_harness(48_000, 1);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        let values = ramp(prebuffer + 4);
+        core.playout.push_slice(&values);
+
+        let mut first = vec![9.0f32; prebuffer];
+        core.renderer.render(&mut first);
+        assert_eq!(first.as_slice(), &values[..prebuffer]);
+        assert_eq!(core.handle.state(), PlaybackState::Ready);
+
+        core.handle.request_play();
+        let mut rest = vec![9.0f32; 4];
+        core.renderer.render(&mut rest);
+        assert_eq!(
+            rest.as_slice(),
+            &values[prebuffer..],
+            "request_play neither resets nor gates the live stream"
+        );
+        assert_eq!(
+            core.handle.state(),
+            PlaybackState::Ready,
+            "a live handle stays Ready"
         );
     }
 }
