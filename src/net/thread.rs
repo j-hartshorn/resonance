@@ -10,10 +10,11 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::audio::brir::Brirs;
 use crate::audio::convolve::Convolver;
-use crate::audio::playback::{PlayoutProducer, ResetControl};
+use crate::audio::playback::{PlayoutProducer, ResetControl, crossfade_frames};
 use crate::audio::resample::StreamResampler;
 use crate::net::protocol::{Packet, decode, encode_audio, encode_ping};
 use crate::net::session::{Connection, Session, Transition, Verdict};
+use crate::seat::relative_azimuth;
 use crate::tuning::{
     AUDIO_FRAME_MS, CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS,
     samples_at_rate,
@@ -253,6 +254,12 @@ pub(crate) fn start(
         centre: Convolver::new(brirs.centre().ir()),
         centre_l: Vec::new(),
         centre_r: Vec::new(),
+        spatial: None,
+        spatial_l: Vec::new(),
+        spatial_r: Vec::new(),
+        fade: None,
+        fade_frames: crossfade_frames(output_rate),
+        brirs,
         quintets: Vec::new(),
         own_epoch: epoch,
         own_port: local_addr.port(),
@@ -411,9 +418,15 @@ struct Ingress {
     state: Arc<PublishedState>,
     scratch: Vec<f32>,
     accum: Vec<f32>,
+    brirs: Brirs,
     centre: Convolver,
     centre_l: Vec<f32>,
     centre_r: Vec<f32>,
+    spatial: Option<Convolver>,
+    spatial_l: Vec<f32>,
+    spatial_r: Vec<f32>,
+    fade: Option<usize>,
+    fade_frames: usize,
     quintets: Vec<[f32; 5]>,
     own_epoch: u64,
     own_port: u16,
@@ -459,6 +472,8 @@ impl Ingress {
             self.resampler = None;
             self.accum.clear();
             self.centre.reset();
+            self.spatial = None;
+            self.fade = None;
         }
 
         let epoch = match packet {
@@ -481,6 +496,8 @@ impl Ingress {
             }
         }
 
+        self.engage_spatial();
+
         let Packet::Audio { rate, samples, .. } = packet else {
             return;
         };
@@ -490,6 +507,9 @@ impl Ingress {
             self.resampler = None;
             self.accum.clear();
             self.centre.reset();
+            self.spatial = None;
+            self.fade = None;
+            self.engage_spatial();
         }
         self.set_resampler(rate);
         self.last_rate = Some(rate);
@@ -514,13 +534,51 @@ impl Ingress {
             &mut self.centre_r,
         );
 
+        let spatial_engaged = self.spatial.is_some();
+        if let Some(spatial) = &mut self.spatial {
+            self.spatial_l.resize(block_len, 0.0);
+            self.spatial_r.resize(block_len, 0.0);
+            spatial.process(
+                &self.accum[..block_len],
+                &mut self.spatial_l,
+                &mut self.spatial_r,
+            );
+        }
+
         self.quintets.clear();
+        let n = self.fade_frames;
         for i in 0..block_len {
-            // Centred lanes carry the unit-energy IR output; the dry and spatial lanes carry the
-            // 1/√2 calibration. The spatial lanes copy the dry value until a seat filter engages.
+            // Centred lanes carry the unit-energy IR output; the dry lane carries the 1/√2
+            // calibration. The spatial lanes copy the dry value until a seat filter engages, then
+            // crossfade to it once over the fade window.
             let dry = self.accum[i] * DRY_LANE_SCALE;
-            self.quintets
-                .push([dry, self.centre_l[i], self.centre_r[i], dry, dry]);
+            let (spatial_l, spatial_r) = if spatial_engaged {
+                match self.fade {
+                    Some(pos) => {
+                        let w = (pos + 1) as f32 / n as f32;
+                        (
+                            dry * (1.0 - w) + self.spatial_l[i] * w,
+                            dry * (1.0 - w) + self.spatial_r[i] * w,
+                        )
+                    }
+                    None => (self.spatial_l[i], self.spatial_r[i]),
+                }
+            } else {
+                (dry, dry)
+            };
+            if let Some(pos) = &mut self.fade {
+                *pos += 1;
+                if *pos >= n {
+                    self.fade = None;
+                }
+            }
+            self.quintets.push([
+                dry,
+                self.centre_l[i],
+                self.centre_r[i],
+                spatial_l,
+                spatial_r,
+            ]);
         }
         let pushed = self.playout.push_slice(&self.quintets);
         let dropped = self.quintets.len() - pushed;
@@ -546,6 +604,22 @@ impl Ingress {
         };
         self.own_seat = Some(seat);
         self.state.own_seat.store(seat, Ordering::Relaxed);
+    }
+
+    // Both seats known and distinct: build the seat filter once and crossfade it in from the
+    // dry copy - the only mid-stream filter transition. Equal claims are a collision (Task 8
+    // exits); the own != peer guard keeps relative_azimuth from asserting and the lanes on the
+    // dry copy meanwhile.
+    fn engage_spatial(&mut self) {
+        if self.spatial.is_none()
+            && let Some(own) = self.own_seat
+            && let Some(peer) = self.peer_seat
+            && own != peer
+        {
+            let convolver = Convolver::new(self.brirs.seat_for(relative_azimuth(own, peer)).ir());
+            self.spatial = Some(convolver);
+            self.fade = Some(0);
+        }
     }
 
     fn set_peer_seat(&mut self, seat: Option<u8>) {
@@ -653,7 +727,8 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::playback::{LiveCore, live_core};
+    use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
+    use crate::seat::{Direction, relative_azimuth};
     use crate::tuning::{PEER_TIMEOUT_MS, PLAYOUT_RING_MS};
     use ringbuf::traits::Observer;
 
@@ -730,6 +805,12 @@ mod tests {
             centre: Convolver::new(brirs.centre().ir()),
             centre_l: Vec::new(),
             centre_r: Vec::new(),
+            spatial: None,
+            spatial_l: Vec::new(),
+            spatial_r: Vec::new(),
+            fade: None,
+            fade_frames: crossfade_frames(output_rate),
+            brirs,
             quintets: Vec::new(),
             own_epoch,
             own_port,
@@ -904,6 +985,23 @@ mod tests {
         let mut left = vec![0.0f32; input.len()];
         let mut right = vec![0.0f32; input.len()];
         conv.process(input, &mut left, &mut right);
+        (left, right)
+    }
+
+    // A fresh reference convolver for a seat direction, fed the input in the same partition-aligned
+    // chunking the ingress emits so the spatial lane compares bit-for-bit.
+    fn seat_reference(direction: Direction, chunks: &[&[f32]]) -> (Vec<f32>, Vec<f32>) {
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let mut conv = Convolver::new(brirs.seat_for(direction).ir());
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for chunk in chunks {
+            let mut l = vec![0.0f32; chunk.len()];
+            let mut r = vec![0.0f32; chunk.len()];
+            conv.process(chunk, &mut l, &mut r);
+            left.extend_from_slice(&l);
+            right.extend_from_slice(&r);
+        }
         (left, right)
     }
 
@@ -1945,5 +2043,264 @@ mod tests {
             "the new epoch's claim rebinds the peer seat"
         );
         handle.shutdown();
+    }
+
+    fn tone(len: usize, step: f32, amp: f32) -> Vec<f32> {
+        (0..len).map(|i| (i as f32 * step).sin() * amp).collect()
+    }
+
+    #[test]
+    fn the_spatial_lane_matches_the_seat_ir_once_engaged() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+
+        // The peer claim engages the seat filter before any audio arrives.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        let raw = tone(64 * 10, 0.05, 0.5);
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &raw)));
+
+        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        assert_eq!(dry.len(), raw.len());
+
+        let direction = relative_azimuth(0, 2);
+        assert_eq!(direction, Direction::Left60, "seat 0 hears seat 2 at L60°");
+        let (ref_l, ref_r) = seat_reference(direction, &[&raw]);
+        let n = crossfade_frames(48_000);
+        for i in n..raw.len() {
+            assert_eq!(sl[i], ref_l[i], "spatial left matches the seat IR at {i}");
+            assert_eq!(sr[i], ref_r[i], "spatial right matches the seat IR at {i}");
+        }
+        assert_ne!(sl, dry, "the engaged spatial lane is not the dry copy");
+    }
+
+    #[test]
+    fn the_engage_fade_blends_deterministically_over_the_crossfade_window() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        let raw = tone(64 * 10, 0.05, 0.5);
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &raw)));
+
+        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&raw]);
+        let n = crossfade_frames(48_000);
+        assert!(raw.len() > n, "the stream outlasts the fade window");
+        for i in 0..n {
+            let w = (i + 1) as f32 / n as f32;
+            assert_eq!(
+                sl[i],
+                dry[i] * (1.0 - w) + ref_l[i] * w,
+                "spatial left fade sample {i}"
+            );
+            assert_eq!(
+                sr[i],
+                dry[i] * (1.0 - w) + ref_r[i] * w,
+                "spatial right fade sample {i}"
+            );
+        }
+        assert_eq!(
+            sl[n - 1],
+            ref_l[n - 1],
+            "the last fade frame is pure spatial"
+        );
+        assert_eq!(
+            sl[n], ref_l[n],
+            "the frame after the fade stays pure spatial"
+        );
+    }
+
+    #[test]
+    fn a_differing_same_epoch_claim_leaves_the_engaged_filter_untouched() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+
+        // Engage seat 2's filter.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        let first = tone(64 * 6, 0.05, 0.5);
+        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &first)));
+
+        // A differing same-epoch claim is ignored and never rebuilds the filter.
+        ingress.step(t0, Some(&encode_ping(100, 1, false, Some(3))));
+        let second: Vec<f32> = (0..64 * 6)
+            .map(|i| ((64 * 6 + i) as f32 * 0.05).sin() * 0.5)
+            .collect();
+        ingress.step(t0, Some(&encode_audio(100, 1, 48_000, &second)));
+
+        let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+
+        let (ref2_l, ref2_r) = seat_reference(relative_azimuth(0, 2), &[&first, &second]);
+        let (ref3_l, _ref3_r) = seat_reference(relative_azimuth(0, 3), &[&first, &second]);
+        assert_ne!(ref2_l, ref3_l, "the two seats' references genuinely differ");
+
+        let total = first.len() + second.len();
+        let n = crossfade_frames(48_000);
+        for i in n..total {
+            assert_eq!(sl[i], ref2_l[i], "spatial left stays on seat 2 at {i}");
+            assert_eq!(sr[i], ref2_r[i], "spatial right stays on seat 2 at {i}");
+        }
+    }
+
+    #[test]
+    fn a_gone_then_equal_epoch_recovery_rebuilds_the_same_seat_filter() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        // Engage seat 2 and prime the convolver, then discard that output.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        ingress.step(
+            t0,
+            Some(&encode_audio(100, 0, 48_000, &tone(64 * 6, 0.07, 0.4))),
+        );
+        drain_lanes(&mut playout);
+
+        // Gone, then an equal-epoch recovery ping fires the adoption reset.
+        ingress.step(t0 + timeout, None);
+        ingress.step(t0 + timeout * 2, Some(&encode_ping(100, 1, false, None)));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(2),
+            "the equal-epoch binding survives"
+        );
+
+        // Fresh audio after recovery: the rebuilt filter starts clean and fades in again.
+        let post = tone(64 * 10, 0.03, 0.3);
+        ingress.step(t0 + timeout * 2, Some(&encode_audio(100, 0, 48_000, &post)));
+
+        let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        assert_eq!(sl.len(), post.len(), "only the post-recovery block remains");
+
+        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&post]);
+        let n = crossfade_frames(48_000);
+        for i in n..post.len() {
+            assert_eq!(sl[i], ref_l[i], "the rebuilt seat-2 filter matches at {i}");
+            assert_eq!(sr[i], ref_r[i]);
+        }
+    }
+
+    #[test]
+    fn a_different_adopted_epoch_falls_back_to_dry_then_engages_the_new_seat() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+
+        // Engage seat 2 at epoch 100.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        ingress.step(
+            t0,
+            Some(&encode_audio(100, 0, 48_000, &tone(64 * 6, 0.05, 0.5))),
+        );
+        drain_lanes(&mut playout);
+
+        // A higher adopted epoch clears the binding: the spatial lane falls back to the dry copy.
+        let bridge = tone(64 * 4, 0.09, 0.4);
+        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &bridge)));
+        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        assert_eq!(sl, dry, "spatial left is the dry copy while unbound");
+        assert_eq!(sr, dry, "spatial right is the dry copy while unbound");
+
+        // The new epoch's claiming ping engages the new seat's filter.
+        ingress.step(t0, Some(&encode_ping(200, 0, false, Some(3))));
+        let late = tone(64 * 10, 0.03, 0.3);
+        ingress.step(t0, Some(&encode_audio(200, 1, 48_000, &late)));
+        let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+
+        let direction = relative_azimuth(0, 3);
+        assert_eq!(direction, Direction::Right30, "seat 0 hears seat 3 at R30°");
+        let (ref_l, ref_r) = seat_reference(direction, &[&late]);
+        let n = crossfade_frames(48_000);
+        for i in n..late.len() {
+            assert_eq!(sl[i], ref_l[i], "the new seat-3 filter matches at {i}");
+            assert_eq!(sr[i], ref_r[i]);
+        }
+    }
+
+    #[test]
+    fn a_same_epoch_rate_change_re_engages_the_seat_filter_immediately() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let t0 = Instant::now();
+
+        // Engage seat 2's filter on a resampled 44.1 kHz stream.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        ingress.step(
+            t0,
+            Some(&encode_audio(100, 0, 44_100, &tone(441 * 4, 0.05, 0.5))),
+        );
+        drain_lanes(&mut playout);
+
+        // A same-epoch rate change resets audio state; the retained binding must re-engage the
+        // filter before this very packet's frames emit, starting a fresh fade from the dry copy.
+        let post = tone(64 * 10, 0.03, 0.4);
+        ingress.step(t0, Some(&encode_audio(100, 1, 48_000, &post)));
+        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
+        assert_eq!(sl.len(), post.len(), "the whole aligned block emits");
+
+        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&post]);
+        let n = crossfade_frames(48_000);
+        let w = 1.0 / n as f32;
+        assert_eq!(
+            sl[0],
+            dry[0] * (1.0 - w) + ref_l[0] * w,
+            "the first post-reset frame carries the fresh engage fade, not the dry copy"
+        );
+        assert_eq!(sr[0], dry[0] * (1.0 - w) + ref_r[0] * w);
+        for i in n..post.len() {
+            assert_eq!(sl[i], ref_l[i], "the rebuilt seat-2 filter matches at {i}");
+            assert_eq!(sr[i], ref_r[i]);
+        }
     }
 }

@@ -61,7 +61,6 @@ impl Brirs {
         &self.seats[CENTRE]
     }
 
-    #[allow(dead_code)]
     pub(crate) fn seat_for(&self, direction: Direction) -> &Seat {
         let index = match direction {
             Direction::Right30 => 0,

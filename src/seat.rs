@@ -1,6 +1,5 @@
 const ORDINAL_TO_VERTEX: [u8; 6] = [0, 3, 5, 2, 4, 1];
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Right60,
@@ -10,8 +9,8 @@ pub(crate) enum Direction {
     Left60,
 }
 
-#[allow(dead_code)]
 impl Direction {
+    #[allow(dead_code)]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Direction::Right60 => "R60°",
@@ -23,7 +22,6 @@ impl Direction {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn relative_azimuth(listener: u8, source: u8) -> Direction {
     assert!(listener < 6 && source < 6, "seats are 0-5");
     assert_ne!(listener, source, "a seat never hears itself");

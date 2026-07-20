@@ -1032,7 +1032,7 @@ fn mode_slice<'a>(
     }
 }
 
-fn crossfade_frames(rate: u32) -> usize {
+pub(crate) fn crossfade_frames(rate: u32) -> usize {
     ((rate as f32 * CROSSFADE_S).round() as usize).max(1)
 }
 
