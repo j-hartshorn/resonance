@@ -147,7 +147,10 @@ pub fn render(
         p.participants,
     );
     if show_settings {
-        frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
+        frame.render_widget(
+            Settings::new(device, mode, playback, aec, network.is_some()),
+            p.right,
+        );
     } else {
         frame.render_widget(
             Controls::new(playback.map(|v| v.state), network.map(|v| v.self_muted)),
@@ -265,6 +268,21 @@ mod tests {
         peer_muted: bool,
         self_muted: bool,
     ) -> Terminal<TestBackend> {
+        draw_network_view(
+            width, height, announced, connection, peer_muted, self_muted, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_network_view(
+        width: u16,
+        height: u16,
+        announced: bool,
+        connection: Connection,
+        peer_muted: bool,
+        self_muted: bool,
+        show_settings: bool,
+    ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
@@ -296,7 +314,7 @@ mod tests {
                     VisualMode::Spectrum,
                     "Test Microphone",
                     false,
-                    false,
+                    show_settings,
                     Some(view),
                     Some(network),
                     latency,
@@ -671,6 +689,13 @@ mod tests {
     fn wide_network_peer_muted_layout() {
         insta::assert_snapshot!(
             draw_with_network(150, 30, true, Connection::Connected, true, false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_network_settings_layout() {
+        insta::assert_snapshot!(
+            draw_network_view(150, 30, true, Connection::Connected, false, false, true).backend()
         );
     }
 

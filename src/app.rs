@@ -246,12 +246,13 @@ impl App {
                 Outcome::Continue
             }
             KeyCode::Char('s') => {
+                let voice_mix = self
+                    .playback
+                    .as_ref()
+                    .is_some_and(|p| !p.voices().is_empty());
                 if self.view == View::Settings
                     && !self.error_observable()
-                    && self
-                        .playback
-                        .as_ref()
-                        .is_some_and(|p| !p.voices().is_empty())
+                    && (voice_mix || self.network.is_some())
                 {
                     self.render_mode = match self.render_mode {
                         RenderMode::Spatial => RenderMode::Centred,
@@ -1218,6 +1219,63 @@ mod tests {
         let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
         assert!(app.playback.as_ref().unwrap().voices().is_empty());
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_cycles_render_mode_and_requests_on_the_handle() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
+        app.attach_playback(playback);
+        app.view = View::Settings;
+        assert!(
+            app.playback.as_ref().unwrap().voices().is_empty(),
+            "a call carries a live handle with no voices"
+        );
+
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Centred);
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Dry);
+        assert_eq!(requested_mode(&app), RenderMode::Dry);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial, "the cycle wraps");
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_is_inert_in_controls() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
+        app.attach_playback(playback);
+        app.view = View::Controls;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_is_inert_under_observable_error() {
+        let error = Arc::new(OnceLock::new());
+        let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error.clone());
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
+        app.attach_playback(playback);
+        app.view = View::Settings;
+        error.set("mic died".to_string()).unwrap();
         app.on_key(press(KeyCode::Char('s')));
         assert_eq!(app.render_mode, RenderMode::Spatial);
         assert_eq!(requested_mode(&app), RenderMode::Spatial);

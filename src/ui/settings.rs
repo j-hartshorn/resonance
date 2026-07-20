@@ -12,6 +12,7 @@ pub struct Settings<'a> {
     mode: VisualMode,
     playback: Option<PlaybackView<'a>>,
     aec: bool,
+    in_call: bool,
 }
 
 impl<'a> Settings<'a> {
@@ -20,12 +21,14 @@ impl<'a> Settings<'a> {
         mode: VisualMode,
         playback: Option<PlaybackView<'a>>,
         aec: bool,
+        in_call: bool,
     ) -> Self {
         Self {
             device,
             mode,
             playback,
             aec,
+            in_call,
         }
     }
 }
@@ -55,7 +58,7 @@ impl Widget for Settings<'_> {
                     visual,
                     aec
                 );
-                if playback.voices.is_empty() {
+                if playback.voices.is_empty() && !self.in_call {
                     base
                 } else {
                     let render = match playback.mode {
@@ -151,6 +154,7 @@ mod tests {
             VisualMode::Spectrum,
             None,
             false,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 1), "│ device: Extremely Long Mic │");
@@ -161,7 +165,8 @@ mod tests {
     fn amplitude_mode_shows_amplitude_visual_line() {
         let area = Rect::new(0, 0, 30, 5);
         let mut buf = Buffer::empty(area);
-        Settings::new("Test Microphone", VisualMode::Amplitude, None, false).render(area, &mut buf);
+        Settings::new("Test Microphone", VisualMode::Amplitude, None, false, false)
+            .render(area, &mut buf);
         assert_eq!(row(&buf, 2), "│ [v] visual: amplitude      │");
     }
 
@@ -173,6 +178,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "song.wav")),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -191,6 +197,7 @@ mod tests {
             VisualMode::Spectrum,
             Some(view("Speakers", "a\nb.wav")),
             false,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("file: a\u{fffd}b.wav"));
@@ -207,6 +214,7 @@ mod tests {
             VisualMode::Spectrum,
             Some(view("Spea\tkers", "so\u{1b}ng.wav")),
             false,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 1), content_row("input: Mi\u{fffd}c"));
@@ -220,7 +228,7 @@ mod tests {
     fn aec_line_renders_in_the_mic_only_branch() {
         let area = Rect::new(0, 0, 30, 6);
         let mut buf = Buffer::empty(area);
-        Settings::new("Mic", VisualMode::Spectrum, None, false).render(area, &mut buf);
+        Settings::new("Mic", VisualMode::Spectrum, None, false, false).render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("[e] aec: off"));
     }
 
@@ -233,6 +241,7 @@ mod tests {
             VisualMode::Spectrum,
             Some(view("Speakers", "song.wav")),
             false,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 4), content_row("[v] visual: spectrum"));
@@ -243,7 +252,7 @@ mod tests {
     fn aec_line_renders_on_when_enabled() {
         let area = Rect::new(0, 0, 30, 6);
         let mut buf = Buffer::empty(area);
-        Settings::new("Mic", VisualMode::Spectrum, None, true).render(area, &mut buf);
+        Settings::new("Mic", VisualMode::Spectrum, None, true, false).render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("[e] aec: on"));
     }
 
@@ -256,6 +265,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view_with("Speakers", "alice.wav", &voices)),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -271,6 +281,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view_with("Speakers", "a.wav", &voices)),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -291,6 +302,7 @@ mod tests {
             VisualMode::Spectrum,
             Some(view("Speakers", "music.wav")),
             false,
+            false,
         )
         .render(area, &mut buf);
         assert_eq!(row(&buf, 3), content_row("file: music.wav"));
@@ -304,6 +316,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "an-extremely-long-file-name.wav")),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -320,6 +333,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view_render(&voices, RenderMode::Spatial)),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -338,10 +352,26 @@ mod tests {
                 VisualMode::Spectrum,
                 Some(view_render(&voices, mode)),
                 false,
+                false,
             )
             .render(area, &mut buf);
             assert_eq!(row(&buf, 6), content_row(&format!("[s] render: {label}")));
         }
+    }
+
+    #[test]
+    fn a_call_shows_the_render_line_with_no_voices() {
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        Settings::new(
+            "Mic",
+            VisualMode::Spectrum,
+            Some(view_render(&[], RenderMode::Centred)),
+            false,
+            true,
+        )
+        .render(area, &mut buf);
+        assert_eq!(row(&buf, 6), content_row("[s] render: centred"));
     }
 
     #[test]
@@ -352,6 +382,7 @@ mod tests {
             "Mic",
             VisualMode::Spectrum,
             Some(view("Speakers", "music.wav")),
+            false,
             false,
         )
         .render(area, &mut buf);
@@ -366,7 +397,7 @@ mod tests {
     fn mic_only_has_no_render_line() {
         let area = Rect::new(0, 0, 30, 8);
         let mut buf = Buffer::empty(area);
-        Settings::new("Mic", VisualMode::Spectrum, None, false).render(area, &mut buf);
+        Settings::new("Mic", VisualMode::Spectrum, None, false, false).render(area, &mut buf);
         assert!(
             !(0..8).any(|y| row(&buf, y).contains("render")),
             "a mic-only view must have no [s] render line"
