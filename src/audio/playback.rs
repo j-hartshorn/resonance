@@ -19,8 +19,8 @@ use crate::tuning::{
 type VisualProducer = ringbuf::HeapProd<f32>;
 type VisualConsumer = ringbuf::HeapCons<f32>;
 pub(crate) type ReferenceConsumer = ringbuf::HeapCons<[f32; 2]>;
-pub(crate) type PlayoutProducer = ringbuf::HeapProd<f32>;
-type PlayoutConsumer = ringbuf::HeapCons<f32>;
+pub(crate) type PlayoutProducer = ringbuf::HeapProd<[f32; 5]>;
+type PlayoutConsumer = ringbuf::HeapCons<[f32; 5]>;
 
 #[derive(Debug)]
 pub(crate) enum PlaybackError {
@@ -397,7 +397,7 @@ fn prepare_live(
     let (reference_producer, reference) = HeapRb::<[f32; 2]>::new(reference_capacity).split();
     let (reference_meta_producer, reference_meta) =
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
-    let (playout_producer, playout) = HeapRb::<f32>::new(playout_capacity).split();
+    let (playout_producer, playout) = HeapRb::<[f32; 5]>::new(playout_capacity).split();
     let reset = ResetControl::new();
     let underruns = Arc::new(AtomicU64::new(0));
     let renderer = Renderer {
@@ -408,6 +408,9 @@ fn prepare_live(
             reset: reset.generation.clone(),
             last_reset: 0,
             underruns: underruns.clone(),
+            current: RenderMode::Spatial,
+            fade: None,
+            fade_frames: crossfade_frames(output_rate),
         }),
         device_channels,
         shared: shared.clone(),
@@ -709,6 +712,51 @@ struct LiveSource {
     reset: Arc<AtomicU64>,
     last_reset: u64,
     underruns: Arc<AtomicU64>,
+    current: RenderMode,
+    fade: Option<Fade>,
+    fade_frames: usize,
+}
+
+impl LiveSource {
+    fn latch(&mut self, mode: RenderMode) {
+        self.current = mode;
+        self.fade = None;
+    }
+
+    fn blend(&mut self, quintet: [f32; 5], requested: RenderMode) -> (f32, f32) {
+        if self.fade.is_none() && requested != self.current {
+            self.fade = Some(Fade {
+                from: self.current,
+                pos: 0,
+            });
+            self.current = requested;
+        }
+        let n = self.fade_frames;
+        let (left, right) = match &self.fade {
+            Some(active) => {
+                let w = (active.pos + 1) as f32 / n as f32;
+                let old = lane_pair(quintet, active.from);
+                let new = lane_pair(quintet, self.current);
+                (old.0 * (1.0 - w) + new.0 * w, old.1 * (1.0 - w) + new.1 * w)
+            }
+            None => lane_pair(quintet, self.current),
+        };
+        if let Some(active) = &mut self.fade {
+            active.pos += 1;
+            if active.pos >= n {
+                self.fade = None;
+            }
+        }
+        (left, right)
+    }
+}
+
+fn lane_pair(quintet: [f32; 5], mode: RenderMode) -> (f32, f32) {
+    match mode {
+        RenderMode::Dry => (quintet[0], quintet[0]),
+        RenderMode::Centred => (quintet[1], quintet[2]),
+        RenderMode::Spatial => (quintet[3], quintet[4]),
+    }
 }
 
 impl Renderer {
@@ -878,15 +926,20 @@ impl Renderer {
         let mut offered = 0;
         let mut admitted = 0;
         for frame in output.chunks_mut(device_channels) {
+            let requested = RenderMode::from_u8(self.shared.mode.load(Ordering::Acquire));
             if live.buffering && live.playout.occupied_len() >= live.prebuffer {
                 live.buffering = false;
+                live.latch(requested);
             }
             let (pair, mono) = if live.buffering {
                 write_silence(frame);
                 ([0.0, 0.0], 0.0)
             } else {
                 match live.playout.try_pop() {
-                    Some(sample) => write_frame(frame, &[sample], 0, 1, device_channels),
+                    Some(quintet) => {
+                        let (left, right) = live.blend(quintet, requested);
+                        write_stereo_frame(frame, left, right, device_channels)
+                    }
                     None => {
                         live.underruns.fetch_add(1, Ordering::Relaxed);
                         live.buffering = true;
@@ -2531,12 +2584,17 @@ mod tests {
             .collect()
     }
 
+    // A quintet whose five lanes all carry the same value, so lane selection is transparent.
+    fn flat(value: f32) -> [f32; 5] {
+        [value; 5]
+    }
+
     #[test]
     fn live_is_silent_until_the_prebuffer_fills() {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
         assert_eq!(
-            core.playout.push_slice(&vec![0.5f32; prebuffer - 1]),
+            core.playout.push_slice(&vec![flat(0.5); prebuffer - 1]),
             prebuffer - 1
         );
         let mut out = vec![9.0f32; prebuffer - 1];
@@ -2552,7 +2610,8 @@ mod tests {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
         let values = ramp(prebuffer);
-        core.playout.push_slice(&values);
+        let quintets: Vec<[f32; 5]> = values.iter().map(|&v| flat(v)).collect();
+        core.playout.push_slice(&quintets);
         let mut out = vec![9.0f32; prebuffer];
         core.renderer.render(&mut out);
         assert_eq!(
@@ -2565,7 +2624,7 @@ mod tests {
     fn live_starvation_counts_one_underrun_per_episode() {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
-        core.playout.push_slice(&vec![0.3f32; prebuffer]);
+        core.playout.push_slice(&vec![flat(0.3); prebuffer]);
         let mut out = vec![9.0f32; prebuffer + 1];
         core.renderer.render(&mut out);
         assert_eq!(&out[..prebuffer], &vec![0.3f32; prebuffer][..]);
@@ -2586,12 +2645,12 @@ mod tests {
     fn live_recovery_waits_for_the_prebuffer_again() {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
-        core.playout.push_slice(&vec![0.3f32; prebuffer]);
+        core.playout.push_slice(&vec![flat(0.3); prebuffer]);
         let mut drain = vec![9.0f32; prebuffer + 1];
         core.renderer.render(&mut drain);
         assert_eq!(core.underruns.load(Ordering::Relaxed), 1);
 
-        core.playout.push_slice(&vec![0.7f32; prebuffer - 1]);
+        core.playout.push_slice(&vec![flat(0.7); prebuffer - 1]);
         let mut partial = vec![9.0f32; 16];
         core.renderer.render(&mut partial);
         assert!(
@@ -2599,7 +2658,7 @@ mod tests {
             "below the prebuffer stays silent"
         );
 
-        core.playout.push_slice(&[0.7f32]);
+        core.playout.push_slice(&[flat(0.7)]);
         let mut resumed = vec![9.0f32; 4];
         core.renderer.render(&mut resumed);
         assert!(
@@ -2620,7 +2679,7 @@ mod tests {
             assert_eq!(prebuffer, expected, "prebuffer count at {rate}");
 
             let mut core = live_harness(rate, 1);
-            core.playout.push_slice(&vec![0.4f32; prebuffer - 1]);
+            core.playout.push_slice(&vec![flat(0.4); prebuffer - 1]);
             let mut silent = vec![9.0f32; prebuffer - 1];
             core.renderer.render(&mut silent);
             assert!(
@@ -2628,7 +2687,7 @@ mod tests {
                 "prebuffer-1 at {rate} is silent"
             );
 
-            core.playout.push_slice(&[0.4f32]);
+            core.playout.push_slice(&[flat(0.4)]);
             let mut flowing = vec![9.0f32; 4];
             core.renderer.render(&mut flowing);
             assert!(
@@ -2642,7 +2701,7 @@ mod tests {
     fn live_reset_bump_discards_queued_samples_and_rearms() {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
-        core.playout.push_slice(&vec![0.7f32; prebuffer + 50]);
+        core.playout.push_slice(&vec![flat(0.7); prebuffer + 50]);
         let mut played = vec![9.0f32; prebuffer + 10];
         core.renderer.render(&mut played);
         assert!(
@@ -2658,7 +2717,7 @@ mod tests {
             "the bump discards the remaining old samples"
         );
 
-        core.playout.push_slice(&vec![-0.5f32; prebuffer]);
+        core.playout.push_slice(&vec![flat(-0.5); prebuffer]);
         let mut fresh = vec![9.0f32; 8];
         core.renderer.render(&mut fresh);
         assert!(
@@ -2676,13 +2735,16 @@ mod tests {
     fn live_duplicates_mono_across_a_stereo_device() {
         let mut core = live_harness(48_000, 2);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
-        let mono = ramp(prebuffer);
-        core.playout.push_slice(&mono);
+        let dry = ramp(prebuffer);
+        // Spatial lane distinct from dry, so a stray spatial render would be caught.
+        let quintets: Vec<[f32; 5]> = dry.iter().map(|&d| [d, 0.0, 0.0, 0.9, 0.9]).collect();
+        core.playout.push_slice(&quintets);
+        core.handle.request_mode(RenderMode::Dry);
         let mut out = vec![9.0f32; prebuffer * 2];
         core.renderer.render(&mut out);
         for (i, pair) in out.chunks_exact(2).enumerate() {
             assert_eq!(pair[0], pair[1], "channels equal at frame {i}");
-            assert_eq!(pair[0], mono[i]);
+            assert_eq!(pair[0], dry[i], "the dry lane duplicates to both channels");
         }
     }
 
@@ -2690,22 +2752,30 @@ mod tests {
     fn live_taps_visual_and_reference_frames() {
         let mut core = live_harness(48_000, 2);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
-        let mono = ramp(prebuffer);
-        core.playout.push_slice(&mono);
+        // The default mode is spatial; a distinct spatial lane proves the taps carry it.
+        let quintets: Vec<[f32; 5]> = (0..prebuffer)
+            .map(|i| {
+                let l = (i as f32 + 1.0) / (prebuffer as f32 + 1.0);
+                [0.9, 0.1, 0.2, l, l * 0.5]
+            })
+            .collect();
+        core.playout.push_slice(&quintets);
         let mut out = vec![9.0f32; prebuffer * 2];
         let instant = Instant::now();
         core.renderer
             .render_at(&mut out, instant, Duration::from_millis(7));
 
-        assert_eq!(
-            drain(&mut core.handle),
-            mono,
-            "the visual tap sees the mono stream"
-        );
+        let expected_pairs: Vec<[f32; 2]> = quintets.iter().map(|q| [q[3], q[4]]).collect();
         assert_eq!(
             drain_reference(&mut core.handle),
-            mono.iter().map(|&s| [s, s]).collect::<Vec<_>>(),
-            "the reference sees centred pairs"
+            expected_pairs,
+            "the reference sees the selected spatial pair"
+        );
+        let expected_visual: Vec<f32> = quintets.iter().map(|q| 0.5 * (q[3] + q[4])).collect();
+        assert_eq!(
+            drain(&mut core.handle),
+            expected_visual,
+            "the visual tap is the mono average of the selected lane"
         );
         let meta = core.handle.reference_meta.try_pop().unwrap();
         assert_eq!(meta.admitted, prebuffer);
@@ -2721,7 +2791,8 @@ mod tests {
         let mut core = live_harness(48_000, 1);
         let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
         let values = ramp(prebuffer + 4);
-        core.playout.push_slice(&values);
+        let quintets: Vec<[f32; 5]> = values.iter().map(|&v| flat(v)).collect();
+        core.playout.push_slice(&quintets);
 
         let mut first = vec![9.0f32; prebuffer];
         core.renderer.render(&mut first);
@@ -2740,6 +2811,148 @@ mod tests {
             core.handle.state(),
             PlaybackState::Ready,
             "a live handle stays Ready"
+        );
+    }
+
+    #[test]
+    fn live_selects_the_lane_for_each_mode() {
+        for (mode, expected) in [
+            (RenderMode::Dry, (0.8f32, 0.8f32)),
+            (RenderMode::Centred, (0.2, 0.3)),
+            (RenderMode::Spatial, (0.5, 0.6)),
+        ] {
+            let mut core = live_harness(48_000, 2);
+            let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+            let quintet = [0.8, 0.2, 0.3, 0.5, 0.6];
+            core.playout.push_slice(&vec![quintet; prebuffer + 4]);
+            core.handle.request_mode(mode);
+            let mut out = [9.0f32; 2];
+            core.renderer.render(&mut out);
+            assert_eq!((out[0], out[1]), expected, "mode {mode:?} picks its lane");
+        }
+    }
+
+    #[test]
+    fn live_mid_stream_switch_crossfades_between_lanes() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, rate);
+        let mut core = live_harness(rate, 2);
+        let quintet = [0.8, 0.5, 0.5, 0.2, 0.2];
+        core.playout.push_slice(&vec![quintet; prebuffer + n + 4]);
+
+        let mut lead = [9.0f32; 2];
+        core.renderer.render(&mut lead);
+        assert_eq!(
+            lead,
+            [0.2, 0.2],
+            "the frame before the fade is 100% spatial"
+        );
+
+        core.handle.request_mode(RenderMode::Dry);
+        for i in 0..n {
+            let mut f = [9.0f32; 2];
+            core.renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "fade frame {i}: {} vs {expected}",
+                f[0]
+            );
+            assert_eq!(f[0], f[1]);
+        }
+
+        let mut after = [9.0f32; 2];
+        core.renderer.render(&mut after);
+        assert_eq!(
+            after,
+            [0.8, 0.8],
+            "the final fade frame is 100% dry; no extra discontinuity sample"
+        );
+    }
+
+    #[test]
+    fn live_request_during_fade_is_deferred_and_coalesced() {
+        let rate = 1000;
+        let n = crossfade_frames(rate);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, rate);
+        let mut core = live_harness(rate, 2);
+        let quintet = [0.8, 0.5, 0.5, 0.2, 0.2];
+        core.playout
+            .push_slice(&vec![quintet; prebuffer + 2 * n + 4]);
+
+        let mut lead = [9.0f32; 2];
+        core.renderer.render(&mut lead);
+        assert_eq!(lead, [0.2, 0.2]);
+        core.handle.request_mode(RenderMode::Dry);
+
+        for i in 0..3 {
+            let mut f = [9.0f32; 2];
+            core.renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!((f[0] - expected).abs() < 1e-6);
+        }
+
+        // Two quick requests mid-fade: the in-flight fade is untouched, only the latest survives.
+        core.handle.request_mode(RenderMode::Centred);
+        core.handle.request_mode(RenderMode::Spatial);
+
+        for i in 3..n {
+            let mut f = [9.0f32; 2];
+            core.renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.2 * (1.0 - w) + 0.8 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "the in-flight fade was altered at frame {i}"
+            );
+        }
+
+        // On completion a new fade to the coalesced request (spatial) starts from dry.
+        for i in 0..n {
+            let mut f = [9.0f32; 2];
+            core.renderer.render(&mut f);
+            let w = (i + 1) as f32 / n as f32;
+            let expected = 0.8 * (1.0 - w) + 0.2 * w;
+            assert!(
+                (f[0] - expected).abs() < 1e-6,
+                "the coalesced fade is wrong at frame {i}"
+            );
+        }
+
+        let mut converged = [9.0f32; 2];
+        core.renderer.render(&mut converged);
+        assert_eq!(
+            converged,
+            [0.2, 0.2],
+            "converged to the latest request only"
+        );
+    }
+
+    #[test]
+    fn live_mode_change_while_buffering_latches_without_a_fade() {
+        let mut core = live_harness(48_000, 2);
+        let prebuffer = samples_at_rate(PREBUFFER_MS, 48_000);
+        let quintet = [0.8, 0.2, 0.3, 0.5, 0.6];
+        core.playout.push_slice(&vec![quintet; prebuffer - 1]);
+        let mut silent = [9.0f32; 8];
+        core.renderer.render(&mut silent);
+        assert!(
+            silent.iter().all(|&s| s == 0.0),
+            "below the prebuffer stays silent"
+        );
+
+        // Request dry while still buffering, then fill the prebuffer.
+        core.handle.request_mode(RenderMode::Dry);
+        core.playout.push_slice(&vec![quintet; 4]);
+        let mut out = [9.0f32; 2];
+        core.renderer.render(&mut out);
+        assert_eq!(
+            (out[0], out[1]),
+            (0.8, 0.8),
+            "the latch means dry plays from the first audible frame, no fade"
         );
     }
 }

@@ -12,7 +12,9 @@ use crate::audio::playback::{PlayoutProducer, ResetControl};
 use crate::audio::resample::StreamResampler;
 use crate::net::protocol::{Packet, decode, encode_audio, encode_ping};
 use crate::net::session::{Connection, Session, Transition, Verdict};
-use crate::tuning::{AUDIO_FRAME_MS, MIN_RING_CAPACITY, PING_INTERVAL_MS, samples_at_rate};
+use crate::tuning::{
+    AUDIO_FRAME_MS, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS, samples_at_rate,
+};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
 const RECV_BUF_LEN: usize = 64 * 1024;
@@ -207,6 +209,7 @@ pub(crate) fn start(
         events: events_prod,
         state: state.clone(),
         scratch: Vec::new(),
+        quintets: Vec::new(),
     };
 
     let thread = std::thread::spawn({
@@ -351,6 +354,7 @@ struct Ingress {
     events: HeapProd<PeerEvent>,
     state: Arc<PublishedState>,
     scratch: Vec<f32>,
+    quintets: Vec<[f32; 5]>,
 }
 
 impl Ingress {
@@ -400,8 +404,13 @@ impl Ingress {
             Some(engine) => engine.push(samples, &mut self.scratch),
             None => self.scratch.extend_from_slice(samples),
         }
-        let pushed = self.playout.push_slice(&self.scratch);
-        let dropped = self.scratch.len() - pushed;
+        self.quintets.clear();
+        self.quintets.extend(self.scratch.iter().map(|&s| {
+            let dry = s * DRY_LANE_SCALE;
+            [dry, dry, dry, dry, dry]
+        }));
+        let pushed = self.playout.push_slice(&self.quintets);
+        let dropped = self.quintets.len() - pushed;
         if dropped > 0 {
             self.counters
                 .playout_overflows
@@ -507,6 +516,11 @@ mod tests {
     use crate::tuning::{PEER_TIMEOUT_MS, PLAYOUT_RING_MS};
     use ringbuf::traits::Observer;
 
+    // Every ingress-pushed lane is the same value; the dry lane carries the ingress calibration.
+    fn scaled(values: &[f32]) -> Vec<f32> {
+        values.iter().map(|&v| v * DRY_LANE_SCALE).collect()
+    }
+
     fn reset_control() -> ResetControl {
         // ResetControl has no standalone constructor; a live core mints one paired with a
         // renderer the step tests don't need.
@@ -537,14 +551,15 @@ mod tests {
             events,
             state: state.clone(),
             scratch: Vec::new(),
+            quintets: Vec::new(),
         };
         (ingress, events_cons, counters, state)
     }
 
-    fn drain_playout(playout: &mut HeapCons<f32>) -> Vec<f32> {
+    fn drain_playout(playout: &mut HeapCons<[f32; 5]>) -> Vec<f32> {
         let mut out = Vec::new();
-        while let Some(sample) = playout.try_pop() {
-            out.push(sample);
+        while let Some(quintet) = playout.try_pop() {
+            out.push(quintet[0]);
         }
         out
     }
@@ -561,7 +576,7 @@ mod tests {
 
     #[test]
     fn malformed_datagram_counts_and_never_refreshes_liveness() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, mut events, counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -585,7 +600,7 @@ mod tests {
 
     #[test]
     fn stale_datagram_counts_and_adds_no_playout() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, _events, counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -594,7 +609,7 @@ mod tests {
             t0,
             Some(&encode_audio(100, 5, 48_000, &[0.1, 0.2, 0.3, 0.4])),
         );
-        assert_eq!(drain_playout(&mut playout), vec![0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(drain_playout(&mut playout), scaled(&[0.1, 0.2, 0.3, 0.4]));
 
         ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &[0.9, 0.9])));
         assert_eq!(counters.stale.load(Ordering::Relaxed), 1);
@@ -603,7 +618,7 @@ mod tests {
 
     #[test]
     fn higher_epoch_bumps_reset_and_recreates_the_resampler() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1 << 16).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -630,7 +645,7 @@ mod tests {
 
     #[test]
     fn full_playout_ring_drops_newest_and_counts() {
-        let (playout_prod, _playout) = HeapRb::<f32>::new(4).split();
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(4).split();
         let (mut ingress, _events, counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
 
@@ -643,7 +658,7 @@ mod tests {
 
     #[test]
     fn sustained_stream_resamples_to_the_output_rate() {
-        let (playout_prod, playout) = HeapRb::<f32>::new(1 << 17).split();
+        let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 17).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -663,7 +678,7 @@ mod tests {
 
     #[test]
     fn forward_sequence_gap_compacts_without_silence() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -673,14 +688,14 @@ mod tests {
 
         assert_eq!(
             drain_playout(&mut playout),
-            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+            scaled(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
             "the gap compacts; no silence is inserted for the missing sequence"
         );
     }
 
     #[test]
     fn a_packet_at_the_timeout_boundary_takes_the_adoption_path() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, mut events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -692,7 +707,7 @@ mod tests {
         ingress.step(t0 + timeout, Some(&encode_audio(50, 0, 48_000, &[0.7; 4])));
         assert_eq!(
             drain_playout(&mut playout),
-            vec![0.7; 4],
+            scaled(&[0.7; 4]),
             "the late lower-epoch packet is adopted, not dropped as stale"
         );
         let seen: Vec<PeerEvent> = std::iter::from_fn(|| events.try_pop()).collect();
@@ -705,7 +720,7 @@ mod tests {
 
     #[test]
     fn gone_stores_the_state_atomic_before_the_event() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, mut events, _counters, state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -732,7 +747,7 @@ mod tests {
 
     #[test]
     fn ever_gone_sticks_across_a_reconnect() {
-        let (playout_prod, mut playout) = HeapRb::<f32>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, _events, _counters, state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
@@ -782,7 +797,7 @@ mod tests {
         let mut pre = vec![9.0f32; 2000];
         renderer.render(&mut pre);
         assert!(
-            pre.iter().all(|&s| s == 0.5),
+            pre.iter().all(|&s| s == 0.5 * DRY_LANE_SCALE),
             "the old session renders before the reset"
         );
 
@@ -799,7 +814,7 @@ mod tests {
         let mut refilled = vec![9.0f32; 2000];
         renderer.render(&mut refilled);
         assert!(
-            refilled.iter().all(|&s| s == -0.5),
+            refilled.iter().all(|&s| s == -0.5 * DRY_LANE_SCALE),
             "fresh B renders once it refills the prebuffer"
         );
 
@@ -846,7 +861,7 @@ mod tests {
         let mut refilled = vec![9.0f32; 2000];
         renderer.render(&mut refilled);
         assert!(
-            refilled.iter().all(|&s| s == -0.5),
+            refilled.iter().all(|&s| s == -0.5 * DRY_LANE_SCALE),
             "fresh new-rate audio renders once it refills the prebuffer"
         );
 
@@ -1100,7 +1115,7 @@ mod tests {
     fn datagram_from_a_stranger_changes_nothing() {
         let peer = bind_loopback();
         let stranger = bind_loopback();
-        let (playout_prod, playout) = HeapRb::<f32>::new(1 << 15).split();
+        let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 15).split();
         let handle = start(
             0,
             peer.local_addr().unwrap(),
@@ -1136,7 +1151,7 @@ mod tests {
     #[test]
     fn a_large_valid_datagram_arrives_whole() {
         let peer = bind_loopback();
-        let (playout_prod, playout) = HeapRb::<f32>::new(1 << 15).split();
+        let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 15).split();
         let handle = start(
             0,
             peer.local_addr().unwrap(),

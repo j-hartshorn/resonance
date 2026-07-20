@@ -43,12 +43,14 @@ pub const MIN_RING_CAPACITY: usize = 16_384;
 pub const PEAK_CEILING: f32 = 0.891_250_9;
 /// Linear crossfade duration on a render-mode switch, in seconds; long enough to defeat a click, short enough to feel instant.
 pub const CROSSFADE_S: f32 = 0.010;
+/// Dry-lane calibration: a mono pair (d, d) carries twice the stereo energy of the same signal through a unit-energy stereo IR, so the dry lane is scaled by 1/√2 to match the convolved lanes.
+pub const DRY_LANE_SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Partitioned-convolution block size for the ingress BRIR convolver; the ingress accumulator emits blocks in multiples of this.
 #[allow(dead_code)]
 pub const CONVOLVE_PARTITION_LEN: usize = 64;
 /// Marks the peer gone after this long with no accepted packet of either type.
 pub const PEER_TIMEOUT_MS: u64 = 3_000;
-/// Playout prebuffer target; audio stays silent until this many samples are queued and refills after an underrun.
+/// Playout prebuffer target; audio stays silent until this many frames are queued and refills after an underrun.
 pub const PREBUFFER_MS: u64 = 30;
 /// Playout ring capacity; absorbs delivery jitter and resampler bursts comfortably above the prebuffer.
 pub const PLAYOUT_RING_MS: u64 = 250;
