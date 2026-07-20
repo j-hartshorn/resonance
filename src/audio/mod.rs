@@ -1,6 +1,6 @@
 pub mod aec;
 pub mod batch;
-mod brir;
+pub mod brir;
 pub mod capture;
 mod clip;
 pub mod convolve;

@@ -1,6 +1,7 @@
 use std::io::Cursor;
 
 use super::clip::{ClipError, PreparedClip};
+use crate::seat::Direction;
 
 const IRS: [(&[u8], &str); 5] = [
     (include_bytes!("../../assets/brir/M-030.wav"), "R30°"),
@@ -58,6 +59,18 @@ impl Brirs {
 
     pub(crate) fn centre(&self) -> &Seat {
         &self.seats[CENTRE]
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seat_for(&self, direction: Direction) -> &Seat {
+        let index = match direction {
+            Direction::Right30 => 0,
+            Direction::Left30 => 1,
+            Direction::Right60 => 2,
+            Direction::Left60 => 3,
+            Direction::Ahead => CENTRE,
+        };
+        &self.seats[index]
     }
 }
 

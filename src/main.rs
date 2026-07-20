@@ -4,6 +4,7 @@ mod cli;
 mod dsp;
 mod headless;
 mod net;
+mod seat;
 mod tuning;
 mod ui;
 
