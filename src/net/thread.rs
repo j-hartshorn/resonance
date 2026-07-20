@@ -23,6 +23,15 @@ const READ_TIMEOUT: Duration = Duration::from_millis(10);
 const RECV_BUF_LEN: usize = 64 * 1024;
 const POP_CHUNK: usize = 2048;
 const EVENT_RING_CAPACITY: usize = 64;
+const SEAT_UNKNOWN: u8 = 255;
+
+fn seat_to_u8(seat: Option<u8>) -> u8 {
+    seat.unwrap_or(SEAT_UNKNOWN)
+}
+
+fn seat_from_u8(value: u8) -> Option<u8> {
+    (value != SEAT_UNKNOWN).then_some(value)
+}
 
 #[derive(Debug)]
 pub(crate) enum NetworkError {
@@ -48,6 +57,7 @@ pub(crate) enum PeerEvent {
     Connected,
     Gone,
     Muted(bool),
+    PeerSeat(Option<u8>),
 }
 
 #[derive(Default)]
@@ -58,11 +68,24 @@ pub(crate) struct Counters {
     pub(crate) stale: AtomicU64,
 }
 
-#[derive(Default)]
 struct PublishedState {
     connection: AtomicU8,
     peer_muted: AtomicBool,
     ever_gone: AtomicBool,
+    own_seat: AtomicU8,
+    peer_seat: AtomicU8,
+}
+
+impl Default for PublishedState {
+    fn default() -> Self {
+        Self {
+            connection: AtomicU8::new(0),
+            peer_muted: AtomicBool::new(false),
+            ever_gone: AtomicBool::new(false),
+            own_seat: AtomicU8::new(SEAT_UNKNOWN),
+            peer_seat: AtomicU8::new(SEAT_UNKNOWN),
+        }
+    }
 }
 
 fn connection_to_u8(connection: Connection) -> u8 {
@@ -132,6 +155,16 @@ impl NetworkHandle {
         self.state.ever_gone.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn own_seat(&self) -> Option<u8> {
+        seat_from_u8(self.state.own_seat.load(Ordering::Relaxed))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn peer_seat(&self) -> Option<u8> {
+        seat_from_u8(self.state.peer_seat.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<PeerEvent> {
         let mut events = Vec::new();
         while let Some(event) = self.events.try_pop() {
@@ -177,11 +210,13 @@ impl NetworkHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     port: u16,
     peer: SocketAddr,
     capture_rate: u32,
     output_rate: u32,
+    seat: Option<u8>,
     brirs: Brirs,
     playout: PlayoutProducer,
     reset: ResetControl,
@@ -199,6 +234,7 @@ pub(crate) fn start(
     let muted = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
     let state = Arc::new(PublishedState::default());
+    state.own_seat.store(seat_to_u8(seat), Ordering::Relaxed);
     let send_stopped = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -218,6 +254,12 @@ pub(crate) fn start(
         centre_l: Vec::new(),
         centre_r: Vec::new(),
         quintets: Vec::new(),
+        own_epoch: epoch,
+        own_port: local_addr.port(),
+        peer_port: peer.port(),
+        own_seat: seat,
+        bound_epoch: None,
+        peer_seat: None,
     };
 
     let thread = std::thread::spawn({
@@ -289,6 +331,7 @@ fn run(
     let mut ping_seq: u64 = 0;
     let mut last_ping: Option<Instant> = None;
     let mut last_pinged_mute = false;
+    let mut last_pinged_seat: Option<u8> = None;
     let mut prev_muted = false;
 
     loop {
@@ -301,10 +344,27 @@ fn run(
         };
         let now = Instant::now();
         ingress.step(now, datagram.map(|len| &buf[..len]));
+        let own_seat = ingress.own_seat();
 
         // Terminal send stop (source EOF): skip all send work outright, leaving the
         // outbound ring undrained since it never resumes. Receive above stays live.
         if !send_stopped.load(Ordering::Relaxed) {
+            // Ping before audio: the startup ping (and every seat claim) must precede any audio
+            // datagram on the wire.
+            let muted_now = muted.load(Ordering::Relaxed);
+            if (muted_now != last_pinged_mute
+                || own_seat != last_pinged_seat
+                || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
+                && !send_stopped.load(Ordering::Relaxed)
+            {
+                let packet = encode_ping(epoch, ping_seq, muted_now, own_seat);
+                ping_seq += 1;
+                let _ = socket.send_to(&packet, peer);
+                last_ping = Some(now);
+                last_pinged_mute = muted_now;
+                last_pinged_seat = own_seat;
+            }
+
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now && !prev_muted {
                 accum.clear();
@@ -331,18 +391,6 @@ fn run(
                 }
                 accum.drain(..frame_len);
             }
-
-            let muted_now = muted.load(Ordering::Relaxed);
-            if (muted_now != last_pinged_mute
-                || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
-                && !send_stopped.load(Ordering::Relaxed)
-            {
-                let packet = encode_ping(epoch, ping_seq, muted_now, None);
-                ping_seq += 1;
-                let _ = socket.send_to(&packet, peer);
-                last_ping = Some(now);
-                last_pinged_mute = muted_now;
-            }
         }
 
         if stop.load(Ordering::Relaxed) {
@@ -367,9 +415,19 @@ struct Ingress {
     centre_l: Vec<f32>,
     centre_r: Vec<f32>,
     quintets: Vec<[f32; 5]>,
+    own_epoch: u64,
+    own_port: u16,
+    peer_port: u16,
+    own_seat: Option<u8>,
+    bound_epoch: Option<u64>,
+    peer_seat: Option<u8>,
 }
 
 impl Ingress {
+    fn own_seat(&self) -> Option<u8> {
+        self.own_seat
+    }
+
     fn step(&mut self, now: Instant, datagram: Option<&[u8]>) {
         // Time advances before admission, so a packet at the timeout boundary sees gone
         // and takes the adoption path instead of being dropped as stale.
@@ -402,6 +460,27 @@ impl Ingress {
             self.accum.clear();
             self.centre.reset();
         }
+
+        let epoch = match packet {
+            Packet::Audio { epoch, .. } | Packet::Ping { epoch, .. } => *epoch,
+        };
+        // The peer seat binds to the adopted epoch value, not to reset events: a different epoch
+        // clears the binding (audio carries the epoch too), an equal-epoch gone/recovery keeps it.
+        if self.bound_epoch != Some(epoch) {
+            self.bound_epoch = Some(epoch);
+            self.set_peer_seat(None);
+        }
+        if let Packet::Ping { seat, .. } = packet {
+            if self.own_seat.is_none() {
+                self.resolve_own_seat(epoch, *seat);
+            }
+            if let Some(claim) = seat
+                && self.peer_seat.is_none()
+            {
+                self.set_peer_seat(Some(*claim));
+            }
+        }
+
         let Packet::Audio { rate, samples, .. } = packet else {
             return;
         };
@@ -451,6 +530,33 @@ impl Ingress {
                 .fetch_add(dropped as u64, Ordering::Relaxed);
         }
         self.accum.drain(..block_len);
+    }
+
+    // The default seat resolves once, on the first accepted ping while unclaimed. The lower
+    // (epoch, port) key takes seat 0, the higher seat 1 (an exact tie takes 1); a peer claim
+    // equal to the derived candidate pushes us to the other of {0, 1}.
+    fn resolve_own_seat(&mut self, peer_epoch: u64, peer_claim: Option<u8>) {
+        let local_key = (self.own_epoch, self.own_port);
+        let peer_key = (peer_epoch, self.peer_port);
+        let candidate = if local_key < peer_key { 0 } else { 1 };
+        let seat = if peer_claim == Some(candidate) {
+            1 - candidate
+        } else {
+            candidate
+        };
+        self.own_seat = Some(seat);
+        self.state.own_seat.store(seat, Ordering::Relaxed);
+    }
+
+    fn set_peer_seat(&mut self, seat: Option<u8>) {
+        if self.peer_seat == seat {
+            return;
+        }
+        self.peer_seat = seat;
+        self.state
+            .peer_seat
+            .store(seat_to_u8(seat), Ordering::Relaxed);
+        let _ = self.events.try_push(PeerEvent::PeerSeat(seat));
     }
 
     fn set_resampler(&mut self, rate: u32) {
@@ -584,8 +690,29 @@ mod tests {
         Arc<Counters>,
         Arc<PublishedState>,
     ) {
+        make_seated_ingress(output_rate, playout, reset, 0, 0, 0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_seated_ingress(
+        output_rate: u32,
+        playout: PlayoutProducer,
+        reset: ResetControl,
+        own_epoch: u64,
+        own_port: u16,
+        peer_port: u16,
+        own_seat: Option<u8>,
+    ) -> (
+        Ingress,
+        HeapCons<PeerEvent>,
+        Arc<Counters>,
+        Arc<PublishedState>,
+    ) {
         let counters = Arc::new(Counters::default());
         let state = Arc::new(PublishedState::default());
+        state
+            .own_seat
+            .store(seat_to_u8(own_seat), Ordering::Relaxed);
         let (events, events_cons) = HeapRb::<PeerEvent>::new(EVENT_RING_CAPACITY).split();
         let brirs = Brirs::prepare(output_rate).unwrap();
         let ingress = Ingress {
@@ -604,6 +731,12 @@ mod tests {
             centre_l: Vec::new(),
             centre_r: Vec::new(),
             quintets: Vec::new(),
+            own_epoch,
+            own_port,
+            peer_port,
+            own_seat,
+            bound_epoch: None,
+            peer_seat: None,
         };
         (ingress, events_cons, counters, state)
     }
@@ -1089,6 +1222,10 @@ mod tests {
     }
 
     fn start_handle(peer: SocketAddr, capture_rate: u32) -> NetworkHandle {
+        start_handle_seat(peer, capture_rate, None)
+    }
+
+    fn start_handle_seat(peer: SocketAddr, capture_rate: u32, seat: Option<u8>) -> NetworkHandle {
         let core = live_core(
             48_000,
             1,
@@ -1101,6 +1238,7 @@ mod tests {
             peer,
             capture_rate,
             48_000,
+            seat,
             Brirs::prepare(48_000).unwrap(),
             core.playout,
             core.reset,
@@ -1331,6 +1469,7 @@ mod tests {
             peer.local_addr().unwrap(),
             48_000,
             48_000,
+            None,
             Brirs::prepare(48_000).unwrap(),
             playout_prod,
             reset_control(),
@@ -1368,6 +1507,7 @@ mod tests {
             peer.local_addr().unwrap(),
             48_000,
             48_000,
+            None,
             Brirs::prepare(48_000).unwrap(),
             playout_prod,
             reset_control(),
@@ -1435,5 +1575,375 @@ mod tests {
             UdpSocket::bind(local).is_ok(),
             "the bound port is free once shutdown joins the thread"
         );
+    }
+
+    #[test]
+    fn the_startup_ping_precedes_any_audio_on_the_wire() {
+        let peer = bind_loopback();
+        let peer_addr = peer.local_addr().unwrap();
+        let socket = bind_loopback();
+        socket.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
+
+        // The outbound ring holds a full frame BEFORE the loop runs, yet the ping goes out first.
+        let (mut outbound_prod, outbound_cons) = HeapRb::<f32>::new(MIN_RING_CAPACITY).split();
+        assert_eq!(
+            outbound_prod.push_slice(&vec![0.3f32; frame_len]),
+            frame_len
+        );
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1 << 14).split();
+        let (ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            socket.local_addr().unwrap().port(),
+            peer_addr.port(),
+            None,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                run(
+                    socket,
+                    peer_addr,
+                    100,
+                    48_000,
+                    outbound_cons,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(false)),
+                    stop,
+                    ingress,
+                )
+            }
+        });
+
+        let packets = collect_for(&peer, Duration::from_millis(300));
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+
+        assert!(!packets.is_empty(), "datagrams arrive");
+        assert!(
+            is_ping(&packets[0]),
+            "the first datagram on the wire is the ping, not audio"
+        );
+        assert!(
+            packets.iter().any(|p| is_audio(p)),
+            "the queued frame still goes out after the ping"
+        );
+    }
+
+    #[test]
+    fn an_explicit_seat_rides_the_startup_ping() {
+        let peer = bind_loopback();
+        let handle = start_handle_seat(peer.local_addr().unwrap(), 48_000, Some(3));
+        let packets = collect_for(&peer, Duration::from_millis(300));
+        let first_ping = packets.iter().find_map(|p| match decode(p) {
+            Some(Packet::Ping { seat, .. }) => Some(seat),
+            _ => None,
+        });
+        assert_eq!(
+            first_ping,
+            Some(Some(3)),
+            "the explicit claim rides the first ping"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn default_seat_resolves_from_the_ordering_key() {
+        // A lower peer key makes the local key the higher one, so the local seat is 1.
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        ingress.step(Instant::now(), Some(&encode_ping(50, 0, false, None)));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(1),
+            "the higher local key takes seat 1"
+        );
+
+        // A higher peer key makes the local key the lower one, so the local seat is 0.
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        ingress.step(Instant::now(), Some(&encode_ping(200, 0, false, None)));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(0),
+            "the lower local key takes seat 0"
+        );
+    }
+
+    #[test]
+    fn audio_never_resolves_the_default_seat() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1 << 14).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        let t0 = Instant::now();
+
+        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &[0.1; 64])));
+        assert_eq!(
+            ingress.own_seat(),
+            None,
+            "audio alone never resolves a default seat"
+        );
+        ingress.step(t0, Some(&encode_ping(200, 0, false, None)));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(0),
+            "the first accepted ping resolves it"
+        );
+    }
+
+    #[test]
+    fn the_default_avoids_a_peer_claim_on_the_candidate() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        // The higher peer key derives candidate 0; the peer already claims 0, so we take 1.
+        ingress.step(Instant::now(), Some(&encode_ping(200, 0, false, Some(0))));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(1),
+            "an equal claim pushes us to the other seat"
+        );
+    }
+
+    #[test]
+    fn a_non_candidate_peer_claim_leaves_the_derived_seat() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        // The higher peer key derives candidate 0; a claim on seat 4 is no obstacle.
+        ingress.step(Instant::now(), Some(&encode_ping(200, 0, false, Some(4))));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(0),
+            "an unrelated claim never moves the default off its candidate"
+        );
+    }
+
+    #[test]
+    fn an_exact_key_tie_takes_seat_one() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            100,
+            5_000,
+            5_000,
+            None,
+        );
+        // Same epoch ms and same port: the local key is not lower, so seat 1.
+        ingress.step(Instant::now(), Some(&encode_ping(100, 0, false, None)));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(1),
+            "an exact ordering-key tie derives seat 1"
+        );
+    }
+
+    #[test]
+    fn a_resolved_seat_survives_a_later_peer_epoch_change() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            1_000,
+            5_000,
+            5_000,
+            None,
+        );
+        let t0 = Instant::now();
+
+        // A lower peer key resolves seat 1.
+        ingress.step(t0, Some(&encode_ping(200, 0, false, None)));
+        assert_eq!(ingress.own_seat(), Some(1));
+
+        // A higher-epoch peer session would derive seat 0, but the resolved seat sticks.
+        ingress.step(t0, Some(&encode_ping(2_000, 0, false, None)));
+        assert_eq!(
+            ingress.own_seat(),
+            Some(1),
+            "a later peer epoch never moves the resolved seat"
+        );
+    }
+
+    #[test]
+    fn the_peer_seat_binds_to_the_epoch_value() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1 << 14).split();
+        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            1_000,
+            5_000,
+            5_000,
+            None,
+        );
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        // The first non-255 claim binds.
+        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
+        assert_eq!(ingress.peer_seat, Some(2), "the first claim binds");
+
+        // A differing same-epoch claim is ignored.
+        ingress.step(t0, Some(&encode_ping(100, 1, false, Some(4))));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(2),
+            "a later same-epoch claim never rebinds"
+        );
+
+        // Gone, then an equal-epoch recovery retains the binding.
+        ingress.step(t0 + timeout, None);
+        ingress.step(t0 + timeout * 2, Some(&encode_ping(100, 2, false, None)));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(2),
+            "an equal-epoch gone/recovery keeps the binding"
+        );
+
+        // A different adopted epoch clears the binding until its first claiming ping.
+        ingress.step(
+            t0 + timeout * 2,
+            Some(&encode_audio(200, 0, 48_000, &[0.1; 8])),
+        );
+        assert_eq!(
+            ingress.peer_seat, None,
+            "a different adopted epoch clears the binding"
+        );
+        ingress.step(t0 + timeout * 2, Some(&encode_ping(200, 0, false, Some(1))));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(1),
+            "the new epoch's first claiming ping rebinds"
+        );
+    }
+
+    fn wait_for_ping_where(
+        sock: &UdpSocket,
+        deadline: Duration,
+        pred: impl Fn(Option<u8>) -> bool,
+    ) -> bool {
+        sock.set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; RECV_BUF_LEN];
+        while start.elapsed() < deadline {
+            if let Ok((len, _)) = sock.recv_from(&mut buf)
+                && let Some(Packet::Ping { seat, .. }) = decode(&buf[..len])
+                && pred(seat)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_resolved_seat_is_announced_promptly() {
+        let peer = bind_loopback();
+        let handle = start_handle(peer.local_addr().unwrap(), 48_000);
+
+        // The startup ping is unclaimed, so the cadence clock is already running when the
+        // resolving claim lands; only the prompt-send path beats the 150 ms deadline.
+        assert!(
+            wait_for_ping_where(&peer, Duration::from_secs(2), |seat| seat.is_none()),
+            "the startup ping goes out unclaimed"
+        );
+        peer.send_to(
+            &encode_ping(1_000, 0, false, Some(4)),
+            loopback_dest(&handle),
+        )
+        .unwrap();
+        assert!(
+            wait_for_ping_where(&peer, Duration::from_millis(150), |seat| seat.is_some()),
+            "the resolved seat is announced well under one ping cadence"
+        );
+        handle.shutdown();
+    }
+
+    fn poll_peer_seat(handle: &NetworkHandle, want: Option<u8>, cap: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < cap {
+            if handle.peer_seat() == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.peer_seat() == want
+    }
+
+    #[test]
+    fn the_peer_seat_atomic_tracks_bind_and_clear() {
+        let peer = bind_loopback();
+        let handle = start_handle(peer.local_addr().unwrap(), 48_000);
+        let dest = loopback_dest(&handle);
+        assert_eq!(handle.peer_seat(), None, "unknown before any claim");
+
+        peer.send_to(&encode_ping(1_000, 0, false, Some(2)), dest)
+            .unwrap();
+        assert!(
+            poll_peer_seat(&handle, Some(2), Duration::from_secs(2)),
+            "the first claim binds the peer seat"
+        );
+
+        // A different adopted epoch (audio carries it) clears the binding.
+        peer.send_to(&encode_audio(2_000, 0, 48_000, &[0.1; 8]), dest)
+            .unwrap();
+        assert!(
+            poll_peer_seat(&handle, None, Duration::from_secs(2)),
+            "a different epoch clears the peer seat"
+        );
+
+        // The new epoch's first claiming ping rebinds.
+        peer.send_to(&encode_ping(2_000, 0, false, Some(5)), dest)
+            .unwrap();
+        assert!(
+            poll_peer_seat(&handle, Some(5), Duration::from_secs(2)),
+            "the new epoch's claim rebinds the peer seat"
+        );
+        handle.shutdown();
     }
 }

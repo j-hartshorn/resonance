@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
             source,
             sink,
             events,
+            seat,
         } => {
             let audio_source = match Source::load(source) {
                 Ok(source) => source,
@@ -73,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
                 *peer,
                 audio_source.rate(),
                 48_000,
+                *seat,
                 brirs,
                 playout,
                 reset,
@@ -138,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let (playback, network) = match launch {
-        Launch::Network { port, peer } => {
+        Launch::Network { port, peer, seat } => {
             let live = match Playback::start_live() {
                 Ok(live) => live,
                 Err(err) => {
@@ -165,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
                 peer,
                 capture.sample_rate,
                 output_rate,
+                seat,
                 brirs,
                 playout,
                 reset,

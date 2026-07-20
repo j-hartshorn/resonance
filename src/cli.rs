@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -16,6 +16,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     let mut source: Option<PathBuf> = None;
     let mut sink: Option<PathBuf> = None;
     let mut events: Option<PathBuf> = None;
+    let mut seat: Option<u8> = None;
     while let Some(arg) = args.next() {
         if arg == "--render-to" {
             if render_to.is_some() {
@@ -116,6 +117,23 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 return Err(CliError::new("Missing value for --events."));
             }
             events = Some(PathBuf::from(value));
+        } else if arg == "--seat" {
+            if seat.is_some() {
+                return Err(CliError::new("Only one --seat argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --seat."))?;
+            if value == "--seat" {
+                return Err(CliError::new("Missing value for --seat."));
+            }
+            seat = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<u8>().ok())
+                    .filter(|&n| n <= 5)
+                    .ok_or_else(|| CliError::new("--seat must be a number between 0 and 5."))?,
+            );
         } else {
             return Err(CliError::new(format!(
                 "Unexpected argument '{}'.",
@@ -135,6 +153,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
         }
     }
     let file_present = !input_files.is_empty() || render_to.is_some();
+    if seat.is_some() && (port.is_none() || peer.is_none()) {
+        return Err(CliError::new("--seat requires --port and --peer."));
+    }
     match (port, peer) {
         (Some(port), Some(peer)) => {
             if file_present {
@@ -149,11 +170,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                         source,
                         sink,
                         events,
+                        seat,
                     }),
                     None => Err(CliError::new("--headless requires --source.")),
                 }
             } else {
-                Ok(Launch::Network { port, peer })
+                Ok(Launch::Network { port, peer, seat })
             }
         }
         (Some(_), None) => Err(CliError::new("--port requires --peer.")),
@@ -184,6 +206,7 @@ pub enum Launch {
     Network {
         port: u16,
         peer: SocketAddr,
+        seat: Option<u8>,
     },
     Headless {
         port: u16,
@@ -191,6 +214,7 @@ pub enum Launch {
         source: PathBuf,
         sink: Option<PathBuf>,
         events: Option<PathBuf>,
+        seat: Option<u8>,
     },
 }
 
@@ -221,7 +245,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -498,6 +522,7 @@ mod tests {
             Ok(Launch::Network {
                 port: 7001,
                 peer: "127.0.0.1:7002".parse().unwrap(),
+                seat: None,
             })
         );
     }
@@ -509,6 +534,7 @@ mod tests {
             Ok(Launch::Network {
                 port: 7001,
                 peer: "[::1]:7002".parse().unwrap(),
+                seat: None,
             })
         );
     }
@@ -731,6 +757,7 @@ mod tests {
                 source: PathBuf::from("in.wav"),
                 sink: Some(PathBuf::from("out.wav")),
                 events: Some(PathBuf::from("log.jsonl")),
+                seat: None,
             })
         );
     }
@@ -753,6 +780,7 @@ mod tests {
                 source: PathBuf::from("in.wav"),
                 sink: None,
                 events: None,
+                seat: None,
             })
         );
     }
@@ -966,5 +994,158 @@ mod tests {
             error.report(),
             format!("Only one --events argument is allowed.\n{USAGE}")
         );
+    }
+
+    #[test]
+    fn seat_selects_network_with_the_claim() {
+        assert_eq!(
+            parse(args(&[
+                "--port",
+                "7001",
+                "--peer",
+                "127.0.0.1:7002",
+                "--seat",
+                "2",
+            ])),
+            Ok(Launch::Network {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+                seat: Some(2),
+            })
+        );
+    }
+
+    #[test]
+    fn seat_is_optional_in_network_mode() {
+        assert_eq!(
+            parse(args(&["--port", "7001", "--peer", "127.0.0.1:7002"])),
+            Ok(Launch::Network {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+                seat: None,
+            })
+        );
+    }
+
+    #[test]
+    fn seat_carries_into_a_headless_launch() {
+        assert_eq!(
+            parse(args(&[
+                "--port",
+                "7001",
+                "--peer",
+                "127.0.0.1:7002",
+                "--headless",
+                "--source",
+                "in.wav",
+                "--seat",
+                "0",
+            ])),
+            Ok(Launch::Headless {
+                port: 7001,
+                peer: "127.0.0.1:7002".parse().unwrap(),
+                source: PathBuf::from("in.wav"),
+                sink: None,
+                events: None,
+                seat: Some(0),
+            })
+        );
+    }
+
+    #[test]
+    fn seat_six_is_out_of_range() {
+        let error = err(&["--port", "7001", "--peer", "127.0.0.1:7002", "--seat", "6"]);
+        assert_eq!(
+            error.report(),
+            format!("--seat must be a number between 0 and 5.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn seat_non_numeric_is_a_usage_error() {
+        for value in ["abc", "256", "-1"] {
+            let error = err(&[
+                "--port",
+                "7001",
+                "--peer",
+                "127.0.0.1:7002",
+                "--seat",
+                value,
+            ]);
+            assert_eq!(
+                error.report(),
+                format!("--seat must be a number between 0 and 5.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn second_seat_is_a_usage_error() {
+        let error = err(&[
+            "--port",
+            "7001",
+            "--peer",
+            "127.0.0.1:7002",
+            "--seat",
+            "1",
+            "--seat",
+            "2",
+        ]);
+        assert_eq!(
+            error.report(),
+            format!("Only one --seat argument is allowed.\n{USAGE}")
+        );
+    }
+
+    #[test]
+    fn seat_missing_value_is_a_usage_error() {
+        for tail in [vec!["--seat"], vec!["--seat", "--seat"]] {
+            let mut items = vec!["--port", "7001", "--peer", "127.0.0.1:7002"];
+            items.extend(tail);
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("Missing value for --seat.\n{USAGE}")
+            );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn seat_alone_requires_port_and_peer() {
+        let error = err(&["--seat", "2"]);
+        assert_eq!(
+            error.report(),
+            format!("--seat requires --port and --peer.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn seat_with_input_file_requires_port_and_peer() {
+        let error = err(&["--input-file", "a.wav", "--seat", "2"]);
+        assert_eq!(
+            error.report(),
+            format!("--seat requires --port and --peer.\n{USAGE}")
+        );
+        assert_eq!(error.code(), 2);
+    }
+
+    #[test]
+    fn seat_with_a_partial_network_pair_names_the_seat_context() {
+        for items in [
+            vec!["--seat", "2", "--port", "7001"],
+            vec!["--seat", "2", "--peer", "127.0.0.1:7002"],
+        ] {
+            let error = err(&items);
+            assert_eq!(
+                error.report(),
+                format!("--seat requires --port and --peer.\n{USAGE}"),
+                "the seat context error wins over the lone port/peer errors"
+            );
+            assert_eq!(error.code(), 2);
+        }
     }
 }

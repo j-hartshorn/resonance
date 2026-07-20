@@ -158,6 +158,7 @@ impl Lifecycle {
                 PeerEvent::Connected => self.apply_connection(now, Connection::Connected, &mut log),
                 PeerEvent::Gone => self.apply_connection(now, Connection::Gone, &mut log),
                 PeerEvent::Muted(muted) => self.apply_muted(*muted, &mut log),
+                PeerEvent::PeerSeat(_) => {}
             }
         }
         self.apply_connection(now, connection, &mut log);

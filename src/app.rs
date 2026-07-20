@@ -2541,6 +2541,7 @@ mod tests {
             peer,
             48_000,
             48_000,
+            None,
             Brirs::prepare(48_000).unwrap(),
             core.playout,
             core.reset,
