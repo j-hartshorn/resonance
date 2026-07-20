@@ -2581,7 +2581,7 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2589,7 +2589,7 @@ mod tests {
             "the muted peer connects and shows muted"
         );
 
-        peer.send_to(&encode_ping(2_000, 0, false), dest).unwrap();
+        peer.send_to(&encode_ping(2_000, 0, false, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2609,7 +2609,7 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).peer_muted),
             "the muted peer surfaces as peer-muted"
@@ -2621,7 +2621,7 @@ mod tests {
             "the peer goes gone after the liveness timeout"
         );
 
-        peer.send_to(&encode_ping(1_000, 9, false), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 9, false, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2641,13 +2641,13 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).peer_muted),
             "a flagged ping surfaces as peer-muted"
         );
 
-        peer.send_to(&encode_ping(1_000, 1, false), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 1, false, None), dest).unwrap();
         assert!(
             poll_until(&mut app, cap, |a| !net(a).peer_muted
                 && net(a).connection == Connection::Connected),

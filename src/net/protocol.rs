@@ -1,8 +1,10 @@
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const TYPE_AUDIO: u8 = 1;
 const TYPE_PING: u8 = 2;
 const AUDIO_HEADER_LEN: usize = 22;
-const PING_LEN: usize = 23;
+const PING_LEN: usize = 24;
+const SEAT_UNCLAIMED: u8 = 255;
+const MAX_SEAT: u8 = 5;
 pub(crate) const MIN_SAMPLE_RATE: u32 = 8_000;
 pub(crate) const MAX_SAMPLE_RATE: u32 = 192_000;
 const MAX_PAYLOAD_MS: u64 = 100;
@@ -19,6 +21,7 @@ pub(crate) enum Packet {
         epoch: u64,
         sequence: u64,
         muted: bool,
+        seat: Option<u8>,
     },
 }
 
@@ -35,7 +38,8 @@ pub(crate) fn encode_audio(epoch: u64, sequence: u64, rate: u32, samples: &[f32]
     bytes
 }
 
-pub(crate) fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
+pub(crate) fn encode_ping(epoch: u64, sequence: u64, muted: bool, seat: Option<u8>) -> Vec<u8> {
+    assert!(seat.is_none_or(|s| s <= MAX_SEAT), "seat claim must be 0-5");
     let mut bytes = Vec::with_capacity(PING_LEN);
     bytes.push(VERSION);
     bytes.push(TYPE_PING);
@@ -44,6 +48,7 @@ pub(crate) fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
     // Bytes 18-21 are reserved so the mute flag aligns to byte 22, past audio's rate field.
     bytes.resize(AUDIO_HEADER_LEN, 0);
     bytes.push(u8::from(muted));
+    bytes.push(seat.unwrap_or(SEAT_UNCLAIMED));
     bytes
 }
 
@@ -106,10 +111,16 @@ fn decode_ping(datagram: &[u8]) -> Option<Packet> {
         1 => true,
         _ => return None,
     };
+    let seat = match datagram[AUDIO_HEADER_LEN + 1] {
+        SEAT_UNCLAIMED => None,
+        s if s <= MAX_SEAT => Some(s),
+        _ => return None,
+    };
     Some(Packet::Ping {
         epoch,
         sequence,
         muted,
+        seat,
     })
 }
 
@@ -140,15 +151,18 @@ mod tests {
     #[test]
     fn ping_round_trip_preserves_fields() {
         for muted in [false, true] {
-            let bytes = encode_ping(9, 4, muted);
-            assert_eq!(
-                decode(&bytes),
-                Some(Packet::Ping {
-                    epoch: 9,
-                    sequence: 4,
-                    muted,
-                })
-            );
+            for seat in [None, Some(0), Some(3), Some(5)] {
+                let bytes = encode_ping(9, 4, muted, seat);
+                assert_eq!(
+                    decode(&bytes),
+                    Some(Packet::Ping {
+                        epoch: 9,
+                        sequence: 4,
+                        muted,
+                        seat,
+                    })
+                );
+            }
         }
     }
 
@@ -159,7 +173,7 @@ mod tests {
         let rate = 48_000;
         let first = 0.25f32;
         let bytes = encode_audio(epoch, sequence, rate, &[first, -0.5]);
-        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[0], 2);
         assert_eq!(bytes[1], 1);
         assert_eq!(&bytes[2..10], &epoch.to_le_bytes());
         assert_eq!(&bytes[10..18], &sequence.to_le_bytes());
@@ -171,13 +185,15 @@ mod tests {
     fn ping_layout_matches_documented_offsets() {
         let epoch = 0x0102_0304_0506_0708;
         let sequence = 0x1112_1314_1516_1718;
-        let bytes = encode_ping(epoch, sequence, true);
-        assert_eq!(bytes.len(), 23);
-        assert_eq!(bytes[0], 1);
+        let bytes = encode_ping(epoch, sequence, true, Some(4));
+        assert_eq!(bytes.len(), 24);
+        assert_eq!(bytes[0], 2);
         assert_eq!(bytes[1], 2);
         assert_eq!(&bytes[2..10], &epoch.to_le_bytes());
         assert_eq!(&bytes[10..18], &sequence.to_le_bytes());
+        assert_eq!(&bytes[18..22], &[0u8; 4]);
         assert_eq!(bytes[22], 1);
+        assert_eq!(bytes[23], 4);
     }
 
     #[test]
@@ -195,21 +211,22 @@ mod tests {
 
     #[test]
     fn ping_below_exact_length_rejected() {
-        let mut bytes = encode_ping(1, 1, false);
-        bytes.truncate(22);
+        let mut bytes = encode_ping(1, 1, false, None);
+        bytes.truncate(23);
         assert_eq!(decode(&bytes), None);
     }
 
     #[test]
     fn ping_above_exact_length_rejected() {
-        let mut bytes = encode_ping(1, 1, false);
+        let mut bytes = encode_ping(1, 1, false, None);
         bytes.push(0);
+        assert_eq!(bytes.len(), 25);
         assert_eq!(decode(&bytes), None);
     }
 
     #[test]
     fn unknown_version_rejected() {
-        for version in [0u8, 2] {
+        for version in [0u8, 1, 3] {
             let mut bytes = encode_audio(1, 1, 48_000, &[0.0]);
             bytes[0] = version;
             assert_eq!(decode(&bytes), None);
@@ -291,8 +308,34 @@ mod tests {
 
     #[test]
     fn ping_mute_byte_other_than_flag_rejected() {
-        let mut bytes = encode_ping(1, 1, false);
+        let mut bytes = encode_ping(1, 1, false, None);
         bytes[22] = 2;
         assert_eq!(decode(&bytes), None);
+    }
+
+    #[test]
+    fn ping_seat_byte_out_of_range_rejected() {
+        for seat in [6u8, 100, 254] {
+            let mut bytes = encode_ping(1, 1, false, None);
+            bytes[23] = seat;
+            assert_eq!(decode(&bytes), None, "seat {seat} is malformed");
+        }
+    }
+
+    #[test]
+    fn v1_datagrams_of_both_types_rejected() {
+        let mut ping = encode_ping(1, 1, false, Some(2));
+        ping[0] = 1;
+        assert_eq!(decode(&ping), None, "a v1 ping never decodes");
+
+        let mut audio = encode_audio(1, 1, 48_000, &[0.5]);
+        audio[0] = 1;
+        assert_eq!(decode(&audio), None, "a v1 audio datagram never decodes");
+    }
+
+    #[test]
+    #[should_panic(expected = "seat claim")]
+    fn encode_ping_rejects_out_of_range_seat() {
+        let _ = encode_ping(1, 1, false, Some(6));
     }
 }

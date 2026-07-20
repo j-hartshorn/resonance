@@ -181,6 +181,7 @@ mod tests {
             epoch,
             sequence,
             muted,
+            seat: None,
         }
     }
 

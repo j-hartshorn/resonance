@@ -128,6 +128,54 @@ fn stalled_peer_exit_after_gone() {
     );
 }
 
+// A v1 peer sends this many datagrams before the real v2 pings arrive; each must
+// fail to decode (raising malformed) without ever connecting.
+const V1_DATAGRAMS: u64 = 5;
+
+#[test]
+fn mixed_version_peer_never_connects_while_malformed_rises() {
+    let dir = TempDir::new("mixed_version");
+    let fixture = dir.file("tone_440.wav");
+    write_tone_wav(&fixture, 440.0, 1.0);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test peer socket");
+    let s_addr = socket.local_addr().expect("test peer local addr");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let events = with_retries(|attempt| {
+        run_mixed_version_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
+    });
+
+    let events = String::from_utf8(events).expect("event log is utf-8");
+    let log = parse_log(&events);
+    assert_log_common(&log);
+
+    let connected = log
+        .iter()
+        .position(|l| l.event == "peer_connected")
+        .expect("peer_connected present");
+
+    // Every v1 datagram is from the peer address and fails to decode, so malformed
+    // reaches V1_DATAGRAMS on a stats line emitted before the v2 pings connect.
+    let malformed_before: Vec<u64> = log[..connected]
+        .iter()
+        .filter_map(|l| l.counters.map(|c| c[3]))
+        .collect();
+    assert!(
+        malformed_before.iter().any(|&m| m >= V1_DATAGRAMS),
+        "a pre-connect stats line records malformed >= {V1_DATAGRAMS}: {malformed_before:?}"
+    );
+
+    let first_malformed = log
+        .iter()
+        .position(|l| l.counters.is_some_and(|c| c[3] > 0))
+        .expect("a stats line records malformed traffic");
+    assert!(
+        first_malformed < connected,
+        "malformed rises before the peer connects: malformed@{first_malformed} connected@{connected}"
+    );
+}
+
 // --- Attempt drivers (spawn, deadline, bind-failure retry) -----------------
 
 struct ExchangeOutputs {
@@ -360,6 +408,81 @@ fn run_stalled_attempt(
     }
 }
 
+/// Spawns one instance, feeds it only v1 traffic (which never connects), then the
+/// real v2 pings, then goes silent so the liveness timeout drives the clean exit.
+/// Returns the flushed event log on a clean exit, `None` on a bind failure.
+fn run_mixed_version_attempt(
+    deadline: Instant,
+    dir: &TempDir,
+    attempt: u32,
+    socket: &UdpSocket,
+    s_addr: SocketAddr,
+    fixture: &Path,
+) -> Option<Vec<u8>> {
+    let port = free_port();
+    let events = dir.file(&format!("mixed_events_{attempt}.jsonl"));
+    let mut child = spawn_instance(port, s_addr, fixture, None, &events);
+
+    if !wait_for_startup(socket, &mut child, deadline) {
+        match child.try_wait().expect("try_wait mixed") {
+            Some(status) => {
+                let err = drain_stderr(&mut child);
+                if is_bind_failure(&err) {
+                    return None;
+                }
+                panic!("instance exited before it came up: {status:?}\n{err}");
+            }
+            None => {
+                kill(&mut child);
+                panic!(
+                    "instance never sent a startup ping\n{}",
+                    drain_stderr(&mut child)
+                );
+            }
+        }
+    }
+
+    let target = peer(port);
+    // Phase 1: only v1 traffic, spread over >2 s so a stats line lands mid-phase.
+    // The instance stays Waiting while malformed climbs to V1_DATAGRAMS.
+    for seq in 0..(V1_DATAGRAMS - 1) {
+        send_v1_ping(socket, target, seq, false);
+        drain_for(socket, Duration::from_millis(400));
+    }
+    send_v1_audio(socket, target);
+    drain_for(socket, Duration::from_millis(1200));
+
+    // Phase 2: valid v2 pings connect, then silence lets the liveness timeout exit.
+    let mut seq = 1;
+    send_ping(socket, target, seq, false);
+    for _ in 0..2 {
+        seq += 1;
+        drain_for(socket, Duration::from_millis(400));
+        send_ping(socket, target, seq, false);
+    }
+
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait mixed") {
+            if status.success() {
+                return Some(std::fs::read(&events).expect("read mixed events"));
+            }
+            let err = drain_stderr(&mut child);
+            if is_bind_failure(&err) {
+                return None;
+            }
+            panic!("instance exited nonzero: {status:?}\n{err}");
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            panic!(
+                "instance did not exit after the peer went silent\n{}",
+                drain_stderr(&mut child)
+            );
+        }
+        drain_for(socket, Duration::from_millis(20));
+    }
+}
+
 fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
     for i in 0..3 {
         if let Some(value) = attempt(i) {
@@ -496,15 +619,41 @@ fn send_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool)
 }
 
 fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(23);
-    bytes.push(1); // version
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
     bytes.push(u8::from(muted)); // byte 22 mute flag
-    debug_assert_eq!(bytes.len(), 23);
+    bytes.push(255); // byte 23 seat: unclaimed
+    debug_assert_eq!(bytes.len(), 24);
     bytes
+}
+
+// v1 datagrams (the superseded protocol): a v2 binary rejects them on the version
+// byte alone, so each one increments malformed and never connects.
+fn send_v1_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
+    let mut bytes = Vec::with_capacity(23);
+    bytes.push(1); // v1 version
+    bytes.push(2); // type: ping
+    bytes.extend_from_slice(&7u64.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
+    bytes.push(u8::from(muted)); // byte 22 mute flag
+    debug_assert_eq!(bytes.len(), 23);
+    socket.send_to(&bytes, target).expect("send v1 ping");
+}
+
+fn send_v1_audio(socket: &UdpSocket, target: SocketAddr) {
+    let mut bytes = Vec::new();
+    bytes.push(1); // v1 version
+    bytes.push(1); // type: audio
+    bytes.extend_from_slice(&7u64.to_le_bytes()); // epoch
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // sequence
+    bytes.extend_from_slice(&RATE.to_le_bytes()); // rate
+    bytes.extend_from_slice(&0.25f32.to_le_bytes()); // one sample
+    socket.send_to(&bytes, target).expect("send v1 audio");
 }
 
 // --- Fixtures and WAV IO ---------------------------------------------------

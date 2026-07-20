@@ -326,7 +326,7 @@ fn run(
                 || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
                 && !send_stopped.load(Ordering::Relaxed)
             {
-                let packet = encode_ping(epoch, ping_seq, muted_now);
+                let packet = encode_ping(epoch, ping_seq, muted_now, None);
                 ping_seq += 1;
                 let _ = socket.send_to(&packet, peer);
                 last_ping = Some(now);
@@ -567,8 +567,8 @@ mod tests {
         let t0 = Instant::now();
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
-        ingress.step(t0, Some(&encode_ping(100, 0, false)));
-        let malformed = [1u8, 9]; // known version, unknown type
+        ingress.step(t0, Some(&encode_ping(100, 0, false, None)));
+        let malformed = [2u8, 9]; // known version, unknown type
 
         ingress.step(t0 + timeout / 2, Some(&malformed));
         ingress.step(t0 + timeout, Some(&malformed));
@@ -711,7 +711,7 @@ mod tests {
         let t0 = Instant::now();
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
-        ingress.step(t0, Some(&encode_ping(100, 0, false)));
+        ingress.step(t0, Some(&encode_ping(100, 0, false, None)));
         drain_playout(&mut playout);
         let _ = events.try_pop(); // discard the connected edge
 
@@ -943,7 +943,7 @@ mod tests {
             let mut ping_seqs = Vec::new();
             let mut epoch_seen = None;
             for raw in &packets {
-                assert_eq!(raw[0], 1, "version byte");
+                assert_eq!(raw[0], 2, "version byte");
                 match decode(raw).unwrap() {
                     Packet::Audio {
                         epoch,
@@ -1073,7 +1073,7 @@ mod tests {
         let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
         let _ = collect_for(&peer, Duration::from_millis(settle));
 
-        peer.send_to(&encode_ping(1, 0, true), loopback_dest(&handle))
+        peer.send_to(&encode_ping(1, 0, true, None), loopback_dest(&handle))
             .unwrap();
 
         let deadline = Instant::now();
