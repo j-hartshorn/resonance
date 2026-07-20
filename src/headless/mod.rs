@@ -11,7 +11,7 @@ use crate::headless::events::EventWriter;
 use crate::headless::sink::{Sink, SinkError};
 use crate::headless::source::Source;
 use crate::net::session::Connection;
-use crate::net::thread::{NetworkHandle, PeerEvent};
+use crate::net::thread::{NetworkHandle, PeerEvent, seat_conflict_message};
 
 const TICK: Duration = Duration::from_millis(10);
 
@@ -19,6 +19,7 @@ const TICK: Duration = Duration::from_millis(10);
 pub(crate) enum HeadlessError {
     Sink(SinkError),
     Events(io::Error),
+    SeatConflict(u8),
 }
 
 impl HeadlessError {
@@ -26,6 +27,7 @@ impl HeadlessError {
         match self {
             HeadlessError::Sink(err) => err.message(),
             HeadlessError::Events(err) => format!("Could not write the event log: {err}."),
+            HeadlessError::SeatConflict(seat) => seat_conflict_message(*seat),
         }
     }
 }
@@ -88,6 +90,15 @@ pub(crate) async fn run<W: io::Write>(
                     )
                     .map_err(HeadlessError::Events)?;
             }
+        }
+
+        // The loser's verdict is a polled terminal state, never trusted to the event ring.
+        if let Some(seat) = handle.seat_conflict() {
+            if let Some(mut events) = events.take() {
+                let _ = events.flush();
+            }
+            handle.shutdown();
+            return Err(HeadlessError::SeatConflict(seat));
         }
 
         if step.exit {
@@ -596,5 +607,15 @@ mod tests {
             false,
         );
         assert_eq!(step.log, vec![LogEvent::Connected]);
+    }
+
+    // The run-loop poll itself (a verdict -> this error variant -> exit 1) is exercised end to end
+    // by tests/headless_e2e.rs; here we pin the variant's message to the shared formatter.
+    #[test]
+    fn seat_conflict_error_message_matches_the_shared_line() {
+        assert_eq!(
+            HeadlessError::SeatConflict(3).message(),
+            seat_conflict_message(3)
+        );
     }
 }

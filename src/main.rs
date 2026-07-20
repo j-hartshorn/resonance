@@ -186,5 +186,9 @@ async fn main() -> anyhow::Result<()> {
     let terminal = ratatui::init();
     let result = app::run(terminal, capture, playback, network).await;
     ratatui::restore();
-    result
+    if let Err(err) = result {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+    Ok(())
 }

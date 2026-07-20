@@ -176,6 +176,36 @@ fn mixed_version_peer_never_connects_while_malformed_rises() {
     );
 }
 
+const COLLISION_SEAT: u8 = 3;
+
+#[test]
+fn seat_collision_loser_exits_with_the_documented_message() {
+    let dir = TempDir::new("collision");
+    let fixture = dir.file("tone_440.wav");
+    write_tone_wav(&fixture, 440.0, 1.0);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test peer socket");
+    let s_addr = socket.local_addr().expect("test peer local addr");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = with_retries(|attempt| {
+        run_collision_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
+    });
+
+    assert_eq!(
+        outcome.code,
+        Some(1),
+        "the ordering-key loser exits with code 1"
+    );
+    let line = format!(
+        "Seat {COLLISION_SEAT} is already claimed by the peer. Choose a different --seat, or omit it to take a default seat.\n"
+    );
+    assert_eq!(
+        outcome.stderr, line,
+        "stderr is exactly the documented seat-conflict line"
+    );
+}
+
 // --- Attempt drivers (spawn, deadline, bind-failure retry) -----------------
 
 struct ExchangeOutputs {
@@ -483,6 +513,75 @@ fn run_mixed_version_attempt(
     }
 }
 
+struct CollisionOutcome {
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Spawns one instance with an explicit `--seat`, then poses as a peer claiming the same seat
+/// with a winning (lower-epoch) ordering key. Returns the loser's exit outcome, `None` on a bind
+/// failure. Mirrors the scripted attempt's retry shape.
+fn run_collision_attempt(
+    deadline: Instant,
+    dir: &TempDir,
+    attempt: u32,
+    socket: &UdpSocket,
+    s_addr: SocketAddr,
+    fixture: &Path,
+) -> Option<CollisionOutcome> {
+    let port = free_port();
+    let events = dir.file(&format!("collision_events_{attempt}.jsonl"));
+    let mut child = spawn_instance_seat(port, s_addr, fixture, None, &events, Some(COLLISION_SEAT));
+
+    if !wait_for_startup(socket, &mut child, deadline) {
+        match child.try_wait().expect("try_wait collision") {
+            Some(status) => {
+                let err = drain_stderr(&mut child);
+                if is_bind_failure(&err) {
+                    return None;
+                }
+                panic!("instance exited before it came up: {status:?}\n{err}");
+            }
+            None => {
+                kill(&mut child);
+                panic!(
+                    "instance never sent a startup ping\n{}",
+                    drain_stderr(&mut child)
+                );
+            }
+        }
+    }
+
+    let target = peer(port);
+    // Epoch 1000 sits far below the instance's real ms-since-Unix-epoch, so its ordering key is
+    // the higher one: it is the loser and must exit. Resend so a lost first claim still lands.
+    let mut seq = 1;
+    send_claim_ping(socket, target, 1_000, seq, COLLISION_SEAT);
+
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait collision") {
+            let stderr = drain_stderr(&mut child);
+            if is_bind_failure(&stderr) {
+                return None;
+            }
+            return Some(CollisionOutcome {
+                code: status.code(),
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            panic!(
+                "instance did not exit after the winning seat claim\n{}",
+                drain_stderr(&mut child)
+            );
+        }
+        seq += 1;
+        send_claim_ping(socket, target, 1_000, seq, COLLISION_SEAT);
+        drain_for(socket, Duration::from_millis(50));
+    }
+}
+
 fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
     for i in 0..3 {
         if let Some(value) = attempt(i) {
@@ -561,6 +660,17 @@ fn spawn_instance(
     sink: Option<&Path>,
     events: &Path,
 ) -> Reaper {
+    spawn_instance_seat(port, peer, source, sink, events, None)
+}
+
+fn spawn_instance_seat(
+    port: u16,
+    peer: SocketAddr,
+    source: &Path,
+    sink: Option<&Path>,
+    events: &Path,
+    seat: Option<u8>,
+) -> Reaper {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_resonance"));
     cmd.arg("--port")
         .arg(port.to_string())
@@ -571,6 +681,9 @@ fn spawn_instance(
         .arg(source);
     if let Some(sink) = sink {
         cmd.arg("--sink").arg(sink);
+    }
+    if let Some(seat) = seat {
+        cmd.arg("--seat").arg(seat.to_string());
     }
     cmd.arg("--events").arg(events);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -616,6 +729,19 @@ fn send_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool)
     socket
         .send_to(&encode_ping(7, sequence, muted), target)
         .expect("send ping");
+}
+
+fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence: u64, seat: u8) {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // version
+    bytes.push(2); // type: ping
+    bytes.extend_from_slice(&epoch.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
+    bytes.push(0); // byte 22 mute flag: unmuted
+    bytes.push(seat); // byte 23 seat claim
+    debug_assert_eq!(bytes.len(), 24);
+    socket.send_to(&bytes, target).expect("send claim ping");
 }
 
 fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {

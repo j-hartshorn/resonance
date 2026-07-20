@@ -34,6 +34,12 @@ fn seat_from_u8(value: u8) -> Option<u8> {
     (value != SEAT_UNKNOWN).then_some(value)
 }
 
+pub(crate) fn seat_conflict_message(seat: u8) -> String {
+    format!(
+        "Seat {seat} is already claimed by the peer. Choose a different --seat, or omit it to take a default seat."
+    )
+}
+
 #[derive(Debug)]
 pub(crate) enum NetworkError {
     Bind(std::io::Error),
@@ -75,6 +81,10 @@ struct PublishedState {
     ever_gone: AtomicBool,
     own_seat: AtomicU8,
     peer_seat: AtomicU8,
+    // Terminal loser verdict, polled by the app/headless loop; 255 = no conflict, never cleared.
+    conflict_seat: AtomicU8,
+    // Non-terminal winner marker for the peer row; clears on gone or a non-conflicting rebind.
+    peer_conflict: AtomicBool,
 }
 
 impl Default for PublishedState {
@@ -85,6 +95,8 @@ impl Default for PublishedState {
             ever_gone: AtomicBool::new(false),
             own_seat: AtomicU8::new(SEAT_UNKNOWN),
             peer_seat: AtomicU8::new(SEAT_UNKNOWN),
+            conflict_seat: AtomicU8::new(SEAT_UNKNOWN),
+            peer_conflict: AtomicBool::new(false),
         }
     }
 }
@@ -164,6 +176,15 @@ impl NetworkHandle {
     #[allow(dead_code)]
     pub(crate) fn peer_seat(&self) -> Option<u8> {
         seat_from_u8(self.state.peer_seat.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn seat_conflict(&self) -> Option<u8> {
+        seat_from_u8(self.state.conflict_seat.load(Ordering::Relaxed))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn peer_conflict(&self) -> bool {
+        self.state.peer_conflict.load(Ordering::Relaxed)
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<PeerEvent> {
@@ -493,6 +514,7 @@ impl Ingress {
                 && self.peer_seat.is_none()
             {
                 self.set_peer_seat(Some(*claim));
+                self.evaluate_conflict(epoch, *claim);
             }
         }
 
@@ -622,6 +644,28 @@ impl Ingress {
         }
     }
 
+    // A fresh binding claim equal to the resolved/explicit own seat is a collision. Only fresh
+    // bindings reach here (an ignored same-epoch claim never re-evaluates), so a verdict/marker is
+    // set exactly once per binding. The ordering-key loser (higher or exactly-equal key) stores a
+    // terminal verdict; the lower-key winner sets the non-terminal marker. A non-conflicting
+    // binding clears the marker.
+    fn evaluate_conflict(&mut self, peer_epoch: u64, claim: u8) {
+        let Some(own) = self.own_seat else {
+            return;
+        };
+        if claim != own {
+            self.state.peer_conflict.store(false, Ordering::Relaxed);
+            return;
+        }
+        let local_key = (self.own_epoch, self.own_port);
+        let peer_key = (peer_epoch, self.peer_port);
+        if local_key < peer_key {
+            self.state.peer_conflict.store(true, Ordering::Relaxed);
+        } else {
+            self.state.conflict_seat.store(own, Ordering::Relaxed);
+        }
+    }
+
     fn set_peer_seat(&mut self, seat: Option<u8>) {
         if self.peer_seat == seat {
             return;
@@ -663,6 +707,7 @@ impl Ingress {
                 .store(connection_to_u8(connection), Ordering::Relaxed);
             if transition == Transition::Gone {
                 self.state.ever_gone.store(true, Ordering::Relaxed);
+                self.state.peer_conflict.store(false, Ordering::Relaxed);
             }
             let _ = self.events.try_push(event);
         }
@@ -693,6 +738,10 @@ impl TestHandleRig {
 
     pub(crate) fn set_peer_muted(&self, muted: bool) {
         self.state.peer_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_seat_conflict(&self, seat: u8) {
+        self.state.conflict_seat.store(seat, Ordering::Relaxed);
     }
 }
 
@@ -2302,5 +2351,183 @@ mod tests {
             assert_eq!(sl[i], ref_l[i], "the rebuilt seat-2 filter matches at {i}");
             assert_eq!(sr[i], ref_r[i]);
         }
+    }
+
+    fn conflict_ingress(
+        own_epoch: u64,
+        own_seat: u8,
+    ) -> (Ingress, HeapCons<[f32; 5]>, Arc<PublishedState>) {
+        let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 14).split();
+        let (ingress, _events, _counters, state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            own_epoch,
+            5_000,
+            5_000,
+            Some(own_seat),
+        );
+        (ingress, playout, state)
+    }
+
+    fn verdict(state: &PublishedState) -> Option<u8> {
+        seat_from_u8(state.conflict_seat.load(Ordering::Relaxed))
+    }
+
+    fn marker(state: &PublishedState) -> bool {
+        state.peer_conflict.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_conflicting_claim_with_a_lower_peer_key_stores_the_loser_verdict() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        // Peer claims seat 3 with an older (lower) epoch: the local key is the higher one.
+        ingress.step(Instant::now(), Some(&encode_ping(50, 0, false, Some(3))));
+        assert_eq!(
+            verdict(&state),
+            Some(3),
+            "the higher-key loser stores the terminal verdict with the conflicting seat"
+        );
+        assert!(!marker(&state), "the loser never sets the winner marker");
+    }
+
+    #[test]
+    fn a_conflicting_claim_with_a_higher_peer_key_sets_the_winner_marker() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        // Peer claims seat 3 with a newer (higher) epoch: the local key is the lower one.
+        ingress.step(Instant::now(), Some(&encode_ping(2_000, 0, false, Some(3))));
+        assert!(marker(&state), "the lower-key winner marks the peer row");
+        assert_eq!(
+            verdict(&state),
+            None,
+            "the winner never stores a terminal verdict"
+        );
+    }
+
+    #[test]
+    fn an_exact_key_tie_stores_the_loser_verdict() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 2);
+        // Same epoch ms and same port: the keys are exactly equal, so both sides exit.
+        ingress.step(Instant::now(), Some(&encode_ping(1_000, 0, false, Some(2))));
+        assert_eq!(
+            verdict(&state),
+            Some(2),
+            "an exact key tie stores the verdict on both sides"
+        );
+        assert!(!marker(&state));
+    }
+
+    #[test]
+    fn an_ignored_same_epoch_claim_equal_to_the_local_seat_creates_no_conflict() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        let t0 = Instant::now();
+
+        // A first non-conflicting binding leaves both conflict slots clear.
+        ingress.step(t0, Some(&encode_ping(50, 0, false, Some(1))));
+        assert_eq!(ingress.peer_seat, Some(1));
+        assert_eq!(verdict(&state), None);
+        assert!(!marker(&state));
+
+        // A later same-epoch claim equal to the local seat is ignored: it can neither create nor
+        // clear a conflict.
+        ingress.step(t0, Some(&encode_ping(50, 1, false, Some(3))));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(1),
+            "the same-epoch claim never rebinds"
+        );
+        assert_eq!(
+            verdict(&state),
+            None,
+            "an ignored same-epoch claim never creates a verdict"
+        );
+        assert!(!marker(&state));
+    }
+
+    #[test]
+    fn the_winner_marker_clears_when_the_peer_goes_gone() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_ping(2_000, 0, false, Some(3))));
+        assert!(marker(&state));
+
+        ingress.step(t0 + timeout, None);
+        assert!(
+            !marker(&state),
+            "a peer timeout clears the non-terminal winner marker"
+        );
+    }
+
+    #[test]
+    fn a_different_epoch_non_conflicting_rebind_clears_the_winner_marker() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        let t0 = Instant::now();
+
+        ingress.step(t0, Some(&encode_ping(2_000, 0, false, Some(3))));
+        assert!(marker(&state));
+
+        // A different adopted epoch binds a non-conflicting seat: the marker clears.
+        ingress.step(t0, Some(&encode_ping(3_000, 0, false, Some(1))));
+        assert_eq!(ingress.peer_seat, Some(1));
+        assert!(
+            !marker(&state),
+            "a different-epoch non-conflicting binding clears the marker"
+        );
+    }
+
+    #[test]
+    fn an_equal_epoch_recovery_does_not_recreate_a_cleared_winner_marker() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+
+        ingress.step(t0, Some(&encode_ping(2_000, 0, false, Some(3))));
+        assert!(marker(&state));
+
+        // Gone clears the marker.
+        ingress.step(t0 + timeout, None);
+        assert!(!marker(&state));
+
+        // An equal-epoch recovery retains the still-conflicting binding but must NOT re-create the
+        // cleared marker (same-epoch claims are ignored at binding time).
+        ingress.step(t0 + timeout * 2, Some(&encode_ping(2_000, 1, false, None)));
+        assert_eq!(
+            ingress.peer_seat,
+            Some(3),
+            "the conflicting binding survives"
+        );
+        assert!(
+            !marker(&state),
+            "the cleared marker is not recreated on equal-epoch recovery"
+        );
+    }
+
+    #[test]
+    fn a_different_epoch_conflicting_rebind_re_evaluates_the_conflict() {
+        let (mut ingress, _playout, state) = conflict_ingress(1_000, 3);
+        let t0 = Instant::now();
+
+        // A non-conflicting binding leaves the marker clear.
+        ingress.step(t0, Some(&encode_ping(2_000, 0, false, Some(1))));
+        assert!(!marker(&state));
+
+        // A different adopted epoch binds a conflicting claim with a higher key: the binding site
+        // re-evaluates and sets the winner marker.
+        ingress.step(t0, Some(&encode_ping(3_000, 0, false, Some(3))));
+        assert_eq!(ingress.peer_seat, Some(3));
+        assert!(
+            marker(&state),
+            "a different-epoch conflicting rebind re-sets the marker"
+        );
+    }
+
+    #[test]
+    fn seat_conflict_message_names_the_seat_and_the_fix() {
+        assert_eq!(
+            seat_conflict_message(4),
+            "Seat 4 is already claimed by the peer. Choose a different --seat, or omit it to take a default seat."
+        );
     }
 }

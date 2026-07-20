@@ -16,7 +16,7 @@ use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::net::session::Connection;
-use crate::net::thread::{NetworkHandle, PeerEvent};
+use crate::net::thread::{NetworkHandle, PeerEvent, seat_conflict_message};
 use crate::tuning::FPS;
 use crate::ui;
 
@@ -169,6 +169,14 @@ impl App {
             peer_muted: net.peer_muted,
             self_muted: net.handle.muted(),
         })
+    }
+
+    // The terminal seat-conflict verdict is a polled atomic, never carried by the event ring.
+    fn seat_conflict(&self) -> Option<String> {
+        self.network
+            .as_ref()
+            .and_then(|net| net.handle.seat_conflict())
+            .map(seat_conflict_message)
     }
 
     fn error_observable(&self) -> bool {
@@ -467,6 +475,9 @@ pub async fn run(
                     let area = Rect::new(0, 0, size.width, size.height);
                     let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
                     app.frame(bucket_width);
+                    if let Some(message) = app.seat_conflict() {
+                        return Err(anyhow::anyhow!(message));
+                    }
                     let mic_error = app.mic_error();
                     let show_settings = app.show_settings();
                     let latency = app.latency_view();
@@ -520,7 +531,7 @@ mod tests {
     use crate::dsp::{VisualMode, Visualiser};
     use crate::net::protocol::encode_ping;
     use crate::net::session::Connection;
-    use crate::net::thread::{PeerEvent, start, test_handle};
+    use crate::net::thread::{PeerEvent, seat_conflict_message, start, test_handle};
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
@@ -2528,6 +2539,25 @@ mod tests {
         app.frame(WIDTH);
         assert_eq!(net(&app).connection, Connection::Connected);
         assert!(!net(&app).peer_muted);
+    }
+
+    #[test]
+    fn seat_conflict_polls_through_a_saturated_event_ring() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, mut rig) = test_handle(4);
+        app.attach_network(handle);
+
+        // Saturate the event ring so any further edge is dropped on the floor.
+        while rig.events.try_push(PeerEvent::Connected).is_ok() {}
+        // The terminal verdict is a polled atomic, so the exit survives the dropped events.
+        rig.set_seat_conflict(3);
+
+        app.frame(WIDTH);
+        assert_eq!(
+            app.seat_conflict(),
+            Some(seat_conflict_message(3)),
+            "a dropped event must not lose the polled exit verdict"
+        );
     }
 
     fn bind_loopback() -> UdpSocket {
