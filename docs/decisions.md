@@ -46,10 +46,14 @@ Members republish the room key to a public DHT so a stable link resolves to whoe
 
 A centred non-spatial rendering mode on the identical pipeline isolates spatial placement as the only variable and neutralises novelty effects. Deliberate observations during real calls: speaker identification without looking, followability through overlap, measured mouth-to-ear latency, comparative fatigue. Staged path: perceptual test (local) → live LAN sessions → real networks. The audio experiment is never gated on the networking system. Escalate to a formal counterbalanced protocol only if results are promising but ambiguous.
 
-## 12. Audience is concentric
+## 12. Seats are join-order ordinals on fixed hexagon vertices
+
+Seat numbers 0-5 are claimed in join order and bind to fixed vertices via the table [0, 3, 5, 2, 4, 1], so from seat 0's perspective: seat 1 sits opposite (0°), 2 hard left (L60°), 3 forward right (R30°), 4 forward left (L30°), 5 adjacent right (R60°). The relative azimuth any listener hears derives from the vertex difference, so the consistency guarantee of decision 5 (A hears B left ⇒ B hears A right) is a property of the geometry, not a convention, and every distinct pair lands on one of the five measured BRIRs. Each instance announces its claim in every ping (protocol v2's seat byte). Without an explicit --seat, the first pair takes seats 0 and 1 - opposite each other - via a deterministic ordering key (session epoch, port) both ends compute identically: lower key takes seat 0. Collisions are resolved by denial semantics; until the join-flow rung ships a real admission handshake (deny-and-retry, seventh-joiner cap - see TODO.md), the two-peer slice approximates denial with the ordering-key loser exiting and naming the fix.
+
+## 13. Audience is concentric
 
 Me → technically comfortable friends and teammates → maybe wider post-proof. "Remote teams" in general is not a current claim; the operating envelope (terminal app, wired headphones, capability links, tolerance for connection failure) is stated rather than hidden.
 
-## 13. Interface and platform
+## 14. Interface and platform
 
 TUI only - the terminal app is the product. macOS first, Rust, cross-platform aspiration that we don't block on.
