@@ -167,7 +167,7 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
+        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
     );
 }
 
@@ -189,7 +189,7 @@ fn network_flags_conflict_with_input_file_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
+        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
     );
 }
 
@@ -204,7 +204,7 @@ fn headless_without_source_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE]\n"
+        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
     );
 }
 

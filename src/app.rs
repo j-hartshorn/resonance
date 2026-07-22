@@ -16,7 +16,8 @@ use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::net::session::Connection;
-use crate::net::thread::{NetworkHandle, PeerEvent};
+use crate::net::thread::{NetworkHandle, PeerEvent, seat_conflict_message};
+use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
 use crate::ui;
 
@@ -56,6 +57,9 @@ struct Net {
     announced: bool,
     connection: Connection,
     peer_muted: bool,
+    own_seat: Option<u8>,
+    peer_seat: Option<u8>,
+    conflict: bool,
 }
 
 struct App {
@@ -128,6 +132,9 @@ impl App {
             announced: false,
             connection: Connection::Waiting,
             peer_muted: false,
+            own_seat: None,
+            peer_seat: None,
+            conflict: false,
         });
     }
 
@@ -168,7 +175,19 @@ impl App {
             connection: net.connection,
             peer_muted: net.peer_muted,
             self_muted: net.handle.muted(),
+            own_seat: net.own_seat,
+            peer_seat: net.peer_seat,
+            direction: heard_direction(net.own_seat, net.peer_seat),
+            conflict: net.conflict,
         })
+    }
+
+    // The terminal seat-conflict verdict is a polled atomic, never carried by the event ring.
+    fn seat_conflict(&self) -> Option<String> {
+        self.network
+            .as_ref()
+            .and_then(|net| net.handle.seat_conflict())
+            .map(seat_conflict_message)
     }
 
     fn error_observable(&self) -> bool {
@@ -238,12 +257,13 @@ impl App {
                 Outcome::Continue
             }
             KeyCode::Char('s') => {
+                let voice_mix = self
+                    .playback
+                    .as_ref()
+                    .is_some_and(|p| !p.voices().is_empty());
                 if self.view == View::Settings
                     && !self.error_observable()
-                    && self
-                        .playback
-                        .as_ref()
-                        .is_some_and(|p| !p.voices().is_empty())
+                    && (voice_mix || self.network.is_some())
                 {
                     self.render_mode = match self.render_mode {
                         RenderMode::Spatial => RenderMode::Centred,
@@ -315,6 +335,9 @@ impl App {
         }
         net.connection = net.handle.connection();
         net.peer_muted = net.handle.peer_muted();
+        net.own_seat = net.handle.own_seat();
+        net.peer_seat = net.handle.peer_seat();
+        net.conflict = net.handle.peer_conflict();
         net.announced |= net.connection != Connection::Waiting;
     }
 
@@ -429,6 +452,14 @@ fn round_ms(latency: Duration) -> u64 {
     ((latency.as_micros() + 500) / 1000) as u64
 }
 
+// relative_azimuth asserts distinct seats < 6, so only resolved, differing seats reach it.
+fn heard_direction(own: Option<u8>, peer: Option<u8>) -> Option<&'static str> {
+    match (own, peer) {
+        (Some(own), Some(peer)) if own != peer => Some(relative_azimuth(own, peer).label()),
+        _ => None,
+    }
+}
+
 pub async fn run(
     mut terminal: DefaultTerminal,
     capture: Capture,
@@ -467,6 +498,9 @@ pub async fn run(
                     let area = Rect::new(0, 0, size.width, size.height);
                     let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
                     app.frame(bucket_width);
+                    if let Some(message) = app.seat_conflict() {
+                        return Err(anyhow::anyhow!(message));
+                    }
                     let mic_error = app.mic_error();
                     let show_settings = app.show_settings();
                     let latency = app.latency_view();
@@ -511,6 +545,7 @@ pub async fn run(
 mod tests {
     use super::{App, Net, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
+    use crate::audio::brir::Brirs;
     use crate::audio::playback::{
         PlaybackHandle, PlaybackState, RenderMode, Renderer, live_core, test_playback,
         test_playback_with_modes, test_playback_with_voices,
@@ -519,7 +554,7 @@ mod tests {
     use crate::dsp::{VisualMode, Visualiser};
     use crate::net::protocol::encode_ping;
     use crate::net::session::Connection;
-    use crate::net::thread::{PeerEvent, start, test_handle};
+    use crate::net::thread::{PeerEvent, seat_conflict_message, start, test_handle};
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
@@ -1206,6 +1241,64 @@ mod tests {
         let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
         assert!(app.playback.as_ref().unwrap().voices().is_empty());
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_cycles_render_mode_and_requests_on_the_handle() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        // A live core's handle, as a real call carries - not a file-playback rig.
+        let core = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
+        app.attach_playback(core.handle);
+        app.view = View::Settings;
+        assert!(
+            app.playback.as_ref().unwrap().voices().is_empty(),
+            "a call carries a live handle with no voices"
+        );
+
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Centred);
+        assert_eq!(requested_mode(&app), RenderMode::Centred);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Dry);
+        assert_eq!(requested_mode(&app), RenderMode::Dry);
+
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial, "the cycle wraps");
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_is_inert_in_controls() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
+        app.attach_playback(playback);
+        app.view = View::Controls;
+        app.on_key(press(KeyCode::Char('s')));
+        assert_eq!(app.render_mode, RenderMode::Spatial);
+        assert_eq!(requested_mode(&app), RenderMode::Spatial);
+    }
+
+    #[test]
+    fn s_in_a_call_is_inert_under_observable_error() {
+        let error = Arc::new(OnceLock::new());
+        let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error.clone());
+        let (handle, _rig) = test_handle(4);
+        app.attach_network(handle);
+        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
+        app.attach_playback(playback);
+        app.view = View::Settings;
+        error.set("mic died".to_string()).unwrap();
         app.on_key(press(KeyCode::Char('s')));
         assert_eq!(app.render_mode, RenderMode::Spatial);
         assert_eq!(requested_mode(&app), RenderMode::Spatial);
@@ -2529,6 +2622,76 @@ mod tests {
         assert!(!net(&app).peer_muted);
     }
 
+    #[test]
+    fn seat_conflict_polls_through_a_saturated_event_ring() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, mut rig) = test_handle(4);
+        app.attach_network(handle);
+
+        // Saturate the event ring so any further edge is dropped on the floor.
+        while rig.events.try_push(PeerEvent::Connected).is_ok() {}
+        // The terminal verdict is a polled atomic, so the exit survives the dropped events.
+        rig.set_seat_conflict(3);
+
+        app.frame(WIDTH);
+        assert_eq!(
+            app.seat_conflict(),
+            Some(seat_conflict_message(3)),
+            "a dropped event must not lose the polled exit verdict"
+        );
+    }
+
+    #[test]
+    fn drain_network_surfaces_seats_and_conflict() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(2);
+        rig.set_peer_seat(3);
+        rig.set_peer_conflict(true);
+
+        app.frame(WIDTH);
+
+        let view = app.network_view().unwrap();
+        assert_eq!(view.own_seat, Some(2));
+        assert_eq!(view.peer_seat, Some(3));
+        assert!(view.conflict);
+    }
+
+    #[test]
+    fn network_view_computes_the_heard_direction_for_a_resolved_pair() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(0);
+        rig.set_peer_seat(2);
+
+        app.frame(WIDTH);
+
+        assert_eq!(
+            app.network_view().unwrap().direction,
+            Some("L60\u{b0}"),
+            "seat 0 hears seat 2 at L60\u{b0}"
+        );
+    }
+
+    #[test]
+    fn network_view_yields_no_direction_for_equal_seats() {
+        let (_mic, mut app) = mic_rig(WINDOW);
+        let (handle, rig) = test_handle(4);
+        app.attach_network(handle);
+        rig.set_own_seat(1);
+        rig.set_peer_seat(1);
+
+        app.frame(WIDTH);
+
+        assert_eq!(
+            app.network_view().unwrap().direction,
+            None,
+            "equal seats never call relative_azimuth"
+        );
+    }
+
     fn bind_loopback() -> UdpSocket {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
     }
@@ -2540,6 +2703,8 @@ mod tests {
             peer,
             48_000,
             48_000,
+            None,
+            Brirs::prepare(48_000).unwrap(),
             core.playout,
             core.reset,
             core.underruns,
@@ -2581,7 +2746,8 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2589,7 +2755,8 @@ mod tests {
             "the muted peer connects and shows muted"
         );
 
-        peer.send_to(&encode_ping(2_000, 0, false), dest).unwrap();
+        peer.send_to(&encode_ping(2_000, 0, false, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2609,7 +2776,8 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).peer_muted),
             "the muted peer surfaces as peer-muted"
@@ -2621,7 +2789,8 @@ mod tests {
             "the peer goes gone after the liveness timeout"
         );
 
-        peer.send_to(&encode_ping(1_000, 9, false), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 9, false, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).connection
                 == Connection::Connected
@@ -2641,13 +2810,15 @@ mod tests {
         let dest = handle_dest(&app);
         let cap = Duration::from_secs(10);
 
-        peer.send_to(&encode_ping(1_000, 0, true), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| net(a).peer_muted),
             "a flagged ping surfaces as peer-muted"
         );
 
-        peer.send_to(&encode_ping(1_000, 1, false), dest).unwrap();
+        peer.send_to(&encode_ping(1_000, 1, false, None), dest)
+            .unwrap();
         assert!(
             poll_until(&mut app, cap, |a| !net(a).peer_muted
                 && net(a).connection == Connection::Connected),

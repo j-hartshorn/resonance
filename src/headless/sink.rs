@@ -200,12 +200,12 @@ mod tests {
             ..
         } = core();
         let prebuffer = samples_at_rate(crate::tuning::PREBUFFER_MS, SINK_RATE);
-        playout.push_slice(&vec![0.5f32; prebuffer - 1]);
+        playout.push_slice(&vec![[0.5f32; 5]; prebuffer - 1]);
         let out = unique_path("tone");
         let origin = Instant::now();
         let mut sink = Sink::new(renderer, origin, origin, Some(&out.path)).unwrap();
         sink.run_to(origin + Duration::from_millis(50)).unwrap();
-        playout.push_slice(&vec![0.5f32; 4_800]);
+        playout.push_slice(&vec![[0.5f32; 5]; 4_800]);
         sink.run_to(origin + Duration::from_millis(100)).unwrap();
         sink.close().unwrap();
 
@@ -228,7 +228,7 @@ mod tests {
             mut playout,
             ..
         } = core();
-        playout.push_slice(&vec![0.5f32; 4_800]);
+        playout.push_slice(&vec![[0.5f32; 5]; 4_800]);
         let out = unique_path("delay");
         let origin = Instant::now();
         let mut sink = Sink::new(
@@ -277,12 +277,12 @@ mod tests {
             mut playout,
             ..
         } = core();
-        playout.push_slice(&vec![0.5f32; 4_800]);
+        playout.push_slice(&vec![[0.5f32; 5]; 4_800]);
         let origin = Instant::now();
         let mut sink = Sink::new(renderer, origin, origin, output).unwrap();
         sink.run_to(origin + Duration::from_millis(200)).unwrap();
         let frames = sink.frames_written();
-        let refill = playout.push_slice(&vec![0.5f32; PLAYOUT_CAP + 100]);
+        let refill = playout.push_slice(&vec![[0.5f32; 5]; PLAYOUT_CAP + 100]);
         sink.close().unwrap();
         (frames, refill)
     }
@@ -310,7 +310,7 @@ mod tests {
             mut playout,
             ..
         } = core();
-        playout.push_slice(&vec![0.5f32; 4_800]);
+        playout.push_slice(&vec![[0.5f32; 5]; 4_800]);
         let out = unique_path("closed");
         let origin = Instant::now();
         let mut sink = Sink::new(renderer, origin, origin, Some(&out.path)).unwrap();

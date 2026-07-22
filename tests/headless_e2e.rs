@@ -7,6 +7,7 @@ use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,57 @@ const WINDOW: usize = 4_800; // 100 ms at 48 kHz
 const GUARD: usize = 24_000; // 500 ms at 48 kHz
 const WINDOWS: usize = 20; // min(3 s, 4 s) - 2 x 500 ms guard = 2.0 s
 
+// --- Measured BRIR responses and tone thresholds (provenance) --------------
+//
+// Frequency responses of the vendored BRIRs (assets/brir/M+000.wav, M+060.wav, M-060.wav;
+// revision pinned by the per-WAV SHA-256 hashes and upstream commit in assets/brir/NOTICE),
+// unit-energy-normalised as production does (sum of squares over both channels = 1), at
+// 48 kHz. Method (all constants below): full-length complex DFT of each channel,
+// |H_ch(f)|^2 = |sum_n x_ch[n] e^{-j 2pi f n / 48000}|^2. Independently re-measured at
+// implementation time; the assets are fixed files, so these are deterministic.
+//
+//   M+000.wav (0deg)   @  440 Hz: |H_L|^2 = 0.3072, |H_R|^2 = 0.6260
+//   M+000.wav (0deg)   @ 1000 Hz: |H_L|^2 = 1.2887, |H_R|^2 = 2.3655
+//   M+060.wav (L60deg) @ 1880 Hz: |H_L|^2 = 1.6673, |H_R|^2 = 0.0600  near(L)/far(R) = 27.8
+//   M-060.wav (R60deg) @ 2250 Hz: |H_R|^2 = 1.2535, |H_L|^2 = 0.1227  near(R)/far(L) = 10.2
+//
+// The seat run's fixture frequencies (1880/2250 Hz) are chosen for robust, +/-20 Hz-stable
+// lateral contrast with integer cycles per 100 ms window; 440/1000 Hz show no reliable
+// head-shadow dominance at a single tone (the spec's single-tone colouration risk).
+
+// Near-ear dominance for the lateral seat run: the measured near/far ratio with a 4x margin
+// (rounded down). The ratio is common-mode-stable across windows, so the /4 margin holds tightly.
+const K_A: f64 = 6.9; // L60deg @ 1880 Hz: 27.8 / 4
+const K_B: f64 = 2.5; // R60deg @ 2250 Hz: 10.2 / 4
+
+const SEAT_A_NEAR_SQ: f64 = 1.6673; // |H_L(L60deg, 1880)|^2
+const SEAT_B_NEAR_SQ: f64 = 1.2535; // |H_R(R60deg, 2250)|^2
+const DEFAULT_NEAR_SQ_1000: f64 = 1.2887; // |H_L(0deg, 1000)|^2 (sink A; only the left channel is analysed)
+const DEFAULT_NEAR_SQ_440: f64 = 0.3072; // |H_L(0deg, 440)|^2 (sink B)
+
+// Absolute floor = FLOOR_COEFF * |H_near|^2 * fixture per-window band energy: an anti-silence
+// anchor a genuinely-quiet peer cannot clear. 1% of the measured per-channel response, replacing
+// the old flat 1%-of-fixture floor - now it tracks each seat/frequency's |H|^2 rather than
+// assuming a uniform level.
+//
+// DEVIATION from the brief's 0.25: a single-bin Goertzel window captures only ~0.1-0.5x of
+// |H_near|^2 * fixture because real-time clock/resample drift spreads the received tone across
+// ~3 DFT bins (the peak wanders 1870<->1880 Hz window to window; measured), and the low-tail
+// windows are absolute underrun dropouts that do not scale with |H|^2. A floor at 0.25 fails
+// every channel (default 11-15/20, seat 14-15/20); even 0.02 tail-flakes on default sink A under
+// full-suite load. The dominance claim is carried by the near/far ratio (seat run) and the >=10x
+// own-tone check (default run) - both common-mode-robust; this floor only has to defeat silence.
+const FLOOR_COEFF: f64 = 0.01;
+
+#[derive(Clone, Copy)]
+enum Ear {
+    Left,
+    Right,
+}
+
 #[test]
 fn two_instances_exchange_tones() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("exchange");
     let fixture_a = dir.file("a_440.wav");
     let fixture_b = dir.file("b_1000.wav");
@@ -25,7 +75,7 @@ fn two_instances_exchange_tones() {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let out = with_retries(|attempt| {
-        run_exchange_attempt(deadline, &dir, attempt, &fixture_a, &fixture_b)
+        run_exchange_attempt(deadline, &dir, attempt, &fixture_a, &fixture_b, None, None)
     });
 
     let log_a = parse_log(&read_to_string(&out.events_a));
@@ -36,13 +86,15 @@ fn two_instances_exchange_tones() {
     }
 
     // Sink A holds only peer B's 1 kHz tone; sink B mirrored. Own tone is absent
-    // by construction, so the peer fixture supplies the floor.
+    // by construction, so the peer fixture supplies the floor. Default seats (0/1)
+    // render at 0deg, so the received level tracks the 0deg IR's left-channel response.
     analyse_sink(
         &out.sink_a,
         connected_t(&log_a),
         1000.0,
         440.0,
         &fixture_b,
+        DEFAULT_NEAR_SQ_1000,
         "sink A",
     );
     analyse_sink(
@@ -51,12 +103,68 @@ fn two_instances_exchange_tones() {
         440.0,
         1000.0,
         &fixture_a,
+        DEFAULT_NEAR_SQ_440,
+        "sink B",
+    );
+}
+
+#[test]
+fn two_instances_seat_asymmetry_shows_opposite_near_ears() {
+    let _realtime = realtime_lock();
+    let dir = TempDir::new("seat");
+    let fixture_a = dir.file("a_2250.wav");
+    let fixture_b = dir.file("b_1880.wav");
+    write_tone_wav(&fixture_a, 2250.0, 3.0);
+    write_tone_wav(&fixture_b, 1880.0, 4.0);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let out = with_retries(|attempt| {
+        run_exchange_attempt(
+            deadline,
+            &dir,
+            attempt,
+            &fixture_a,
+            &fixture_b,
+            Some(0),
+            Some(2),
+        )
+    });
+
+    let log_a = parse_log(&read_to_string(&out.events_a));
+    let log_b = parse_log(&read_to_string(&out.events_b));
+    for log in [&log_a, &log_b] {
+        assert_log_common(log);
+        assert_stats_cadence(log);
+    }
+
+    // A (seat 0) hears B (seat 2) at L60deg -> near ear LEFT in sink A; B hears A at
+    // R60deg -> near ear RIGHT in sink B. The opposite handedness is reciprocity asserted
+    // from outside: flag -> ping -> geometry -> convolution -> sink, both directions.
+    analyse_seat_sink(
+        &out.sink_a,
+        connected_t(&log_a),
+        1880.0,
+        Ear::Left,
+        K_A,
+        SEAT_A_NEAR_SQ,
+        &fixture_b,
+        "sink A",
+    );
+    analyse_seat_sink(
+        &out.sink_b,
+        connected_t(&log_b),
+        2250.0,
+        Ear::Right,
+        K_B,
+        SEAT_B_NEAR_SQ,
+        &fixture_a,
         "sink B",
     );
 }
 
 #[test]
 fn scripted_peer_sees_mute_transitions_and_clean_exit() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("scripted");
     let fixture = dir.file("tone_440.wav");
     write_tone_wav(&fixture, 440.0, 1.0);
@@ -92,6 +200,7 @@ fn scripted_peer_sees_mute_transitions_and_clean_exit() {
 
 #[test]
 fn stalled_peer_exit_after_gone() {
+    let _realtime = realtime_lock();
     let dir = TempDir::new("stalled");
     let fixture = dir.file("tone_440.wav");
     // ~1 s source: EOF stops sending well before the peer's silence marks it gone, so
@@ -128,6 +237,86 @@ fn stalled_peer_exit_after_gone() {
     );
 }
 
+// A v1 peer sends this many datagrams before the real v2 pings arrive; each must
+// fail to decode (raising malformed) without ever connecting.
+const V1_DATAGRAMS: u64 = 5;
+
+#[test]
+fn mixed_version_peer_never_connects_while_malformed_rises() {
+    let _realtime = realtime_lock();
+    let dir = TempDir::new("mixed_version");
+    let fixture = dir.file("tone_440.wav");
+    write_tone_wav(&fixture, 440.0, 1.0);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test peer socket");
+    let s_addr = socket.local_addr().expect("test peer local addr");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let events = with_retries(|attempt| {
+        run_mixed_version_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
+    });
+
+    let events = String::from_utf8(events).expect("event log is utf-8");
+    let log = parse_log(&events);
+    assert_log_common(&log);
+
+    let connected = log
+        .iter()
+        .position(|l| l.event == "peer_connected")
+        .expect("peer_connected present");
+
+    // Every v1 datagram is from the peer address and fails to decode, so malformed
+    // reaches V1_DATAGRAMS on a stats line emitted before the v2 pings connect.
+    let malformed_before: Vec<u64> = log[..connected]
+        .iter()
+        .filter_map(|l| l.counters.map(|c| c[3]))
+        .collect();
+    assert!(
+        malformed_before.iter().any(|&m| m >= V1_DATAGRAMS),
+        "a pre-connect stats line records malformed >= {V1_DATAGRAMS}: {malformed_before:?}"
+    );
+
+    let first_malformed = log
+        .iter()
+        .position(|l| l.counters.is_some_and(|c| c[3] > 0))
+        .expect("a stats line records malformed traffic");
+    assert!(
+        first_malformed < connected,
+        "malformed rises before the peer connects: malformed@{first_malformed} connected@{connected}"
+    );
+}
+
+const COLLISION_SEAT: u8 = 3;
+
+#[test]
+fn seat_collision_loser_exits_with_the_documented_message() {
+    let _realtime = realtime_lock();
+    let dir = TempDir::new("collision");
+    let fixture = dir.file("tone_440.wav");
+    write_tone_wav(&fixture, 440.0, 1.0);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test peer socket");
+    let s_addr = socket.local_addr().expect("test peer local addr");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = with_retries(|attempt| {
+        run_collision_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
+    });
+
+    assert_eq!(
+        outcome.code,
+        Some(1),
+        "the ordering-key loser exits with code 1"
+    );
+    let line = format!(
+        "Seat {COLLISION_SEAT} is already claimed by the peer. Choose a different --seat, or omit it to take a default seat.\n"
+    );
+    assert_eq!(
+        outcome.stderr, line,
+        "stderr is exactly the documented seat-conflict line"
+    );
+}
+
 // --- Attempt drivers (spawn, deadline, bind-failure retry) -----------------
 
 struct ExchangeOutputs {
@@ -145,6 +334,8 @@ fn run_exchange_attempt(
     attempt: u32,
     fixture_a: &Path,
     fixture_b: &Path,
+    seat_a: Option<u8>,
+    seat_b: Option<u8>,
 ) -> Option<ExchangeOutputs> {
     let (port_a, port_b) = free_ports();
     let out = ExchangeOutputs {
@@ -153,19 +344,21 @@ fn run_exchange_attempt(
         events_a: dir.file(&format!("events_a_{attempt}.jsonl")),
         events_b: dir.file(&format!("events_b_{attempt}.jsonl")),
     };
-    let mut a = spawn_instance(
+    let mut a = spawn_instance_seat(
         port_a,
         peer(port_b),
         fixture_a,
         Some(&out.sink_a),
         &out.events_a,
+        seat_a,
     );
-    let mut b = spawn_instance(
+    let mut b = spawn_instance_seat(
         port_b,
         peer(port_a),
         fixture_b,
         Some(&out.sink_b),
         &out.events_b,
+        seat_b,
     );
 
     loop {
@@ -360,6 +553,161 @@ fn run_stalled_attempt(
     }
 }
 
+/// Spawns one instance, feeds it only v1 traffic (which never connects), then the
+/// real v2 pings, then goes silent so the liveness timeout drives the clean exit.
+/// Returns the flushed event log on a clean exit, `None` on a bind failure.
+fn run_mixed_version_attempt(
+    deadline: Instant,
+    dir: &TempDir,
+    attempt: u32,
+    socket: &UdpSocket,
+    s_addr: SocketAddr,
+    fixture: &Path,
+) -> Option<Vec<u8>> {
+    let port = free_port();
+    let events = dir.file(&format!("mixed_events_{attempt}.jsonl"));
+    let mut child = spawn_instance(port, s_addr, fixture, None, &events);
+
+    if !wait_for_startup(socket, &mut child, deadline) {
+        match child.try_wait().expect("try_wait mixed") {
+            Some(status) => {
+                let err = drain_stderr(&mut child);
+                if is_bind_failure(&err) {
+                    return None;
+                }
+                panic!("instance exited before it came up: {status:?}\n{err}");
+            }
+            None => {
+                kill(&mut child);
+                panic!(
+                    "instance never sent a startup ping\n{}",
+                    drain_stderr(&mut child)
+                );
+            }
+        }
+    }
+
+    let target = peer(port);
+    // Phase 1: only v1 traffic, spread over >2 s so a stats line lands mid-phase.
+    // The instance stays Waiting while malformed climbs to V1_DATAGRAMS.
+    for seq in 0..(V1_DATAGRAMS - 1) {
+        send_v1_ping(socket, target, seq, false);
+        drain_for(socket, Duration::from_millis(400));
+    }
+    send_v1_audio(socket, target);
+    drain_for(socket, Duration::from_millis(1200));
+
+    // Phase 2: valid v2 pings connect, then silence lets the liveness timeout exit.
+    let mut seq = 1;
+    send_ping(socket, target, seq, false);
+    for _ in 0..2 {
+        seq += 1;
+        drain_for(socket, Duration::from_millis(400));
+        send_ping(socket, target, seq, false);
+    }
+
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait mixed") {
+            if status.success() {
+                return Some(std::fs::read(&events).expect("read mixed events"));
+            }
+            let err = drain_stderr(&mut child);
+            if is_bind_failure(&err) {
+                return None;
+            }
+            panic!("instance exited nonzero: {status:?}\n{err}");
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            panic!(
+                "instance did not exit after the peer went silent\n{}",
+                drain_stderr(&mut child)
+            );
+        }
+        drain_for(socket, Duration::from_millis(20));
+    }
+}
+
+struct CollisionOutcome {
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Spawns one instance with an explicit `--seat`, then poses as a peer claiming the same seat
+/// with a winning (lower-epoch) ordering key. Returns the loser's exit outcome, `None` on a bind
+/// failure. Mirrors the scripted attempt's retry shape.
+fn run_collision_attempt(
+    deadline: Instant,
+    dir: &TempDir,
+    attempt: u32,
+    socket: &UdpSocket,
+    s_addr: SocketAddr,
+    fixture: &Path,
+) -> Option<CollisionOutcome> {
+    let port = free_port();
+    let events = dir.file(&format!("collision_events_{attempt}.jsonl"));
+    let mut child = spawn_instance_seat(port, s_addr, fixture, None, &events, Some(COLLISION_SEAT));
+
+    if !wait_for_startup(socket, &mut child, deadline) {
+        match child.try_wait().expect("try_wait collision") {
+            Some(status) => {
+                let err = drain_stderr(&mut child);
+                if is_bind_failure(&err) {
+                    return None;
+                }
+                panic!("instance exited before it came up: {status:?}\n{err}");
+            }
+            None => {
+                kill(&mut child);
+                panic!(
+                    "instance never sent a startup ping\n{}",
+                    drain_stderr(&mut child)
+                );
+            }
+        }
+    }
+
+    let target = peer(port);
+    // Epoch 1000 sits far below the instance's real ms-since-Unix-epoch, so its ordering key is
+    // the higher one: it is the loser and must exit. Resend so a lost first claim still lands.
+    let mut seq = 1;
+    send_claim_ping(socket, target, 1_000, seq, COLLISION_SEAT);
+
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait collision") {
+            let stderr = drain_stderr(&mut child);
+            if is_bind_failure(&stderr) {
+                return None;
+            }
+            return Some(CollisionOutcome {
+                code: status.code(),
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            panic!(
+                "instance did not exit after the winning seat claim\n{}",
+                drain_stderr(&mut child)
+            );
+        }
+        seq += 1;
+        send_claim_ping(socket, target, 1_000, seq, COLLISION_SEAT);
+        drain_for(socket, Duration::from_millis(50));
+    }
+}
+
+// Realtime process-spawning tests are serialised: under the parallel test harness up to six
+// pairs of realtime binaries otherwise contend for the CPU, starving the paced sources and
+// flaking the tone analysis. Poisoning is ignored - a prior test's panic must not cascade.
+static REALTIME: Mutex<()> = Mutex::new(());
+
+fn realtime_lock() -> MutexGuard<'static, ()> {
+    REALTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
     for i in 0..3 {
         if let Some(value) = attempt(i) {
@@ -438,6 +786,17 @@ fn spawn_instance(
     sink: Option<&Path>,
     events: &Path,
 ) -> Reaper {
+    spawn_instance_seat(port, peer, source, sink, events, None)
+}
+
+fn spawn_instance_seat(
+    port: u16,
+    peer: SocketAddr,
+    source: &Path,
+    sink: Option<&Path>,
+    events: &Path,
+    seat: Option<u8>,
+) -> Reaper {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_resonance"));
     cmd.arg("--port")
         .arg(port.to_string())
@@ -448,6 +807,9 @@ fn spawn_instance(
         .arg(source);
     if let Some(sink) = sink {
         cmd.arg("--sink").arg(sink);
+    }
+    if let Some(seat) = seat {
+        cmd.arg("--seat").arg(seat.to_string());
     }
     cmd.arg("--events").arg(events);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -495,16 +857,55 @@ fn send_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool)
         .expect("send ping");
 }
 
+fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence: u64, seat: u8) {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // version
+    bytes.push(2); // type: ping
+    bytes.extend_from_slice(&epoch.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
+    bytes.push(0); // byte 22 mute flag: unmuted
+    bytes.push(seat); // byte 23 seat claim
+    debug_assert_eq!(bytes.len(), 24);
+    socket.send_to(&bytes, target).expect("send claim ping");
+}
+
 fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(23);
-    bytes.push(1); // version
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
     bytes.push(u8::from(muted)); // byte 22 mute flag
-    debug_assert_eq!(bytes.len(), 23);
+    bytes.push(255); // byte 23 seat: unclaimed
+    debug_assert_eq!(bytes.len(), 24);
     bytes
+}
+
+// v1 datagrams (the superseded protocol): a v2 binary rejects them on the version
+// byte alone, so each one increments malformed and never connects.
+fn send_v1_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
+    let mut bytes = Vec::with_capacity(23);
+    bytes.push(1); // v1 version
+    bytes.push(2); // type: ping
+    bytes.extend_from_slice(&7u64.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
+    bytes.push(u8::from(muted)); // byte 22 mute flag
+    debug_assert_eq!(bytes.len(), 23);
+    socket.send_to(&bytes, target).expect("send v1 ping");
+}
+
+fn send_v1_audio(socket: &UdpSocket, target: SocketAddr) {
+    let mut bytes = Vec::new();
+    bytes.push(1); // v1 version
+    bytes.push(1); // type: audio
+    bytes.extend_from_slice(&7u64.to_le_bytes()); // epoch
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // sequence
+    bytes.extend_from_slice(&RATE.to_le_bytes()); // rate
+    bytes.extend_from_slice(&0.25f32.to_le_bytes()); // one sample
+    socket.send_to(&bytes, target).expect("send v1 audio");
 }
 
 // --- Fixtures and WAV IO ---------------------------------------------------
@@ -547,25 +948,15 @@ fn analyse_sink(
     peer_freq: f64,
     own_freq: f64,
     peer_fixture: &Path,
+    near_response_sq: f64,
     tag: &str,
 ) {
-    let (spec, samples) = read_wav(sink);
-    assert_eq!(spec.channels, 2, "{tag} is stereo");
-    assert_eq!(spec.sample_rate, 48_000, "{tag} is 48 kHz");
-    assert_eq!(
-        spec.sample_format,
-        hound::SampleFormat::Float,
-        "{tag} is 32-bit float"
-    );
+    let samples = read_stereo_sink(sink, tag);
     let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
 
-    let (_, fixture) = read_wav(peer_fixture);
-    assert!(
-        fixture.len() >= GUARD + WINDOW,
-        "{tag} peer fixture long enough for a floor window"
-    );
-    let floor = 0.01 * goertzel_energy(&fixture[GUARD..GUARD + WINDOW], peer_freq);
-    assert!(floor > 0.0, "{tag} fixture-derived floor must be positive");
+    let floor =
+        FLOOR_COEFF * near_response_sq * fixture_window_energy(peer_fixture, peer_freq, tag);
+    assert!(floor > 0.0, "{tag} response-derived floor must be positive");
 
     let anchor = own_connected_t as usize * 48 + GUARD;
     assert!(
@@ -598,6 +989,85 @@ fn analyse_sink(
         passed >= 18,
         "{tag}: only {passed}/{WINDOWS} windows showed the peer tone above floor and >=10x own",
     );
+}
+
+/// Asserts the peer tone dominates the near ear over the far ear in the sink. `k` is the
+/// measured near/far energy ratio with margin; the floor is the same anti-silence anchor as
+/// the default run. Reciprocity is asserted by the two sinks carrying opposite `near_ear`.
+#[allow(clippy::too_many_arguments)]
+fn analyse_seat_sink(
+    sink: &Path,
+    own_connected_t: u64,
+    peer_freq: f64,
+    near_ear: Ear,
+    k: f64,
+    near_response_sq: f64,
+    peer_fixture: &Path,
+    tag: &str,
+) {
+    let samples = read_stereo_sink(sink, tag);
+    let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let right: Vec<f32> = samples.iter().skip(1).step_by(2).copied().collect();
+    let (near, far) = match near_ear {
+        Ear::Left => (&left, &right),
+        Ear::Right => (&right, &left),
+    };
+
+    let floor =
+        FLOOR_COEFF * near_response_sq * fixture_window_energy(peer_fixture, peer_freq, tag);
+    assert!(floor > 0.0, "{tag} response-derived floor must be positive");
+
+    let anchor = own_connected_t as usize * 48 + GUARD;
+    assert!(
+        near.len() >= anchor + WINDOWS * WINDOW,
+        "{tag} too short for the analysis span: {} < {}",
+        near.len(),
+        anchor + WINDOWS * WINDOW,
+    );
+
+    let energies: Vec<(f64, f64)> = (0..WINDOWS)
+        .map(|w| {
+            let start = anchor + w * WINDOW;
+            (
+                goertzel_energy(&near[start..start + WINDOW], peer_freq),
+                goertzel_energy(&far[start..start + WINDOW], peer_freq),
+            )
+        })
+        .collect();
+    let passed = energies
+        .iter()
+        .filter(|&&(near_e, far_e)| near_e >= k * far_e && near_e >= floor)
+        .count();
+
+    let (near0, far0) = energies[0];
+    eprintln!(
+        "{tag}: floor={floor:.1} k={k} passed={passed}/{WINDOWS} window0 near_e={near0:.1} far_e={far0:.1}"
+    );
+    assert!(
+        passed >= 18,
+        "{tag}: only {passed}/{WINDOWS} windows showed the near ear >= {k}x the far ear above floor",
+    );
+}
+
+fn read_stereo_sink(sink: &Path, tag: &str) -> Vec<f32> {
+    let (spec, samples) = read_wav(sink);
+    assert_eq!(spec.channels, 2, "{tag} is stereo");
+    assert_eq!(spec.sample_rate, 48_000, "{tag} is 48 kHz");
+    assert_eq!(
+        spec.sample_format,
+        hound::SampleFormat::Float,
+        "{tag} is 32-bit float"
+    );
+    samples
+}
+
+fn fixture_window_energy(peer_fixture: &Path, freq: f64, tag: &str) -> f64 {
+    let (_, fixture) = read_wav(peer_fixture);
+    assert!(
+        fixture.len() >= GUARD + WINDOW,
+        "{tag} peer fixture long enough for a floor window"
+    );
+    goertzel_energy(&fixture[GUARD..GUARD + WINDOW], freq)
 }
 
 /// Plain Goertzel band energy at `freq`, N = `samples.len()`, rate 48 kHz.

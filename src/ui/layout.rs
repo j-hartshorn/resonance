@@ -37,6 +37,10 @@ pub struct NetworkView<'a> {
     pub connection: Connection,
     pub peer_muted: bool,
     pub self_muted: bool,
+    pub own_seat: Option<u8>,
+    pub peer_seat: Option<u8>,
+    pub direction: Option<&'static str>,
+    pub conflict: bool,
 }
 
 pub struct Panels {
@@ -147,7 +151,10 @@ pub fn render(
         p.participants,
     );
     if show_settings {
-        frame.render_widget(Settings::new(device, mode, playback, aec), p.right);
+        frame.render_widget(
+            Settings::new(device, mode, playback, aec, network.is_some()),
+            p.right,
+        );
     } else {
         frame.render_widget(
             Controls::new(playback.map(|v| v.state), network.map(|v| v.self_muted)),
@@ -265,6 +272,21 @@ mod tests {
         peer_muted: bool,
         self_muted: bool,
     ) -> Terminal<TestBackend> {
+        draw_network_view(
+            width, height, announced, connection, peer_muted, self_muted, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_network_view(
+        width: u16,
+        height: u16,
+        announced: bool,
+        connection: Connection,
+        peer_muted: bool,
+        self_muted: bool,
+        show_settings: bool,
+    ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
@@ -286,8 +308,63 @@ mod tests {
             connection,
             peer_muted,
             self_muted,
+            own_seat: None,
+            peer_seat: None,
+            direction: None,
+            conflict: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    &levels,
+                    VisualMode::Spectrum,
+                    "Test Microphone",
+                    false,
+                    show_settings,
+                    Some(view),
+                    Some(network),
+                    latency,
+                    false,
+                )
+            })
+            .unwrap();
+        terminal
+    }
+
+    fn draw_network_seats(
+        own_seat: Option<u8>,
+        peer_seat: Option<u8>,
+        direction: Option<&'static str>,
+    ) -> Terminal<TestBackend> {
+        let levels = input_levels();
+        let output = output_levels();
+        let latency = LatencyView {
+            input: Some(8),
+            output: Some(12),
+        };
+        let view = PlaybackView {
+            state: PlaybackState::Ready,
+            output_device: "Test Speakers",
+            file_name: "",
+            output_levels: &output,
+            voices: &[],
+            mode: RenderMode::Spatial,
+            seat_labels: &[],
+        };
+        let network = NetworkView {
+            peer: "127.0.0.1:7002",
+            announced: true,
+            connection: Connection::Connected,
+            peer_muted: false,
+            self_muted: false,
+            own_seat,
+            peer_seat,
+            direction,
+            conflict: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
         terminal
             .draw(|frame| {
                 render(
@@ -675,10 +752,22 @@ mod tests {
     }
 
     #[test]
+    fn wide_network_settings_layout() {
+        insta::assert_snapshot!(
+            draw_network_view(150, 30, true, Connection::Connected, false, false, true).backend()
+        );
+    }
+
+    #[test]
     fn wide_network_gone_layout() {
         insta::assert_snapshot!(
             draw_with_network(150, 30, true, Connection::Gone, false, false).backend()
         );
+    }
+
+    #[test]
+    fn wide_network_seats_layout() {
+        insta::assert_snapshot!(draw_network_seats(Some(0), Some(2), Some("L60\u{b0}")).backend());
     }
 
     #[test]
