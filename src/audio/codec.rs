@@ -1,12 +1,13 @@
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use opus_rs::{Application, OpusDecoder, OpusEncoder};
+use opusic_c::{
+    Application, Bitrate, Channels, Decoder as OpusDecoder, Encoder as OpusEncoder, ErrorCode,
+    SampleRate,
+};
 
 use crate::tuning::{OPUS_BITRATE_BPS, OPUS_COMPLEXITY};
 
-const SAMPLE_RATE: i32 = 48_000;
-const CHANNELS: usize = 1;
+const SAMPLE_RATE_HZ: usize = 48_000;
 const ENCODE_FRAME_SAMPLES: usize = 480;
 const MAX_PACKET_BYTES: usize = 1_500;
 const MAX_PACKET_SAMPLES: usize = 5_760;
@@ -15,7 +16,7 @@ const MAX_PACKET_SAMPLES: usize = 5_760;
 pub enum CodecError {
     InvalidFrameLength { expected: usize, actual: usize },
     InvalidPacket,
-    Opus(&'static str),
+    Opus(ErrorCode),
 }
 
 impl fmt::Display for CodecError {
@@ -25,7 +26,7 @@ impl fmt::Display for CodecError {
                 write!(formatter, "expected {expected} samples, got {actual}")
             }
             CodecError::InvalidPacket => formatter.write_str("invalid Opus packet"),
-            CodecError::Opus(message) => formatter.write_str(message),
+            CodecError::Opus(error) => formatter.write_str(error.message()),
         }
     }
 }
@@ -60,7 +61,7 @@ impl Encoder {
         }
         let len = self
             .opus
-            .encode(frame, ENCODE_FRAME_SAMPLES, &mut self.output)
+            .encode_float_to_slice(frame, &mut self.output)
             .map_err(CodecError::Opus)?;
         Ok(&self.output[..len])
     }
@@ -86,71 +87,38 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<&[f32], CodecError> {
-        let samples = packet_samples(packet)?;
-        // opus-rs can panic while decoding malformed entropy payloads.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.opus
-                .decode(packet, samples, &mut self.output[..samples])
-        }));
-        match result {
-            Ok(Ok(_)) => Ok(&self.output[..samples]),
-            Ok(Err(message)) => Err(CodecError::Opus(message)),
-            Err(_) => {
-                self.opus = new_decoder()?;
-                Err(CodecError::InvalidPacket)
-            }
+        if packet.is_empty() {
+            return Err(CodecError::InvalidPacket);
         }
+        let len = self
+            .opus
+            .decode_float_to_slice(packet, &mut self.output, false)
+            .map_err(|error| match error {
+                ErrorCode::BufferTooSmall | ErrorCode::InvalidPacket => CodecError::InvalidPacket,
+                error => CodecError::Opus(error),
+            })?;
+        Ok(&self.output[..len])
     }
 
     pub fn reset(&mut self) -> Result<(), CodecError> {
-        self.opus = new_decoder()?;
-        self.output.fill(0.0);
-        Ok(())
+        self.opus.reset().map_err(CodecError::Opus)
     }
 }
 
 fn new_encoder() -> Result<OpusEncoder, CodecError> {
-    let mut encoder =
-        OpusEncoder::new(SAMPLE_RATE, CHANNELS, Application::Voip).map_err(CodecError::Opus)?;
-    encoder.bitrate_bps = OPUS_BITRATE_BPS;
-    encoder.complexity = OPUS_COMPLEXITY;
+    let mut encoder = OpusEncoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
+        .map_err(CodecError::Opus)?;
+    encoder
+        .set_bitrate(Bitrate::Value(OPUS_BITRATE_BPS))
+        .map_err(CodecError::Opus)?;
+    encoder
+        .set_complexity(OPUS_COMPLEXITY)
+        .map_err(CodecError::Opus)?;
     Ok(encoder)
 }
 
 fn new_decoder() -> Result<OpusDecoder, CodecError> {
-    OpusDecoder::new(SAMPLE_RATE, CHANNELS).map_err(CodecError::Opus)
-}
-
-fn packet_samples(packet: &[u8]) -> Result<usize, CodecError> {
-    let toc = *packet.first().ok_or(CodecError::InvalidPacket)?;
-    if (toc >> 2) & 1 != 0 {
-        return Err(CodecError::InvalidPacket);
-    }
-
-    let config = toc >> 3;
-    let frame_samples = match config {
-        0..=11 => [480, 960, 1_920, 2_880][usize::from(config & 0x3)],
-        12..=15 => [480, 960][usize::from(config & 0x1)],
-        16..=31 => [120, 240, 480, 960][usize::from(config & 0x3)],
-        _ => unreachable!(),
-    };
-    let frame_count = match toc & 0x3 {
-        0 => 1,
-        1 | 2 => 2,
-        3 => {
-            let count = usize::from(*packet.get(1).ok_or(CodecError::InvalidPacket)? & 0x3f);
-            if !(1..=48).contains(&count) {
-                return Err(CodecError::InvalidPacket);
-            }
-            count
-        }
-        _ => unreachable!(),
-    };
-    let samples = frame_count * frame_samples;
-    if samples > MAX_PACKET_SAMPLES {
-        return Err(CodecError::InvalidPacket);
-    }
-    Ok(samples)
+    OpusDecoder::new(Channels::Mono, SampleRate::Hz48000).map_err(CodecError::Opus)
 }
 
 #[cfg(test)]
@@ -159,7 +127,7 @@ mod tests {
     use std::f32::consts::TAU;
 
     fn speech_mix_sample(index: usize) -> f32 {
-        let time = index as f32 / SAMPLE_RATE as f32;
+        let time = index as f32 / SAMPLE_RATE_HZ as f32;
         0.12 * (TAU * 220.0 * time).sin()
             + 0.10 * (TAU * 440.0 * time).sin()
             + 0.08 * (TAU * 1_000.0 * time).sin()
@@ -213,9 +181,9 @@ mod tests {
         let max = *packet_sizes.iter().max().unwrap();
         let steady = &packet_sizes[10..];
         let average = steady.iter().sum::<usize>() as f32 / steady.len() as f32;
-        assert!(max <= 300, "largest packet was {max} bytes");
+        assert!(max <= 110, "largest packet was {max} bytes");
         assert!(
-            (40.0..=80.0).contains(&average),
+            (40.0..=65.0).contains(&average),
             "average packet was {average} bytes"
         );
     }
@@ -230,7 +198,7 @@ mod tests {
                     .total_cmp(&correlation(&input, &decoded, warm_up, right))
             })
             .unwrap();
-        assert!(lag.abs_diff(322) <= 48, "group delay was {lag} samples");
+        assert!(lag.abs_diff(309) <= 48, "group delay was {lag} samples");
     }
 
     fn correlation(input: &[f32], output: &[f32], start: usize, lag: usize) -> f32 {
@@ -253,17 +221,65 @@ mod tests {
         let frame = speech_mix(0, 960);
         let mut opus = new_encoder().unwrap();
         let mut packet = [0; MAX_PACKET_BYTES];
-        let packet_len = opus.encode(&frame, 960, &mut packet).unwrap();
+        let packet_len = opus.encode_float_to_slice(&frame, &mut packet).unwrap();
 
         let mut decoder = Decoder::new().unwrap();
         let decoded = decoder.decode(&packet[..packet_len]).unwrap().to_vec();
 
         let mut reference = [0.0f32; 960];
-        new_decoder()
+        let reference_len = new_decoder()
             .unwrap()
-            .decode(&packet[..packet_len], 960, &mut reference)
+            .decode_float_to_slice(&packet[..packet_len], &mut reference, false)
             .unwrap();
+        assert_eq!(reference_len, 960);
         assert_eq!(decoded, reference);
+    }
+
+    #[test]
+    fn decoder_downmixes_stereo_packets() {
+        let mut opus =
+            OpusEncoder::new(Channels::Stereo, SampleRate::Hz48000, Application::Voip).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let mut packet = [0; MAX_PACKET_BYTES];
+        let mut decoded = Vec::new();
+        for frame_index in 0..20 {
+            let interleaved: Vec<f32> = (0..ENCODE_FRAME_SAMPLES)
+                .map(|n| frame_index * ENCODE_FRAME_SAMPLES + n)
+                .flat_map(|index| {
+                    let time = index as f32 / SAMPLE_RATE_HZ as f32;
+                    [
+                        0.3 * (TAU * 440.0 * time).sin(),
+                        0.3 * (TAU * 1_000.0 * time).sin(),
+                    ]
+                })
+                .collect();
+            let len = opus
+                .encode_float_to_slice(&interleaved, &mut packet)
+                .unwrap();
+            decoded.extend_from_slice(decoder.decode(&packet[..len]).unwrap());
+        }
+
+        assert_eq!(decoded.len(), 20 * ENCODE_FRAME_SAMPLES);
+        let tail = &decoded[10 * ENCODE_FRAME_SAMPLES..];
+        let total_energy = tail.iter().map(|sample| sample * sample).sum::<f32>();
+        let rms = (total_energy / tail.len() as f32).sqrt();
+        assert!(rms > 0.05, "downmix too quiet: rms {rms}");
+        let full_scale = total_energy * tail.len() as f32 / 2.0;
+        let left = tone_power(tail, 440.0) / full_scale;
+        let right = tone_power(tail, 1_000.0) / full_scale;
+        assert!(left > 0.2, "left tone missing: fraction {left}");
+        assert!(right > 0.2, "right tone missing: fraction {right}");
+    }
+
+    fn tone_power(samples: &[f32], freq: f32) -> f32 {
+        let mut sin_sum = 0.0f32;
+        let mut cos_sum = 0.0f32;
+        for (index, sample) in samples.iter().enumerate() {
+            let phase = TAU * freq * index as f32 / SAMPLE_RATE_HZ as f32;
+            sin_sum += sample * phase.sin();
+            cos_sum += sample * phase.cos();
+        }
+        sin_sum * sin_sum + cos_sum * cos_sum
     }
 
     #[test]
@@ -309,92 +325,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_packet_frame_count_codes() {
-        assert_eq!(packet_samples(&[0]), Ok(480));
-        assert_eq!(packet_samples(&[1]), Ok(960));
-        assert_eq!(packet_samples(&[2]), Ok(960));
-        assert_eq!(packet_samples(&[3, 3]), Ok(1_440));
-    }
-
-    #[test]
-    fn parses_frame_durations_for_all_32_configs() {
-        #[rustfmt::skip]
-        let expected = [
-            480, 960, 1_920, 2_880,
-            480, 960, 1_920, 2_880,
-            480, 960, 1_920, 2_880,
-            480, 960,
-            480, 960,
-            120, 240, 480, 960,
-            120, 240, 480, 960,
-            120, 240, 480, 960,
-            120, 240, 480, 960,
-        ];
-        for (config, samples) in expected.into_iter().enumerate() {
-            assert_eq!(
-                packet_samples(&[(config as u8) << 3]),
-                Ok(samples),
-                "config {config}"
-            );
-        }
-    }
-
-    #[test]
-    fn accepts_code_three_frame_count_bounds() {
-        assert_eq!(packet_samples(&[0b0000_0011, 1]), Ok(480));
-        let celt_2_5_ms_code_three = (16 << 3) | 3;
-        assert_eq!(packet_samples(&[celt_2_5_ms_code_three, 48]), Ok(5_760));
-    }
-
-    #[test]
-    fn rejects_empty_packet() {
-        assert_eq!(packet_samples(&[]), Err(CodecError::InvalidPacket));
-    }
-
-    #[test]
-    fn rejects_stereo_packet() {
+    fn corrupt_payload_is_an_invalid_packet() {
+        // A code-1 TOC demands an even payload split; one trailing byte cannot satisfy it.
         assert_eq!(
-            packet_samples(&[0b0000_0100]),
+            Decoder::new().unwrap().decode(&[0b0000_0001, 0xff]),
             Err(CodecError::InvalidPacket)
         );
     }
 
     #[test]
-    fn rejects_truncated_code_three_packet() {
+    fn empty_packet_is_rejected() {
         assert_eq!(
-            packet_samples(&[0b0000_0011]),
+            Decoder::new().unwrap().decode(&[]),
             Err(CodecError::InvalidPacket)
         );
-    }
-
-    #[test]
-    fn rejects_code_three_zero_frame_count() {
-        assert_eq!(
-            packet_samples(&[0b0000_0011, 0]),
-            Err(CodecError::InvalidPacket)
-        );
-    }
-
-    #[test]
-    fn rejects_code_three_frame_count_above_48() {
-        assert_eq!(
-            packet_samples(&[0b0000_0011, 49]),
-            Err(CodecError::InvalidPacket)
-        );
-    }
-
-    #[test]
-    fn rejects_packet_longer_than_120_ms() {
-        let silk_60_ms_code_three = (3 << 3) | 3;
-        assert_eq!(
-            packet_samples(&[silk_60_ms_code_three, 3]),
-            Err(CodecError::InvalidPacket)
-        );
-    }
-
-    #[test]
-    fn celt_2_5_ms_duration_is_120_samples() {
-        let celt_2_5_ms = 16 << 3;
-        assert_eq!(packet_samples(&[celt_2_5_ms]), Ok(120));
     }
 }
