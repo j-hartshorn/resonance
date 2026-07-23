@@ -4,7 +4,9 @@ use std::time::Duration;
 use hound::WavReader;
 
 use crate::audio::{ClipError, PreparedClip};
-use crate::net::protocol::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+
+const MIN_SAMPLE_RATE: u32 = 8_000;
+const MAX_SAMPLE_RATE: u32 = 192_000;
 
 #[derive(Debug)]
 pub(crate) enum SourceError {

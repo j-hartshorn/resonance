@@ -7,7 +7,6 @@ use opusic_c::{
 
 use crate::tuning::{OPUS_BITRATE_BPS, OPUS_COMPLEXITY};
 
-const SAMPLE_RATE_HZ: usize = 48_000;
 const ENCODE_FRAME_SAMPLES: usize = 480;
 const MAX_PACKET_BYTES: usize = 1_500;
 const MAX_PACKET_SAMPLES: usize = 5_760;
@@ -125,6 +124,8 @@ fn new_decoder() -> Result<OpusDecoder, CodecError> {
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
+
+    const SAMPLE_RATE_HZ: usize = 48_000;
 
     fn speech_mix_sample(index: usize) -> f32 {
         let time = index as f32 / SAMPLE_RATE_HZ as f32;

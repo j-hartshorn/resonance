@@ -65,17 +65,6 @@ impl StreamResampler {
         output.truncate(output_start + flushed_frames);
         self.frames_out = expected_total;
     }
-
-    pub(crate) fn set_source_rate(&mut self, rate: u32) -> Result<(), ResampleError> {
-        if rate == self.source_rate {
-            return Ok(());
-        }
-        self.source_rate = rate;
-        self.engine = build_engine(rate, self.target_rate)?;
-        self.frames_in = 0;
-        self.frames_out = 0;
-        Ok(())
-    }
 }
 
 fn build_engine(source_rate: u32, target_rate: u32) -> Result<Option<Engine>, ResampleError> {
@@ -311,35 +300,5 @@ mod tests {
         let one = run(1);
         assert_eq!(one, run(480));
         assert_eq!(one, run(4096));
-    }
-
-    #[test]
-    fn rate_change_discards_queued_input() {
-        let mut resampler = StreamResampler::new(44_100, 48_000).unwrap();
-        let mut out = Vec::new();
-
-        let tone_a = sine(1000.0, 44_100, 13_230);
-        resampler.push(&tone_a, &mut out);
-        let boundary = out.len();
-
-        resampler.set_source_rate(32_000).unwrap();
-        let tone_b = sine(3000.0, 32_000, 16_000);
-        resampler.push(&tone_b, &mut out);
-
-        let tail = &out[boundary..];
-        let b_mag = goertzel(tail, 48_000, 3000.0);
-        let a_mag = goertzel(tail, 48_000, 1000.0);
-        assert!(
-            b_mag > 10.0 * a_mag,
-            "tone A leaked through the rate change: a={a_mag}, b={b_mag}"
-        );
-
-        let mut fresh = StreamResampler::new(32_000, 48_000).unwrap();
-        let mut fresh_out = Vec::new();
-        fresh.push(&tone_b, &mut fresh_out);
-        assert_eq!(
-            tail, fresh_out,
-            "a rate change must behave as a fresh engine"
-        );
     }
 }

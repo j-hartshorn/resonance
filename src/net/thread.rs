@@ -9,6 +9,7 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::audio::brir::Brirs;
+use crate::audio::codec;
 use crate::audio::convolve::Convolver;
 use crate::audio::playback::{PlayoutProducer, ResetControl, crossfade_frames};
 use crate::audio::resample::StreamResampler;
@@ -259,14 +260,16 @@ pub(crate) fn start(
 
     let ingress = Ingress {
         session: Session::default(),
-        resampler: None,
-        last_rate: None,
+        resampler: StreamResampler::new(48_000, output_rate)
+            .expect("wire rate supports output resampling"),
+        decoder: codec::Decoder::new().expect("Opus decoder initialises"),
         output_rate,
         playout,
         reset,
         counters: counters.clone(),
         events: events_prod,
         state: state.clone(),
+        decoded: Vec::new(),
         scratch: Vec::new(),
         accum: Vec::new(),
         centre: Convolver::new(brirs.centre().ir()),
@@ -352,6 +355,7 @@ fn run(
     let mut accum: Vec<f32> = Vec::new();
     let mut resampler =
         StreamResampler::new(capture_rate, 48_000).expect("capture rate supports send resampling");
+    let mut encoder = codec::Encoder::new().expect("Opus encoder initialises");
     let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
     let ping_interval = Duration::from_millis(PING_INTERVAL_MS);
     let mut audio_seq: u64 = 0;
@@ -398,14 +402,18 @@ fn run(
                     last_pinged_seat = own_seat;
                 }
                 while accum.len() >= frame_len {
-                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum[..frame_len]);
+                    let payload = encoder
+                        .encode(&accum[..frame_len])
+                        .expect("a canonical frame encodes");
+                    let packet = encode_audio(epoch, audio_seq, payload);
                     audio_seq += 1;
                     let _ = socket.send_to(&packet, peer);
                     accum.drain(..frame_len);
                 }
                 if !accum.is_empty() {
                     accum.resize(frame_len, 0.0);
-                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum);
+                    let payload = encoder.encode(&accum).expect("a canonical frame encodes");
+                    let packet = encode_audio(epoch, audio_seq, payload);
                     let _ = socket.send_to(&packet, peer);
                     accum.clear();
                 }
@@ -452,7 +460,10 @@ fn run(
                     break;
                 }
                 if !muted.load(Ordering::Relaxed) {
-                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum[..frame_len]);
+                    let payload = encoder
+                        .encode(&accum[..frame_len])
+                        .expect("a canonical frame encodes");
+                    let packet = encode_audio(epoch, audio_seq, payload);
                     audio_seq += 1;
                     let _ = socket.send_to(&packet, peer);
                 }
@@ -468,14 +479,15 @@ fn run(
 
 struct Ingress {
     session: Session,
-    resampler: Option<StreamResampler>,
-    last_rate: Option<u32>,
+    resampler: StreamResampler,
+    decoder: codec::Decoder,
     output_rate: u32,
     playout: PlayoutProducer,
     reset: ResetControl,
     counters: Arc<Counters>,
     events: HeapProd<PeerEvent>,
     state: Arc<PublishedState>,
+    decoded: Vec<f32>,
     scratch: Vec<f32>,
     accum: Vec<f32>,
     brirs: Brirs,
@@ -511,7 +523,7 @@ impl Ingress {
                 None => {
                     self.counters.malformed.fetch_add(1, Ordering::Relaxed);
                 }
-                Some(packet) => {
+                Some(packet @ Packet::Ping { .. }) => {
                     let outcome = self.session.apply(&packet, now);
                     match outcome.verdict {
                         Verdict::Stale => {
@@ -521,15 +533,62 @@ impl Ingress {
                     }
                     self.publish(outcome.transition, outcome.mute);
                 }
+                Some(packet @ Packet::Audio { .. }) => {
+                    let outcome = self.session.classify(&packet);
+                    match outcome.verdict {
+                        Verdict::Stale => {
+                            self.counters.stale.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Verdict::Accepted => {
+                            let Packet::Audio { payload, .. } = &packet else {
+                                unreachable!()
+                            };
+                            if !self.decode_audio(payload, outcome.reset) {
+                                return;
+                            }
+                            let committed = self.session.apply(&packet, now);
+                            debug_assert_eq!(committed, outcome);
+                            self.accept(&packet, committed.reset);
+                            self.publish(committed.transition, committed.mute);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn decode_audio(&mut self, payload: &[u8], reset: bool) -> bool {
+        self.decoded.clear();
+        if reset {
+            let mut decoder = codec::Decoder::new().expect("Opus decoder initialises");
+            match decoder.decode(payload) {
+                Ok(samples) => self.decoded.extend_from_slice(samples),
+                Err(_) => {
+                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            self.decoder = decoder;
+        } else {
+            match self.decoder.decode(payload) {
+                Ok(samples) => self.decoded.extend_from_slice(samples),
+                Err(_) => {
+                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn accept(&mut self, packet: &Packet, reset: bool) {
         if reset {
             self.reset.bump();
-            self.last_rate = None;
-            self.resampler = None;
+            if matches!(packet, Packet::Ping { .. }) {
+                self.decoder.reset().expect("Opus decoder resets");
+            }
+            self.resampler = StreamResampler::new(48_000, self.output_rate)
+                .expect("wire rate supports output resampling");
             self.accum.clear();
             self.centre.reset();
             self.spatial = None;
@@ -557,29 +616,13 @@ impl Ingress {
             }
         }
 
-        self.engage_spatial();
-
-        let Packet::Audio { rate, samples, .. } = packet else {
+        let Packet::Audio { .. } = packet else {
+            self.engage_spatial();
             return;
         };
-        let rate = *rate;
-        if !reset && self.last_rate.is_some() && self.last_rate != Some(rate) {
-            self.reset.bump();
-            self.resampler = None;
-            self.accum.clear();
-            self.centre.reset();
-            self.spatial = None;
-            self.fade = None;
-            self.engage_spatial();
-        }
-        self.set_resampler(rate);
-        self.last_rate = Some(rate);
-
         self.scratch.clear();
-        match &mut self.resampler {
-            Some(engine) => engine.push(samples, &mut self.scratch),
-            None => self.scratch.extend_from_slice(samples),
-        }
+        self.resampler.push(&self.decoded, &mut self.scratch);
+        self.engage_spatial();
         self.accum.extend_from_slice(&self.scratch);
 
         // Keep the sub-partition tail so all lanes stay aligned.
@@ -716,21 +759,6 @@ impl Ingress {
         let _ = self.events.try_push(PeerEvent::PeerSeat(seat));
     }
 
-    fn set_resampler(&mut self, rate: u32) {
-        if rate == self.output_rate {
-            self.resampler = None;
-            return;
-        }
-        match &mut self.resampler {
-            Some(engine) => {
-                let _ = engine.set_source_rate(rate);
-            }
-            None => {
-                self.resampler = StreamResampler::new(rate, self.output_rate).ok();
-            }
-        }
-    }
-
     // The event ring is best-effort edge notification; each state atomic is stored BEFORE its
     // event is pushed, so a consumer that drains a gone event then polls can never read a stale
     // connected and fabricate a reconnect. On overflow the atomics still converge to the latest
@@ -827,10 +855,64 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::codec::{Decoder, Encoder};
     use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
     use crate::seat::{Direction, relative_azimuth};
     use crate::tuning::{PEER_TIMEOUT_MS, PLAYOUT_RING_MS};
     use ringbuf::traits::Observer;
+
+    struct AudioSender {
+        encoder: Encoder,
+    }
+
+    impl AudioSender {
+        fn new() -> Self {
+            Self {
+                encoder: Encoder::new().unwrap(),
+            }
+        }
+
+        fn packet(&mut self, epoch: u64, sequence: u64, frame: &[f32]) -> Vec<u8> {
+            assert_eq!(frame.len(), 480, "tests send canonical 10 ms frames");
+            let payload = self.encoder.encode(frame).unwrap();
+            encode_audio(epoch, sequence, payload)
+        }
+
+        fn packet_and_decode(
+            &mut self,
+            decoder: &mut Decoder,
+            epoch: u64,
+            sequence: u64,
+            frame: &[f32],
+        ) -> (Vec<u8>, Vec<f32>) {
+            let packet = self.packet(epoch, sequence, frame);
+            let Packet::Audio { payload, .. } = decode(&packet).unwrap() else {
+                unreachable!()
+            };
+            let decoded = decoder.decode(&payload).unwrap().to_vec();
+            (packet, decoded)
+        }
+    }
+
+    fn send_audio_frames(
+        sender: &mut AudioSender,
+        reference: &mut Decoder,
+        ingress: &mut Ingress,
+        now: Instant,
+        epoch: u64,
+        first_sequence: u64,
+        input: &[f32],
+    ) -> Vec<f32> {
+        assert!(input.len().is_multiple_of(480));
+        let mut decoded = Vec::with_capacity(input.len());
+        for (index, frame) in input.chunks_exact(480).enumerate() {
+            let (packet, samples) =
+                sender.packet_and_decode(reference, epoch, first_sequence + index as u64, frame);
+            decoded.extend_from_slice(&samples);
+            ingress.step(now, Some(&packet));
+        }
+        decoded
+    }
 
     // The dry lane carries the ingress calibration.
     fn scaled(values: &[f32]) -> Vec<f32> {
@@ -892,14 +974,15 @@ mod tests {
         let brirs = Brirs::prepare(output_rate).unwrap();
         let ingress = Ingress {
             session: Session::default(),
-            resampler: None,
-            last_rate: None,
+            resampler: StreamResampler::new(48_000, output_rate).unwrap(),
+            decoder: codec::Decoder::new().unwrap(),
             output_rate,
             playout,
             reset,
             counters: counters.clone(),
             events,
             state: state.clone(),
+            decoded: Vec::new(),
             scratch: Vec::new(),
             accum: Vec::new(),
             centre: Convolver::new(brirs.centre().ir()),
@@ -949,7 +1032,7 @@ mod tests {
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
         ingress.step(t0, Some(&encode_ping(100, 0, false, None)));
-        let malformed = [2u8, 9]; // known version, unknown type
+        let malformed = [3u8, 9]; // known version, unknown type
 
         ingress.step(t0 + timeout / 2, Some(&malformed));
         ingress.step(t0 + timeout, Some(&malformed));
@@ -965,45 +1048,173 @@ mod tests {
     }
 
     #[test]
+    fn malformed_opus_while_waiting_does_not_connect() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, mut events, counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let garbage = encode_audio(100, 0, &[0b0000_0001, 0xff]);
+
+        ingress.step(Instant::now(), Some(&garbage));
+
+        assert_eq!(counters.malformed.load(Ordering::Relaxed), 1);
+        assert_eq!(ingress.session.connection(), Connection::Waiting);
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Waiting
+        );
+        assert!(
+            events.try_pop().is_none(),
+            "no connected event is published"
+        );
+        assert!(drain_playout(&mut playout).is_empty());
+    }
+
+    #[test]
+    fn malformed_opus_does_not_refresh_liveness() {
+        let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (mut ingress, mut events, counters, state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
+        ingress.step(t0, Some(&encode_ping(100, 0, false, None)));
+        assert_eq!(events.try_pop(), Some(PeerEvent::Connected));
+
+        let garbage = encode_audio(100, 0, &[0b0000_0001, 0xff]);
+        for elapsed in [
+            timeout / 3,
+            timeout * 2 / 3,
+            timeout - Duration::from_millis(1),
+        ] {
+            ingress.step(t0 + elapsed, Some(&garbage));
+        }
+        ingress.step(t0 + timeout, Some(&garbage));
+
+        assert_eq!(counters.malformed.load(Ordering::Relaxed), 4);
+        assert_eq!(events.try_pop(), Some(PeerEvent::Gone));
+        assert!(events.try_pop().is_none());
+        assert_eq!(
+            connection_from_u8(state.connection.load(Ordering::Relaxed)),
+            Connection::Gone
+        );
+    }
+
+    #[test]
+    fn malformed_audio_does_not_advance_sequence_or_disturb_audio_state() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(2048).split();
+        let (mut ingress, _events, counters, _state) =
+            make_ingress(48_000, playout_prod, reset_control());
+        let now = Instant::now();
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let (first, mut decoded) =
+            sender.packet_and_decode(&mut reference, 100, 0, &tone(480, 0.03, 0.4));
+        ingress.step(now, Some(&first));
+        drain_playout(&mut playout);
+
+        let garbage = encode_audio(100, 1, &[0b0000_0001, 0xff]);
+        ingress.step(now, Some(&garbage));
+        assert_eq!(counters.malformed.load(Ordering::Relaxed), 1);
+        assert!(drain_playout(&mut playout).is_empty());
+
+        let (second, second_decoded) =
+            sender.packet_and_decode(&mut reference, 100, 1, &tone(480, 0.05, 0.4));
+        decoded.extend_from_slice(&second_decoded);
+        ingress.step(now, Some(&second));
+        assert_eq!(
+            drain_playout(&mut playout),
+            scaled(&decoded[448..]),
+            "the decoder, accumulator, and convolvers continue across malformed payloads"
+        );
+    }
+
+    #[test]
+    fn malformed_higher_epoch_audio_leaves_the_live_stream_untouched() {
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let (mut ingress, _events, counters, _state) = make_seated_ingress(
+            48_000,
+            playout_prod,
+            reset_control(),
+            1_000,
+            5_000,
+            5_000,
+            Some(0),
+        );
+        let now = Instant::now();
+        ingress.step(now, Some(&encode_ping(100, 0, false, Some(2))));
+
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let (first, mut decoded) =
+            sender.packet_and_decode(&mut reference, 100, 0, &tone(480, 0.03, 0.4));
+        ingress.step(now, Some(&first));
+        assert_eq!(drain_playout(&mut playout), scaled(&decoded[..448]));
+
+        let reset_before = ingress.reset.generation();
+        let fade_before = ingress.fade;
+        let garbage = encode_audio(200, 0, &[0b0000_0001, 0xff]);
+        ingress.step(now, Some(&garbage));
+
+        assert_eq!(counters.malformed.load(Ordering::Relaxed), 1);
+        assert_eq!(ingress.reset.generation(), reset_before);
+        assert_eq!(ingress.bound_epoch, Some(100));
+        assert_eq!(ingress.peer_seat, Some(2));
+        assert!(ingress.spatial.is_some());
+        assert_eq!(ingress.fade, fade_before);
+
+        let (second, second_decoded) =
+            sender.packet_and_decode(&mut reference, 100, 1, &tone(480, 0.05, 0.4));
+        decoded.extend_from_slice(&second_decoded);
+        ingress.step(now, Some(&second));
+        assert_eq!(
+            drain_playout(&mut playout),
+            scaled(&decoded[448..]),
+            "the live decoder and stream continue on the original epoch"
+        );
+    }
+
+    #[test]
     fn stale_datagram_counts_and_adds_no_playout() {
         let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
         let (mut ingress, _events, counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
 
-        let first: Vec<f32> = (0..64).map(|i| i as f32 * 0.01).collect();
-        ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &first)));
-        assert_eq!(drain_playout(&mut playout), scaled(&first));
+        let first: Vec<f32> = (0..480).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let (packet, decoded) = sender.packet_and_decode(&mut reference, 100, 5, &first);
+        ingress.step(t0, Some(&packet));
+        assert_eq!(drain_playout(&mut playout), scaled(&decoded[..448]));
 
-        ingress.step(t0, Some(&encode_audio(100, 5, 48_000, &[0.9; 64])));
+        let stale = sender.packet(100, 5, &[0.4; 480]);
+        ingress.step(t0, Some(&stale));
         assert_eq!(counters.stale.load(Ordering::Relaxed), 1);
-        assert_eq!(drain_playout(&mut playout).len(), 0);
+        assert!(drain_playout(&mut playout).is_empty());
     }
 
     #[test]
-    fn higher_epoch_bumps_reset_and_recreates_the_resampler() {
+    fn higher_epoch_resets_the_decoder_and_resampler() {
         let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
-
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &[0.1; 8])));
-        assert!(
-            ingress.resampler.is_none(),
-            "equal rates bypass the resampler"
-        );
+        let mut old_sender = AudioSender::new();
+        let old = old_sender.packet(100, 0, &tone(480, 0.05, 0.4));
+        ingress.step(t0, Some(&old));
         let before = ingress.reset.generation();
         drain_playout(&mut playout);
 
-        ingress.step(t0, Some(&encode_audio(200, 0, 44_100, &[0.2; 3000])));
+        let mut fresh_sender = AudioSender::new();
+        let mut virgin_decoder = Decoder::new().unwrap();
+        let (fresh, decoded) =
+            fresh_sender.packet_and_decode(&mut virgin_decoder, 200, 0, &tone(480, 0.03, 0.3));
+        ingress.step(t0, Some(&fresh));
+
         assert_eq!(ingress.reset.generation(), before + 1);
-        assert!(
-            ingress.resampler.is_some(),
-            "the higher-epoch rate needs a fresh resampler"
-        );
-        assert!(
-            !drain_playout(&mut playout).is_empty(),
-            "resampled audio flows after the reset"
+        assert_eq!(
+            drain_playout(&mut playout),
+            scaled(&decoded[..448]),
+            "fresh-epoch audio follows a virgin decoder and resampler trajectory"
         );
     }
 
@@ -1012,28 +1223,28 @@ mod tests {
         let (playout_prod, _playout) = HeapRb::<[f32; 5]>::new(4).split();
         let (mut ingress, _events, counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
+        let packet = AudioSender::new().packet(1, 0, &[0.5; 480]);
 
-        ingress.step(
-            Instant::now(),
-            Some(&encode_audio(1, 0, 48_000, &[0.5; 64])),
-        );
-        assert_eq!(counters.playout_overflows.load(Ordering::Relaxed), 60);
+        ingress.step(Instant::now(), Some(&packet));
+
+        assert_eq!(counters.playout_overflows.load(Ordering::Relaxed), 444);
     }
 
     #[test]
-    fn sustained_stream_resamples_to_the_output_rate() {
+    fn sustained_stream_resamples_wire_audio_to_a_44_1_khz_output() {
         let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 17).split();
         let (mut ingress, _events, _counters, _state) =
-            make_ingress(48_000, playout_prod, reset_control());
+            make_ingress(44_100, playout_prod, reset_control());
         let t0 = Instant::now();
-
-        let frame = vec![0.1f32; 441];
+        let mut sender = AudioSender::new();
+        let frame = vec![0.1f32; 480];
         for seq in 0..100 {
-            ingress.step(t0, Some(&encode_audio(100, seq, 44_100, &frame)));
+            let packet = sender.packet(100, seq, &frame);
+            ingress.step(t0, Some(&packet));
         }
 
         let total = playout.occupied_len();
-        let expected: usize = 100 * 441 * 48_000 / 44_100;
+        let expected: usize = 100 * 480 * 44_100 / 48_000;
         assert!(
             expected.abs_diff(total) <= 1500,
             "expected ~{expected} resampled samples, got {total}"
@@ -1042,18 +1253,21 @@ mod tests {
 
     #[test]
     fn forward_sequence_gap_compacts_without_silence() {
-        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1024).split();
+        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(2048).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
 
-        let a: Vec<f32> = (0..64).map(|i| 0.1 + i as f32 * 0.001).collect();
-        let b: Vec<f32> = (0..64).map(|i| 0.5 + i as f32 * 0.001).collect();
-        ingress.step(t0, Some(&encode_audio(1, 0, 48_000, &a)));
-        ingress.step(t0, Some(&encode_audio(1, 2, 48_000, &b)));
+        let a = tone(480, 0.01, 0.4);
+        let b = tone(480, 0.03, 0.4);
+        let (packet_a, mut expected) = sender.packet_and_decode(&mut reference, 1, 0, &a);
+        let (packet_b, decoded_b) = sender.packet_and_decode(&mut reference, 1, 2, &b);
+        expected.extend_from_slice(&decoded_b);
+        ingress.step(t0, Some(&packet_a));
+        ingress.step(t0, Some(&packet_b));
 
-        let mut expected = a.clone();
-        expected.extend_from_slice(&b);
         assert_eq!(
             drain_playout(&mut playout),
             scaled(&expected),
@@ -1110,13 +1324,16 @@ mod tests {
         let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
-
-        let raw: Vec<f32> = (0..64 * 8).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        ingress.step(Instant::now(), Some(&encode_audio(100, 0, 48_000, &raw)));
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let raw = tone(480, 0.05, 0.5);
+        let (packet, decoded) = sender.packet_and_decode(&mut reference, 100, 0, &raw);
+        ingress.step(Instant::now(), Some(&packet));
 
         let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
-        assert_eq!(dry.len(), raw.len());
-        let (oracle_l, oracle_r) = centre_oracle(&raw);
+        let emitted = &decoded[..448];
+        assert_eq!(dry.len(), emitted.len());
+        let (oracle_l, oracle_r) = centre_oracle(emitted);
         assert_eq!(
             cl, oracle_l,
             "centred left lane is the centre convolver output"
@@ -1133,9 +1350,8 @@ mod tests {
         let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
-
-        let raw: Vec<f32> = (0..64 * 4).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
-        ingress.step(Instant::now(), Some(&encode_audio(100, 0, 48_000, &raw)));
+        let packet = AudioSender::new().packet(100, 0, &tone(480, 0.1, 0.4));
+        ingress.step(Instant::now(), Some(&packet));
 
         let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
         assert!(!dry.is_empty(), "frames were pushed");
@@ -1144,39 +1360,31 @@ mod tests {
     }
 
     #[test]
-    fn ragged_packets_emit_floor_aligned_blocks_with_lanes_in_step() {
+    fn canonical_frames_preserve_sub_partition_tails_with_lanes_in_step() {
         let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let mut decoded = Vec::new();
+        let mut dry_out = Vec::new();
 
-        let sizes = [40usize, 100, 24, 92];
-        let mut input: Vec<f32> = Vec::new();
-        let mut dry_out: Vec<f32> = Vec::new();
-        for (seq, &size) in sizes.iter().enumerate() {
-            let packet: Vec<f32> = (0..size)
-                .map(|i| ((input.len() + i) as f32 * 0.01).sin())
-                .collect();
-            input.extend_from_slice(&packet);
-            ingress.step(t0, Some(&encode_audio(100, seq as u64, 48_000, &packet)));
+        for seq in 0..4 {
+            let frame = tone(480, 0.01 * (seq + 1) as f32, 0.5);
+            let (packet, samples) =
+                sender.packet_and_decode(&mut reference, 100, seq as u64, &frame);
+            decoded.extend_from_slice(&samples);
+            ingress.step(t0, Some(&packet));
 
             let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
             assert_eq!(sl, dry, "spatial left stays in step");
             assert_eq!(sr, dry, "spatial right stays in step");
             dry_out.extend_from_slice(&dry);
-
-            let expected = input.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
-            assert_eq!(
-                dry_out.len(),
-                expected,
-                "cumulative emitted count is floor-aligned to the partition length"
-            );
+            let expected = decoded.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
+            assert_eq!(dry_out.len(), expected);
         }
-        assert_eq!(
-            dry_out,
-            scaled(&input[..dry_out.len()]),
-            "the accumulator loses or reorders no sample"
-        );
+        assert_eq!(dry_out, scaled(&decoded[..dry_out.len()]));
     }
 
     #[test]
@@ -1185,11 +1393,12 @@ mod tests {
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
 
-        // ~2 s of noise across many partition-aligned packets (each under the 100 ms cap).
-        let raw = noise(0xABCD_1234, 64 * 1500);
+        let raw = noise(0xABCD_1234, 480 * 200);
         let t0 = Instant::now();
-        for (seq, packet) in raw.chunks(64 * 50).enumerate() {
-            ingress.step(t0, Some(&encode_audio(100, seq as u64, 48_000, packet)));
+        let mut sender = AudioSender::new();
+        for (seq, frame) in raw.chunks_exact(480).enumerate() {
+            let packet = sender.packet(100, seq as u64, frame);
+            ingress.step(t0, Some(&packet));
         }
 
         let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
@@ -1212,23 +1421,20 @@ mod tests {
         let (mut ingress, _events, _counters, _state) =
             make_ingress(48_000, playout_prod, reset_control());
         let t0 = Instant::now();
+        let old = AudioSender::new().packet(100, 0, &[0.9; 480]);
+        ingress.step(t0, Some(&old));
+        assert_eq!(drain_playout(&mut playout).len(), 448);
 
-        // A loud burst with a non-multiple tail: 64 emit, 36 wait in the accumulator.
-        let loud = vec![0.9f32; 100];
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &loud)));
-        assert_eq!(drain_playout(&mut playout), scaled(&[0.9; 64]));
-
-        // A higher epoch resets: the 36-sample remainder and the convolver tail must vanish.
-        let fresh: Vec<f32> = (0..64 * 3).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
-        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &fresh)));
+        let mut fresh_sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let (fresh, decoded) =
+            fresh_sender.packet_and_decode(&mut reference, 200, 0, &tone(480, 0.03, 0.3));
+        ingress.step(t0, Some(&fresh));
 
         let (dry, cl, cr, _sl, _sr) = drain_lanes(&mut playout);
-        assert_eq!(
-            dry,
-            scaled(&fresh),
-            "the old remainder never leaks into the new stream"
-        );
-        let (oracle_l, oracle_r) = centre_oracle(&fresh);
+        let emitted = &decoded[..448];
+        assert_eq!(dry, scaled(emitted), "the old remainder never leaks");
+        let (oracle_l, oracle_r) = centre_oracle(emitted);
         assert_eq!(cl, oracle_l, "no convolver tail survives the reset");
         assert_eq!(cr, oracle_r, "no convolver tail survives the reset");
     }
@@ -1241,13 +1447,17 @@ mod tests {
         let t0 = Instant::now();
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
-        ingress.step(t0, Some(&encode_audio(100, 9, 48_000, &[0.1; 64])));
+        let first = AudioSender::new().packet(100, 9, &[0.1; 480]);
+        ingress.step(t0, Some(&first));
         drain_playout(&mut playout);
 
-        ingress.step(t0 + timeout, Some(&encode_audio(50, 0, 48_000, &[0.7; 64])));
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let (late, decoded) = sender.packet_and_decode(&mut reference, 50, 0, &[0.7; 480]);
+        ingress.step(t0 + timeout, Some(&late));
         assert_eq!(
             drain_playout(&mut playout),
-            scaled(&[0.7; 64]),
+            scaled(&decoded[..448]),
             "the late lower-epoch packet is adopted, not dropped as stale"
         );
         let seen: Vec<PeerEvent> = std::iter::from_fn(|| events.try_pop()).collect();
@@ -1293,7 +1503,9 @@ mod tests {
         let t0 = Instant::now();
         let timeout = Duration::from_millis(PEER_TIMEOUT_MS);
 
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &[0.1; 4])));
+        let mut sender = AudioSender::new();
+        let first = sender.packet(100, 0, &[0.1; 480]);
+        ingress.step(t0, Some(&first));
         assert!(
             !state.ever_gone.load(Ordering::Relaxed),
             "a live peer has never gone"
@@ -1305,10 +1517,8 @@ mod tests {
             "the timeout sets the sticky flag"
         );
 
-        ingress.step(
-            t0 + timeout * 2,
-            Some(&encode_audio(100, 1, 48_000, &[0.2; 4])),
-        );
+        let resumed = sender.packet(100, 1, &[0.2; 480]);
+        ingress.step(t0 + timeout * 2, Some(&resumed));
         drain_playout(&mut playout);
         assert_eq!(
             connection_from_u8(state.connection.load(Ordering::Relaxed)),
@@ -1331,83 +1541,42 @@ mod tests {
         } = live_core(48_000, 1, 1 << 15, 1 << 16, 1 << 16);
         let (mut ingress, _events, _counters, _state) = make_ingress(48_000, playout, reset);
         let t0 = Instant::now();
-
-        let a = vec![0.5f32; 3000];
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &a)));
-        let mut pre = vec![9.0f32; 2000];
-        renderer.render(&mut pre);
-        assert!(
-            pre.iter().all(|&s| s == 0.5 * DRY_LANE_SCALE),
-            "the old session renders before the reset"
-        );
-
-        let b = vec![-0.5f32; 3000];
-        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &b)));
-        let mut after_reset = vec![9.0f32; 500];
-        renderer.render(&mut after_reset);
-        assert!(
-            after_reset.iter().all(|&s| s == 0.0),
-            "the bump discards queued A and the B pushed in the same step"
-        );
-
-        ingress.step(t0, Some(&encode_audio(200, 1, 48_000, &b)));
-        let mut refilled = vec![9.0f32; 2000];
-        renderer.render(&mut refilled);
-        assert!(
-            refilled.iter().all(|&s| s == -0.5 * DRY_LANE_SCALE),
-            "fresh B renders once it refills the prebuffer"
-        );
-
-        assert!(
-            after_reset.iter().chain(refilled.iter()).all(|&s| s <= 0.0),
-            "no old-session sample renders after the reset"
-        );
-    }
-
-    #[test]
-    fn same_epoch_rate_change_discards_queued_audio_through_the_live_callback() {
-        let LiveCore {
-            mut renderer,
-            playout,
-            reset,
-            ..
-        } = live_core(48_000, 1, 1 << 15, 1 << 16, 1 << 16);
-        let (mut ingress, _events, _counters, _state) = make_ingress(48_000, playout, reset);
-        let t0 = Instant::now();
-
-        // Old rate 44.1 kHz (resampled), marker A > 0.
-        let a = vec![0.5f32; 441];
-        for seq in 0..20 {
-            ingress.step(t0, Some(&encode_audio(100, seq, 44_100, &a)));
+        let step_a = std::f32::consts::TAU * 440.0 / 48_000.0;
+        let step_b = std::f32::consts::TAU * 1_000.0 / 48_000.0;
+        let stream_a = tone(480 * 7, step_a, 0.5);
+        let mut sender_a = AudioSender::new();
+        for (seq, frame) in stream_a.chunks_exact(480).enumerate() {
+            let packet = sender_a.packet(100, seq as u64, frame);
+            ingress.step(t0, Some(&packet));
         }
         let mut pre = vec![9.0f32; 2000];
         renderer.render(&mut pre);
+        assert!(goertzel(&pre, 48_000, 440.0) > 1.0);
+
+        let stream_b = tone(480 * 7, step_b, 0.5);
+        let mut sender_b = AudioSender::new();
+        for (seq, frame) in stream_b.chunks_exact(480).enumerate() {
+            let packet = sender_b.packet(200, seq as u64, frame);
+            ingress.step(t0, Some(&packet));
+        }
+        let mut after_reset = vec![9.0f32; 500];
+        renderer.render(&mut after_reset);
         assert!(
-            pre.iter().any(|&s| s > 0.1),
-            "the old-rate stream renders before the change"
+            after_reset.iter().all(|&sample| sample == 0.0),
+            "the bump discards queued A and B pushed before the callback observes it"
         );
 
-        // Same epoch, new rate 48 kHz (bypass), marker B < 0.
-        let b = vec![-0.5f32; 3000];
-        ingress.step(t0, Some(&encode_audio(100, 20, 48_000, &b)));
-        let mut after = vec![9.0f32; 500];
-        renderer.render(&mut after);
-        assert!(
-            after.iter().all(|&s| s == 0.0),
-            "the bump discards queued old-rate audio"
-        );
-
-        ingress.step(t0, Some(&encode_audio(100, 21, 48_000, &b)));
+        for (index, frame) in stream_b.chunks_exact(480).enumerate() {
+            let packet = sender_b.packet(200, 7 + index as u64, frame);
+            ingress.step(t0, Some(&packet));
+        }
         let mut refilled = vec![9.0f32; 2000];
         renderer.render(&mut refilled);
+        let old_tone = goertzel(&refilled, 48_000, 440.0);
+        let fresh_tone = goertzel(&refilled, 48_000, 1_000.0);
         assert!(
-            refilled.iter().all(|&s| s == -0.5 * DRY_LANE_SCALE),
-            "fresh new-rate audio renders once it refills the prebuffer"
-        );
-
-        assert!(
-            after.iter().chain(refilled.iter()).all(|&s| s < 0.25),
-            "no old-rate sample survives the change"
+            fresh_tone > 10.0 * old_tone && fresh_tone > 1.0,
+            "fresh={fresh_tone}, old={old_tone}"
         );
     }
 
@@ -1588,24 +1757,17 @@ mod tests {
             let mut audio_seqs = Vec::new();
             let mut ping_seqs = Vec::new();
             let mut epoch_seen = None;
+            let mut decoder = Decoder::new().unwrap();
             for raw in &packets {
-                assert_eq!(raw[0], 2, "version byte");
+                assert_eq!(raw[0], 3, "version byte");
                 match decode(raw).unwrap() {
                     Packet::Audio {
                         epoch,
                         sequence,
-                        rate,
-                        samples,
+                        payload,
                     } => {
                         assert_eq!(raw[1], 1, "audio type byte");
-                        assert_eq!(rate, 48_000, "wire rate is canonical");
-                        assert_eq!(samples.len(), 480, "one 48 kHz frame");
-                        if capture_rate == 48_000 {
-                            assert!(
-                                samples.iter().all(|&sample| sample == 0.25),
-                                "48 kHz capture passes through bit-exactly"
-                            );
-                        }
+                        assert_eq!(decoder.decode(&payload).unwrap().len(), 480);
                         if let Some(seen) = epoch_seen {
                             assert_eq!(epoch, seen, "one epoch per session");
                         }
@@ -1650,25 +1812,23 @@ mod tests {
 
         handle.push_samples(&input);
         let packets = collect_for(&peer, Duration::from_millis(500));
+        let mut decoder = Decoder::new().unwrap();
         let audio = packets
             .iter()
             .filter_map(|raw| match decode(raw) {
-                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                Some(Packet::Audio { payload, .. }) => {
+                    Some(decoder.decode(&payload).unwrap().to_vec())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
 
         assert!(!audio.is_empty(), "resampled audio packets arrive");
         assert!(
-            audio
-                .iter()
-                .all(|(rate, samples)| *rate == 48_000 && samples.len() == 480),
-            "every packet is one canonical wire frame"
+            audio.iter().all(|samples| samples.len() == 480),
+            "every packet decodes to one canonical wire frame"
         );
-        let samples = audio
-            .iter()
-            .flat_map(|(_, samples)| samples.iter().copied())
-            .collect::<Vec<_>>();
+        let samples = audio.into_iter().flatten().collect::<Vec<_>>();
         let tone = goertzel(&samples, 48_000, 1000.0);
         for other in [500.0, 2000.0, 4000.0] {
             assert!(
@@ -1740,18 +1900,21 @@ mod tests {
         let audio = packets
             .iter()
             .filter_map(|raw| match decode(raw) {
-                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                Some(Packet::Audio { payload, .. }) => Some(payload),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(audio.len(), 1, "one final audio packet");
-        assert_eq!(audio[0].0, 48_000);
-        assert_eq!(audio[0].1.len(), 480);
-        assert_eq!(&audio[0].1[..samples.len()], samples);
-        assert!(
-            audio[0].1[samples.len()..]
-                .iter()
-                .all(|&sample| sample == 0.0)
+        let mut expected_frame = samples.clone();
+        expected_frame.resize(480, 0.0);
+        let expected_payload = Encoder::new()
+            .unwrap()
+            .encode(&expected_frame)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            audio[0], expected_payload,
+            "the remainder is zero-padded before encoding"
         );
 
         handle.push_samples(&vec![0.5; 480]);
@@ -1775,27 +1938,24 @@ mod tests {
         let audio = packets
             .iter()
             .filter_map(|raw| match decode(raw) {
-                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                Some(Packet::Audio { payload, .. }) => Some(payload),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(audio.len(), 1, "one final audio packet");
-        assert_eq!(audio[0].0, 48_000);
-        assert_eq!(audio[0].1.len(), 480);
-
-        let resampled_len = (137u64 * 48_000).div_ceil(44_100) as usize;
-        assert_eq!(resampled_len, 150);
-        assert!(
-            audio[0].1[..resampled_len]
-                .iter()
-                .any(|sample| sample.abs() > 0.05),
-            "the resampled head contains the captured signal"
-        );
-        assert!(
-            audio[0].1[resampled_len..]
-                .iter()
-                .all(|&sample| sample == 0.0),
-            "wire padding starts immediately after the exact resampled length"
+        let mut expected_frame = Vec::new();
+        let mut reference_resampler = StreamResampler::new(44_100, 48_000).unwrap();
+        reference_resampler.push(&samples, &mut expected_frame);
+        reference_resampler.flush(&mut expected_frame);
+        expected_frame.resize(480, 0.0);
+        let expected_payload = Encoder::new()
+            .unwrap()
+            .encode(&expected_frame)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            audio[0], expected_payload,
+            "the resampled remainder is zero-padded before encoding"
         );
 
         handle.shutdown();
@@ -1919,7 +2079,7 @@ mod tests {
             wait_for_flagged_ping(&peer, false, Duration::from_secs(2)),
             "the thread is running once its startup ping arrives"
         );
-        let valid = encode_audio(1, 0, 48_000, &[0.5; 8]);
+        let valid = AudioSender::new().packet(1, 0, &[0.5; 480]);
         stranger.send_to(&valid, loopback_dest(&handle)).unwrap();
 
         let settle = Instant::now();
@@ -1932,72 +2092,6 @@ mod tests {
         assert_eq!(handle.stale(), 0);
         assert_eq!(handle.playout_overflows(), 0);
         assert_eq!(playout.occupied_len(), 0, "playout stays empty");
-
-        handle.shutdown();
-    }
-
-    #[test]
-    fn a_large_valid_datagram_arrives_whole() {
-        let peer = bind_loopback();
-        let (playout_prod, playout) = HeapRb::<[f32; 5]>::new(1 << 15).split();
-        let handle = start(
-            0,
-            peer.local_addr().unwrap(),
-            48_000,
-            48_000,
-            None,
-            Brirs::prepare(48_000).unwrap(),
-            playout_prod,
-            reset_control(),
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-
-        // macOS caps UDP sends at net.inet.udp.maxdgram = 9,216 bytes, so 9,214 is the largest
-        // protocol-valid audio datagram sendable here; it still defeats 1500/2048/4096/8192 truncation.
-        let samples = vec![0.1f32; 2298];
-        let datagram = encode_audio(7, 0, 48_000, &samples);
-        assert_eq!(datagram.len(), 9_214);
-        peer.send_to(&datagram, loopback_dest(&handle)).unwrap();
-
-        // The accumulator emits whole partitions; the 58-sample tail waits for the next packet.
-        let expected = samples.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
-        let start = Instant::now();
-        let mut got = 0;
-        while start.elapsed() < Duration::from_secs(2) {
-            got = playout.occupied_len();
-            if got >= expected {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            got, expected,
-            "the aligned prefix resamples 1:1 into the playout ring"
-        );
-
-        // A truncated first datagram would have lost its tail: only the intact 58-sample
-        // remainder plus these 6 samples can complete one more partition.
-        let tail = samples.len() - expected;
-        let follow_up = vec![0.1f32; CONVOLVE_PARTITION_LEN - tail];
-        peer.send_to(
-            &encode_audio(7, 1, 48_000, &follow_up),
-            loopback_dest(&handle),
-        )
-        .unwrap();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            got = playout.occupied_len();
-            if got >= expected + CONVOLVE_PARTITION_LEN {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            got,
-            expected + CONVOLVE_PARTITION_LEN,
-            "the held tail plus the follow-up completes exactly one more partition, so the whole first datagram arrived"
-        );
 
         handle.shutdown();
     }
@@ -2158,7 +2252,8 @@ mod tests {
         );
         let t0 = Instant::now();
 
-        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &[0.1; 64])));
+        let audio = AudioSender::new().packet(200, 0, &[0.1; 480]);
+        ingress.step(t0, Some(&audio));
         assert_eq!(
             ingress.own_seat(),
             None,
@@ -2299,10 +2394,8 @@ mod tests {
         );
 
         // A different adopted epoch clears the binding until its first claiming ping.
-        ingress.step(
-            t0 + timeout * 2,
-            Some(&encode_audio(200, 0, 48_000, &[0.1; 8])),
-        );
+        let audio = AudioSender::new().packet(200, 0, &[0.1; 480]);
+        ingress.step(t0 + timeout * 2, Some(&audio));
         assert_eq!(
             ingress.peer_seat, None,
             "a different adopted epoch clears the binding"
@@ -2384,8 +2477,8 @@ mod tests {
         );
 
         // A different adopted epoch (audio carries it) clears the binding.
-        peer.send_to(&encode_audio(2_000, 0, 48_000, &[0.1; 8]), dest)
-            .unwrap();
+        let audio = AudioSender::new().packet(2_000, 0, &[0.1; 480]);
+        peer.send_to(&audio, dest).unwrap();
         assert!(
             poll_peer_seat(&handle, None, Duration::from_secs(2)),
             "a different epoch clears the peer seat"
@@ -2421,17 +2514,20 @@ mod tests {
 
         // The peer claim engages the seat filter before any audio arrives.
         ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        let raw = tone(64 * 10, 0.05, 0.5);
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &raw)));
+        let raw = tone(960, 0.05, 0.5);
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let decoded =
+            send_audio_frames(&mut sender, &mut reference, &mut ingress, t0, 100, 0, &raw);
 
         let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
-        assert_eq!(dry.len(), raw.len());
+        assert_eq!(dry.len(), decoded.len());
 
         let direction = relative_azimuth(0, 2);
         assert_eq!(direction, Direction::Left60, "seat 0 hears seat 2 at L60°");
-        let (ref_l, ref_r) = seat_reference(direction, &[&raw]);
+        let (ref_l, ref_r) = seat_reference(direction, &[&decoded[..448], &decoded[448..]]);
         let n = crossfade_frames(48_000);
-        for i in n..raw.len() {
+        for i in n..decoded.len() {
             assert_eq!(sl[i], ref_l[i], "spatial left matches the seat IR at {i}");
             assert_eq!(sr[i], ref_r[i], "spatial right matches the seat IR at {i}");
         }
@@ -2453,13 +2549,17 @@ mod tests {
         let t0 = Instant::now();
 
         ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        let raw = tone(64 * 10, 0.05, 0.5);
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &raw)));
+        let raw = tone(960, 0.05, 0.5);
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let decoded =
+            send_audio_frames(&mut sender, &mut reference, &mut ingress, t0, 100, 0, &raw);
 
         let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
-        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&raw]);
+        let (ref_l, ref_r) =
+            seat_reference(relative_azimuth(0, 2), &[&decoded[..448], &decoded[448..]]);
         let n = crossfade_frames(48_000);
-        assert!(raw.len() > n, "the stream outlasts the fade window");
+        assert!(decoded.len() > n, "the stream outlasts the fade window");
         for i in 0..n {
             let w = (i + 1) as f32 / n as f32;
             assert_eq!(
@@ -2500,23 +2600,39 @@ mod tests {
 
         // Engage seat 2's filter.
         ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        let first = tone(64 * 6, 0.05, 0.5);
-        ingress.step(t0, Some(&encode_audio(100, 0, 48_000, &first)));
+        let first = tone(480, 0.05, 0.5);
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let mut decoded = send_audio_frames(
+            &mut sender,
+            &mut reference,
+            &mut ingress,
+            t0,
+            100,
+            0,
+            &first,
+        );
 
         // A differing same-epoch claim is ignored and never rebuilds the filter.
         ingress.step(t0, Some(&encode_ping(100, 1, false, Some(3))));
-        let second: Vec<f32> = (0..64 * 6)
-            .map(|i| ((64 * 6 + i) as f32 * 0.05).sin() * 0.5)
-            .collect();
-        ingress.step(t0, Some(&encode_audio(100, 1, 48_000, &second)));
+        let second = tone(480, 0.08, 0.5);
+        decoded.extend_from_slice(&send_audio_frames(
+            &mut sender,
+            &mut reference,
+            &mut ingress,
+            t0,
+            100,
+            1,
+            &second,
+        ));
 
         let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
-
-        let (ref2_l, ref2_r) = seat_reference(relative_azimuth(0, 2), &[&first, &second]);
-        let (ref3_l, _ref3_r) = seat_reference(relative_azimuth(0, 3), &[&first, &second]);
+        let chunks = [&decoded[..448], &decoded[448..]];
+        let (ref2_l, ref2_r) = seat_reference(relative_azimuth(0, 2), &chunks);
+        let (ref3_l, _ref3_r) = seat_reference(relative_azimuth(0, 3), &chunks);
         assert_ne!(ref2_l, ref3_l, "the two seats' references genuinely differ");
 
-        let total = first.len() + second.len();
+        let total = decoded.len();
         let n = crossfade_frames(48_000);
         for i in n..total {
             assert_eq!(sl[i], ref2_l[i], "spatial left stays on seat 2 at {i}");
@@ -2541,9 +2657,16 @@ mod tests {
 
         // Engage seat 2 and prime the convolver, then discard that output.
         ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        ingress.step(
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        send_audio_frames(
+            &mut sender,
+            &mut reference,
+            &mut ingress,
             t0,
-            Some(&encode_audio(100, 0, 48_000, &tone(64 * 6, 0.07, 0.4))),
+            100,
+            0,
+            &tone(480, 0.07, 0.4),
         );
         drain_lanes(&mut playout);
 
@@ -2556,16 +2679,26 @@ mod tests {
             "the equal-epoch binding survives"
         );
 
-        // Fresh audio after recovery: the rebuilt filter starts clean and fades in again.
-        let post = tone(64 * 10, 0.03, 0.3);
-        ingress.step(t0 + timeout * 2, Some(&encode_audio(100, 0, 48_000, &post)));
+        // Fresh audio after recovery: decoder and filter restart and fade in again.
+        reference.reset().unwrap();
+        let post = tone(960, 0.03, 0.3);
+        let decoded = send_audio_frames(
+            &mut sender,
+            &mut reference,
+            &mut ingress,
+            t0 + timeout * 2,
+            100,
+            0,
+            &post,
+        );
 
         let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
-        assert_eq!(sl.len(), post.len(), "only the post-recovery block remains");
+        assert_eq!(sl.len(), decoded.len(), "only post-recovery audio remains");
 
-        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&post]);
+        let (ref_l, ref_r) =
+            seat_reference(relative_azimuth(0, 2), &[&decoded[..448], &decoded[448..]]);
         let n = crossfade_frames(48_000);
-        for i in n..post.len() {
+        for i in n..decoded.len() {
             assert_eq!(sl[i], ref_l[i], "the rebuilt seat-2 filter matches at {i}");
             assert_eq!(sr[i], ref_r[i]);
         }
@@ -2587,75 +2720,49 @@ mod tests {
 
         // Engage seat 2 at epoch 100.
         ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        ingress.step(
+        let mut old_sender = AudioSender::new();
+        let mut old_reference = Decoder::new().unwrap();
+        send_audio_frames(
+            &mut old_sender,
+            &mut old_reference,
+            &mut ingress,
             t0,
-            Some(&encode_audio(100, 0, 48_000, &tone(64 * 6, 0.05, 0.5))),
+            100,
+            0,
+            &tone(480, 0.05, 0.5),
         );
         drain_lanes(&mut playout);
 
         // A higher adopted epoch clears the binding: the spatial lane falls back to the dry copy.
-        let bridge = tone(64 * 4, 0.09, 0.4);
-        ingress.step(t0, Some(&encode_audio(200, 0, 48_000, &bridge)));
+        let mut sender = AudioSender::new();
+        let mut reference = Decoder::new().unwrap();
+        let bridge = tone(960, 0.09, 0.4);
+        send_audio_frames(
+            &mut sender,
+            &mut reference,
+            &mut ingress,
+            t0,
+            200,
+            0,
+            &bridge,
+        );
         let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
         assert_eq!(sl, dry, "spatial left is the dry copy while unbound");
         assert_eq!(sr, dry, "spatial right is the dry copy while unbound");
 
         // The new epoch's claiming ping engages the new seat's filter.
         ingress.step(t0, Some(&encode_ping(200, 0, false, Some(3))));
-        let late = tone(64 * 10, 0.03, 0.3);
-        ingress.step(t0, Some(&encode_audio(200, 1, 48_000, &late)));
+        let late = tone(960, 0.03, 0.3);
+        let decoded =
+            send_audio_frames(&mut sender, &mut reference, &mut ingress, t0, 200, 2, &late);
         let (_dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
 
         let direction = relative_azimuth(0, 3);
         assert_eq!(direction, Direction::Right30, "seat 0 hears seat 3 at R30°");
-        let (ref_l, ref_r) = seat_reference(direction, &[&late]);
+        let (ref_l, ref_r) = seat_reference(direction, &[&decoded[..448], &decoded[448..]]);
         let n = crossfade_frames(48_000);
-        for i in n..late.len() {
+        for i in n..decoded.len() {
             assert_eq!(sl[i], ref_l[i], "the new seat-3 filter matches at {i}");
-            assert_eq!(sr[i], ref_r[i]);
-        }
-    }
-
-    #[test]
-    fn a_same_epoch_rate_change_re_engages_the_seat_filter_immediately() {
-        let (playout_prod, mut playout) = HeapRb::<[f32; 5]>::new(1 << 16).split();
-        let (mut ingress, _events, _counters, _state) = make_seated_ingress(
-            48_000,
-            playout_prod,
-            reset_control(),
-            100,
-            5_000,
-            5_000,
-            Some(0),
-        );
-        let t0 = Instant::now();
-
-        // Engage seat 2's filter on a resampled 44.1 kHz stream.
-        ingress.step(t0, Some(&encode_ping(100, 0, false, Some(2))));
-        ingress.step(
-            t0,
-            Some(&encode_audio(100, 0, 44_100, &tone(441 * 4, 0.05, 0.5))),
-        );
-        drain_lanes(&mut playout);
-
-        // A same-epoch rate change resets audio state; the retained binding must re-engage the
-        // filter before this very packet's frames emit, starting a fresh fade from the dry copy.
-        let post = tone(64 * 10, 0.03, 0.4);
-        ingress.step(t0, Some(&encode_audio(100, 1, 48_000, &post)));
-        let (dry, _cl, _cr, sl, sr) = drain_lanes(&mut playout);
-        assert_eq!(sl.len(), post.len(), "the whole aligned block emits");
-
-        let (ref_l, ref_r) = seat_reference(relative_azimuth(0, 2), &[&post]);
-        let n = crossfade_frames(48_000);
-        let w = 1.0 / n as f32;
-        assert_eq!(
-            sl[0],
-            dry[0] * (1.0 - w) + ref_l[0] * w,
-            "the first post-reset frame carries the fresh engage fade, not the dry copy"
-        );
-        assert_eq!(sr[0], dry[0] * (1.0 - w) + ref_r[0] * w);
-        for i in n..post.len() {
-            assert_eq!(sl[i], ref_l[i], "the rebuilt seat-2 filter matches at {i}");
             assert_eq!(sr[i], ref_r[i]);
         }
     }

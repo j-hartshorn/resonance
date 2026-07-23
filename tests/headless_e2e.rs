@@ -237,9 +237,9 @@ fn stalled_peer_exit_after_gone() {
     );
 }
 
-// A v1 peer sends this many datagrams before the real v2 pings arrive; each must
+// A v2 peer sends this many datagrams before the real v3 pings arrive; each must
 // fail to decode (raising malformed) without ever connecting.
-const V1_DATAGRAMS: u64 = 5;
+const V2_DATAGRAMS: u64 = 5;
 
 #[test]
 fn mixed_version_peer_never_connects_while_malformed_rises() {
@@ -265,15 +265,15 @@ fn mixed_version_peer_never_connects_while_malformed_rises() {
         .position(|l| l.event == "peer_connected")
         .expect("peer_connected present");
 
-    // Every v1 datagram is from the peer address and fails to decode, so malformed
-    // reaches V1_DATAGRAMS on a stats line emitted before the v2 pings connect.
+    // Every v2 datagram is from the peer address and fails to decode, so malformed
+    // reaches V2_DATAGRAMS on a stats line emitted before the v3 pings connect.
     let malformed_before: Vec<u64> = log[..connected]
         .iter()
         .filter_map(|l| l.counters.map(|c| c[3]))
         .collect();
     assert!(
-        malformed_before.iter().any(|&m| m >= V1_DATAGRAMS),
-        "a pre-connect stats line records malformed >= {V1_DATAGRAMS}: {malformed_before:?}"
+        malformed_before.iter().any(|&m| m >= V2_DATAGRAMS),
+        "a pre-connect stats line records malformed >= {V2_DATAGRAMS}: {malformed_before:?}"
     );
 
     let first_malformed = log
@@ -553,8 +553,8 @@ fn run_stalled_attempt(
     }
 }
 
-/// Spawns one instance, feeds it only v1 traffic (which never connects), then the
-/// real v2 pings, then goes silent so the liveness timeout drives the clean exit.
+/// Spawns one instance, feeds it only v2 traffic (which never connects), then the
+/// real v3 pings, then goes silent so the liveness timeout drives the clean exit.
 /// Returns the flushed event log on a clean exit, `None` on a bind failure.
 fn run_mixed_version_attempt(
     deadline: Instant,
@@ -588,16 +588,16 @@ fn run_mixed_version_attempt(
     }
 
     let target = peer(port);
-    // Phase 1: only v1 traffic, spread over >2 s so a stats line lands mid-phase.
-    // The instance stays Waiting while malformed climbs to V1_DATAGRAMS.
-    for seq in 0..(V1_DATAGRAMS - 1) {
-        send_v1_ping(socket, target, seq, false);
+    // Phase 1: only v2 traffic, spread over >2 s so a stats line lands mid-phase.
+    // The instance stays Waiting while malformed climbs to V2_DATAGRAMS.
+    for seq in 0..(V2_DATAGRAMS - 1) {
+        send_v2_ping(socket, target, seq, false);
         drain_for(socket, Duration::from_millis(400));
     }
-    send_v1_audio(socket, target);
+    send_v2_audio(socket, target);
     drain_for(socket, Duration::from_millis(1200));
 
-    // Phase 2: valid v2 pings connect, then silence lets the liveness timeout exit.
+    // Phase 2: valid v3 pings connect, then silence lets the liveness timeout exit.
     let mut seq = 1;
     send_ping(socket, target, seq, false);
     for _ in 0..2 {
@@ -859,7 +859,7 @@ fn send_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool)
 
 fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence: u64, seat: u8) {
     let mut bytes = Vec::with_capacity(24);
-    bytes.push(2); // version
+    bytes.push(3); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -872,7 +872,7 @@ fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence:
 
 fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(24);
-    bytes.push(2); // version
+    bytes.push(3); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -883,29 +883,30 @@ fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
     bytes
 }
 
-// v1 datagrams (the superseded protocol): a v2 binary rejects them on the version
-// byte alone, so each one increments malformed and never connects.
-fn send_v1_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
-    let mut bytes = Vec::with_capacity(23);
-    bytes.push(1); // v1 version
+// v2 datagrams use the complete old wire layout; a v3 binary rejects them on the
+// version byte alone, so each one increments malformed and never connects.
+fn send_v2_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // v2 version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&7u64.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
     bytes.push(u8::from(muted)); // byte 22 mute flag
-    debug_assert_eq!(bytes.len(), 23);
-    socket.send_to(&bytes, target).expect("send v1 ping");
+    bytes.push(255); // byte 23 seat: unclaimed
+    debug_assert_eq!(bytes.len(), 24);
+    socket.send_to(&bytes, target).expect("send v2 ping");
 }
 
-fn send_v1_audio(socket: &UdpSocket, target: SocketAddr) {
+fn send_v2_audio(socket: &UdpSocket, target: SocketAddr) {
     let mut bytes = Vec::new();
-    bytes.push(1); // v1 version
+    bytes.push(2); // v2 version
     bytes.push(1); // type: audio
     bytes.extend_from_slice(&7u64.to_le_bytes()); // epoch
     bytes.extend_from_slice(&0u64.to_le_bytes()); // sequence
     bytes.extend_from_slice(&RATE.to_le_bytes()); // rate
     bytes.extend_from_slice(&0.25f32.to_le_bytes()); // one sample
-    socket.send_to(&bytes, target).expect("send v1 audio");
+    socket.send_to(&bytes, target).expect("send v2 audio");
 }
 
 // --- Fixtures and WAV IO ---------------------------------------------------

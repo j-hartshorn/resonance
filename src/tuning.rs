@@ -56,10 +56,8 @@ pub const PLAYOUT_RING_MS: u64 = 250;
 /// Audio frame duration; the send path packetises this many milliseconds of capture per datagram.
 pub const AUDIO_FRAME_MS: u64 = 10;
 /// Encoder bitrate; hybrid fullband speech is transparent around here, raise if ears disagree.
-#[allow(dead_code)]
 pub const OPUS_BITRATE_BPS: u32 = 40_000;
 /// Encoder effort 0-10.
-#[allow(dead_code)]
 pub const OPUS_COMPLEXITY: u8 = 10;
 /// Ping cadence; liveness/mute pings are sent this often and immediately on a mute change.
 pub const PING_INTERVAL_MS: u64 = 200;
