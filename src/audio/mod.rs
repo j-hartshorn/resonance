@@ -3,6 +3,8 @@ pub mod batch;
 pub mod brir;
 pub mod capture;
 mod clip;
+#[allow(dead_code)]
+pub mod codec;
 pub mod convolve;
 pub mod playback;
 pub mod resample;
