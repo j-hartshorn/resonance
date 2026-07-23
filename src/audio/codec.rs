@@ -8,7 +8,7 @@ use opusic_c::{
 use crate::tuning::{OPUS_BITRATE_BPS, OPUS_COMPLEXITY};
 
 const ENCODE_FRAME_SAMPLES: usize = 480;
-const MAX_PACKET_BYTES: usize = 1_500;
+const MAX_PACKET_BYTES: usize = 1_275;
 const MAX_PACKET_SAMPLES: usize = 5_760;
 
 #[derive(Debug, PartialEq, Eq)]
