@@ -147,7 +147,7 @@ impl NetworkHandle {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
-    // Terminal: once set the thread never sends another datagram of either type this process.
+    // Terminal: once set the thread flushes pending audio, then never sends another datagram.
     pub(crate) fn stop_sending(&self) {
         self.send_stopped.store(true, Ordering::Relaxed);
     }
@@ -350,7 +350,9 @@ fn run(
     let mut buf = vec![0u8; RECV_BUF_LEN];
     let mut pop = vec![0.0f32; POP_CHUNK];
     let mut accum: Vec<f32> = Vec::new();
-    let frame_len = samples_at_rate(AUDIO_FRAME_MS, capture_rate);
+    let mut resampler =
+        StreamResampler::new(capture_rate, 48_000).expect("capture rate supports send resampling");
+    let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
     let ping_interval = Duration::from_millis(PING_INTERVAL_MS);
     let mut audio_seq: u64 = 0;
     let mut ping_seq: u64 = 0;
@@ -358,6 +360,7 @@ fn run(
     let mut last_pinged_mute = false;
     let mut last_pinged_seat: Option<u8> = None;
     let mut prev_muted = false;
+    let mut send_flushed = false;
 
     loop {
         let datagram = match socket.recv_from(&mut buf) {
@@ -371,14 +374,49 @@ fn run(
         ingress.step(now, datagram.map(|len| &buf[..len]));
         let own_seat = ingress.own_seat();
 
-        // Terminal send stop (source EOF): skip all send work outright, leaving the
-        // outbound ring undrained since it never resumes. Receive above stays live.
-        if !send_stopped.load(Ordering::Relaxed) {
+        let send_stopped_now = send_stopped.load(Ordering::Relaxed);
+        if send_stopped_now && !send_flushed {
+            loop {
+                let popped = outbound.pop_slice(&mut pop);
+                resampler.push(&pop[..popped], &mut accum);
+                if popped < pop.len() {
+                    break;
+                }
+            }
+            resampler.flush(&mut accum);
+
+            let muted_now = muted.load(Ordering::Relaxed);
+            if muted_now {
+                accum.clear();
+            } else {
+                if !accum.is_empty() && (last_ping.is_none() || own_seat != last_pinged_seat) {
+                    let packet = encode_ping(epoch, ping_seq, muted_now, own_seat);
+                    ping_seq += 1;
+                    let _ = socket.send_to(&packet, peer);
+                    last_ping = Some(now);
+                    last_pinged_mute = muted_now;
+                    last_pinged_seat = own_seat;
+                }
+                while accum.len() >= frame_len {
+                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum[..frame_len]);
+                    audio_seq += 1;
+                    let _ = socket.send_to(&packet, peer);
+                    accum.drain(..frame_len);
+                }
+                if !accum.is_empty() {
+                    accum.resize(frame_len, 0.0);
+                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum);
+                    let _ = socket.send_to(&packet, peer);
+                    accum.clear();
+                }
+            }
+            send_flushed = true;
+        } else if !send_stopped_now {
             // Ping before audio: the startup ping (and every seat claim) must precede any audio
             // datagram on the wire.
             let muted_now = muted.load(Ordering::Relaxed);
             // Re-checked: a stop-sending signal arriving after the outer guard must still
-            // suppress this ping - the stop is terminal on the wire.
+            // suppress this ping - the stop is terminal after its one audio flush.
             if (muted_now != last_pinged_mute
                 || own_seat != last_pinged_seat
                 || last_ping.is_none_or(|last| now.duration_since(last) >= ping_interval))
@@ -395,12 +433,14 @@ fn run(
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now && !prev_muted {
                 accum.clear();
+                resampler = StreamResampler::new(capture_rate, 48_000)
+                    .expect("capture rate supports send resampling");
             }
             prev_muted = muted_now;
 
             loop {
                 let popped = outbound.pop_slice(&mut pop);
-                accum.extend_from_slice(&pop[..popped]);
+                resampler.push(&pop[..popped], &mut accum);
                 if popped < pop.len() {
                     break;
                 }
@@ -412,7 +452,7 @@ fn run(
                     break;
                 }
                 if !muted.load(Ordering::Relaxed) {
-                    let packet = encode_audio(epoch, audio_seq, capture_rate, &accum[..frame_len]);
+                    let packet = encode_audio(epoch, audio_seq, 48_000, &accum[..frame_len]);
                     audio_seq += 1;
                     let _ = socket.send_to(&packet, peer);
                 }
@@ -1490,6 +1530,18 @@ mod tests {
         matches!(decode(datagram), Some(Packet::Ping { muted: true, .. }))
     }
 
+    fn goertzel(samples: &[f32], rate: u32, freq: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * freq / rate as f32;
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for &sample in samples {
+            let s0 = sample + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt()
+    }
+
     fn collect_for(sock: &UdpSocket, window: Duration) -> Vec<Vec<u8>> {
         sock.set_read_timeout(Some(Duration::from_millis(10)))
             .unwrap();
@@ -1528,9 +1580,9 @@ mod tests {
         for capture_rate in [44_100u32, 48_000] {
             let peer = bind_loopback();
             let mut handle = start_handle(peer.local_addr().unwrap(), capture_rate);
-            let frame_len = samples_at_rate(AUDIO_FRAME_MS, capture_rate);
+            let capture_frame_len = samples_at_rate(AUDIO_FRAME_MS, capture_rate);
 
-            handle.push_samples(&vec![0.25f32; frame_len * 6]);
+            handle.push_samples(&vec![0.25f32; capture_frame_len * 6]);
             let packets = collect_for(&peer, Duration::from_millis(500));
 
             let mut audio_seqs = Vec::new();
@@ -1546,8 +1598,14 @@ mod tests {
                         samples,
                     } => {
                         assert_eq!(raw[1], 1, "audio type byte");
-                        assert_eq!(rate, capture_rate, "declared rate matches capture");
-                        assert_eq!(samples.len(), frame_len, "one AUDIO_FRAME_MS per frame");
+                        assert_eq!(rate, 48_000, "wire rate is canonical");
+                        assert_eq!(samples.len(), 480, "one 48 kHz frame");
+                        if capture_rate == 48_000 {
+                            assert!(
+                                samples.iter().all(|&sample| sample == 0.25),
+                                "48 kHz capture passes through bit-exactly"
+                            );
+                        }
                         if let Some(seen) = epoch_seen {
                             assert_eq!(epoch, seen, "one epoch per session");
                         }
@@ -1580,6 +1638,46 @@ mod tests {
 
             handle.shutdown();
         }
+    }
+
+    #[test]
+    fn non_48_khz_capture_is_resampled_to_canonical_wire_frames() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 44_100);
+        let input = (0..13_230)
+            .map(|n| (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 44_100.0).sin() * 0.25)
+            .collect::<Vec<_>>();
+
+        handle.push_samples(&input);
+        let packets = collect_for(&peer, Duration::from_millis(500));
+        let audio = packets
+            .iter()
+            .filter_map(|raw| match decode(raw) {
+                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert!(!audio.is_empty(), "resampled audio packets arrive");
+        assert!(
+            audio
+                .iter()
+                .all(|(rate, samples)| *rate == 48_000 && samples.len() == 480),
+            "every packet is one canonical wire frame"
+        );
+        let samples = audio
+            .iter()
+            .flat_map(|(_, samples)| samples.iter().copied())
+            .collect::<Vec<_>>();
+        let tone = goertzel(&samples, 48_000, 1000.0);
+        for other in [500.0, 2000.0, 4000.0] {
+            assert!(
+                tone > 4.0 * goertzel(&samples, 48_000, other),
+                "1 kHz should dominate over {other} Hz"
+            );
+        }
+
+        handle.shutdown();
     }
 
     #[test]
@@ -1629,30 +1727,139 @@ mod tests {
     }
 
     #[test]
+    fn stop_sending_flushes_one_zero_padded_sub_frame() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
+        let samples = vec![0.25f32; 137];
+
+        handle.push_samples(&samples);
+        handle.stop_sending();
+
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let packets = collect_for(&peer, Duration::from_millis(settle));
+        let audio = packets
+            .iter()
+            .filter_map(|raw| match decode(raw) {
+                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(audio.len(), 1, "one final audio packet");
+        assert_eq!(audio[0].0, 48_000);
+        assert_eq!(audio[0].1.len(), 480);
+        assert_eq!(&audio[0].1[..samples.len()], samples);
+        assert!(
+            audio[0].1[samples.len()..]
+                .iter()
+                .all(|&sample| sample == 0.0)
+        );
+
+        handle.push_samples(&vec![0.5; 480]);
+        let after = collect_for(&peer, Duration::from_millis(PING_INTERVAL_MS * 2));
+        assert!(after.is_empty(), "no audio or ping after the final frame");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_flushes_one_resampled_zero_padded_sub_frame() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 44_100);
+        let samples = vec![0.25f32; 137];
+
+        handle.push_samples(&samples);
+        handle.stop_sending();
+
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let packets = collect_for(&peer, Duration::from_millis(settle));
+        let audio = packets
+            .iter()
+            .filter_map(|raw| match decode(raw) {
+                Some(Packet::Audio { rate, samples, .. }) => Some((rate, samples)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(audio.len(), 1, "one final audio packet");
+        assert_eq!(audio[0].0, 48_000);
+        assert_eq!(audio[0].1.len(), 480);
+
+        let resampled_len = (137u64 * 48_000).div_ceil(44_100) as usize;
+        assert_eq!(resampled_len, 150);
+        assert!(
+            audio[0].1[..resampled_len]
+                .iter()
+                .any(|sample| sample.abs() > 0.05),
+            "the resampled head contains the captured signal"
+        );
+        assert!(
+            audio[0].1[resampled_len..]
+                .iter()
+                .all(|&sample| sample == 0.0),
+            "wire padding starts immediately after the exact resampled length"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stop_sending_while_muted_discards_the_flush_frame() {
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
+
+        handle.push_samples(&vec![0.25; 137]);
+        handle.set_muted(true);
+        handle.stop_sending();
+
+        let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
+        let packets = collect_for(&peer, Duration::from_millis(settle));
+        assert!(
+            !packets.iter().any(|packet| is_audio(packet)),
+            "muted EOF sends no flush frame"
+        );
+
+        handle.push_samples(&vec![0.5; 480]);
+        let after = collect_for(&peer, Duration::from_millis(PING_INTERVAL_MS * 2));
+        assert!(after.is_empty(), "no audio or ping after muted EOF");
+
+        handle.shutdown();
+    }
+
+    #[test]
     fn stop_sending_silences_audio_and_pings() {
         let peer = bind_loopback();
         let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
         let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
 
-        handle.push_samples(&vec![0.2f32; frame_len * 4]);
+        handle.push_samples(&vec![0.2f32; frame_len * 4 + 137]);
         let before = collect_for(&peer, Duration::from_millis(150));
         assert!(
             before.iter().any(|p| is_audio(p)),
             "audio flows before the stop"
         );
 
-        // muted stays false (the default): stop-sending must win over the unmuted flag.
         assert!(!handle.muted());
         handle.stop_sending();
 
         let settle = READ_TIMEOUT.as_millis() as u64 + PING_INTERVAL_MS;
-        let _ = collect_for(&peer, Duration::from_millis(settle));
+        let final_packets = collect_for(&peer, Duration::from_millis(settle));
+        assert_eq!(
+            final_packets
+                .iter()
+                .filter(|packet| is_audio(packet))
+                .count(),
+            1,
+            "one pending remainder flushes at the stop edge"
+        );
+        assert!(
+            final_packets.iter().all(|packet| is_audio(packet)),
+            "no ping follows the stop edge"
+        );
 
         handle.push_samples(&vec![0.2f32; frame_len * 4]);
         let after = collect_for(&peer, Duration::from_millis(PING_INTERVAL_MS * 3));
         assert!(
             after.is_empty(),
-            "no datagram of either type after stop-sending, even with fresh samples"
+            "no datagram of either type after the flush, even with fresh samples"
         );
 
         handle.shutdown();
@@ -1863,6 +2070,22 @@ mod tests {
             packets.iter().any(|p| is_audio(p)),
             "the queued frame still goes out after the ping"
         );
+
+        let peer = bind_loopback();
+        let mut handle = start_handle(peer.local_addr().unwrap(), 48_000);
+        handle.push_samples(&vec![0.3f32; 137]);
+        handle.stop_sending();
+
+        let packets = collect_for(&peer, Duration::from_millis(300));
+        assert!(
+            packets.first().is_some_and(|packet| is_ping(packet)),
+            "the startup ping precedes immediate EOF flush audio"
+        );
+        assert!(
+            packets.iter().skip(1).any(|packet| is_audio(packet)),
+            "the immediate EOF flush audio follows the startup ping"
+        );
+        handle.shutdown();
     }
 
     #[test]
