@@ -17,8 +17,8 @@ Manual list of things to add eventually, so I can keep track.
 
 Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio/):
 
-- [ ] Network: codec choice + implementation (raw PCM this rung; not settled on Opus - research the options first)
-- [ ] Network: encryption + the transport decision (see docs/research/2026-07-15_webrtc-transport.md) - the loopback rung ships a recorded exception to vision pillar 4 (raw audio to any --peer address); encryption removes it
+- [x] Network: codec choice + implementation (delivered by docs/2026-07-20_opus-voice-codec/ - Opus, mono 48 kHz VOIP at 40 kbps over protocol v3)
+- [ ] Network: encryption + the transport decision (see docs/research/2026-07-15_webrtc-transport.md) - the loopback rung ships a recorded exception to vision pillar 4 (unencrypted audio to any --peer address); encryption removes it
 - [ ] Network: adaptive jitter buffer (fixed prebuffer this rung)
 - [ ] Network: packet loss concealment + per-gap silence insertion (lost packets compact the stream this rung)
 - [ ] Network: NAT binding refresh - ping cadence exists from the loopback rung, but verify it against real NAT timers (RFC 4787) at the real-networks rung
@@ -28,9 +28,15 @@ Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio
 - [x] Network: seat assignment + spatialisation of remote voices (delivered by docs/2026-07-20_spatial-peer-voice/)
 - [ ] Network: per-peer volume adjustment
 - [ ] Network: combine a call with --input-file playback (mutually exclusive this rung)
-- [ ] Headless: source EOF does not flush the trailing sub-frame remainder to the peer (the send path emits only full ~10 ms frames, and the terminal stop can cut off a queued backlog under scheduler stalls; a sub-frame-length source sends no audio at all). Revisit when framing is redone at the codec rung.
+- [x] Headless: source EOF does not flush the trailing sub-frame remainder to the peer (delivered by docs/2026-07-20_opus-voice-codec/ - stop-sending is flush-then-stop: the remainder is zero-padded into one final frame)
 
 Deferred from the spatial peer voice slice (docs/2026-07-20_spatial-peer-voice/):
 
 - [ ] Audio: adaptive loudness matching across render modes (the slice ships unit-energy IR normalisation plus a fixed 1/√2 dry-lane calibration; signal-following gain was rejected for pumping risk)
 - [ ] Network: join-flow admission control - real deny-and-retry for seat claims (a denied joiner is told to pick again rather than the ordering-key loser exiting) and the seventh-joiner cap; the collision-exit approximation this slice ships is replaced by that handshake
+
+Deferred from the Opus voice codec slice (docs/2026-07-20_opus-voice-codec/):
+
+- [ ] Network: Opus in-band FEC stays off - nothing consumes LBRR until a loss-handling rung (PLC/jitter) exists; revisit alongside packet loss concealment
+- [ ] Network: 20 ms frames to halve WiFi packet rate - a sender-side-only change now (the receiver is duration-agnostic; AUDIO_FRAME_MS and the codec seam's fixed 480-sample frame length move together); flip only with real WiFi loss/latency measurements in hand
+- [ ] Upstream: file the opus-rs RFC 8251 conformance failure with the reproduction (decoder state corruption at mode/duration switches; Q -597/-2081 on testvectors 06/12, cross-checked with the reference opus_compare)

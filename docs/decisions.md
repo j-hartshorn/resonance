@@ -20,7 +20,7 @@ It contains the session secret; possession admits you and the E2EE is authentica
 
 ## 5. Six sticky hexagon seats
 
-Six fixed positions around a virtual hexagon, facing inward. A participant claims a seat on join and keeps it for the session; leavers vacate, joiners fill gaps. No automatic re-spacing, ever - stable perceived location beats geometric neatness. Relative geometry is consistent across all listeners (A hears B left ⇒ B hears A right). The six-seat hexagon makes the group-size cap structural. Bandwidth check: fullband Opus at ~128 kbps to five peers ≈ 640 kbps upload - comfortable.
+Six fixed positions around a virtual hexagon, facing inward. A participant claims a seat on join and keeps it for the session; leavers vacate, joiners fill gaps. No automatic re-spacing, ever - stable perceived location beats geometric neatness. Relative geometry is consistent across all listeners (A hears B left ⇒ B hears A right). The six-seat hexagon makes the group-size cap structural. Bandwidth check: the settled codec (decision 15) puts ~77 kbps of datagrams on the wire per stream at 10 ms framing, so five peers ≈ 0.4 Mbps upload - comfortable.
 
 ## 6. Headphones-first; no AEC in the default path
 
@@ -57,3 +57,7 @@ Me → technically comfortable friends and teammates → maybe wider post-proof.
 ## 14. Interface and platform
 
 TUI only - the terminal app is the product. macOS first, Rust, cross-platform aspiration that we don't block on.
+
+## 15. Voice crosses the wire as Opus on a canonical 48 kHz clock
+
+Peer audio is Opus - mono, fullband, VOIP mode, 40 kbps, one 10 ms frame per datagram (protocol v3, 18-byte header, ~70-byte datagrams that never fragment at a 1,500 MTU). The sender resamples capture to 48 kHz before encoding, so the wire carries no rate and all the dynamic rate machinery is deleted; the receiver derives frame length from the decoder, making a later 20 ms flip a sender-side tuning change. The implementation is reference libopus 1.6.1 via `opusic-c` - the pure-Rust `opus-rs` port was chosen first and rejected when the RFC 8251 conformance gate showed its decoder non-conformant (state corruption at mode/duration switches), which is exactly the failure class the gate was built to catch; the first C build dependency (cmake) was accepted in exchange for a reference-exact codec. The gate itself was retired once the decoder became the reference implementation. Bitrate and complexity are tuning constants; in-band FEC stays off until a loss-handling rung can consume it.
