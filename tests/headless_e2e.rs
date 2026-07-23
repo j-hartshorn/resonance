@@ -56,12 +56,52 @@ const DEFAULT_NEAR_SQ_440: f64 = 0.3072; // |H_L(0deg, 440)|^2 (sink B)
 // every channel (default 11-15/20, seat 14-15/20); even 0.02 tail-flakes on default sink A under
 // full-suite load. The dominance claim is carried by the near/far ratio (seat run) and the >=10x
 // own-tone check (default run) - both common-mode-robust; this floor only has to defeat silence.
+//
+// Post-codec remeasurement (2026-07-23): three runs using the same 20 Goertzel windows through
+// the v3 Opus wire (VOIP, 40 kbps, 10 ms). Minimum peer-energy/floor margins were 1.62x/0.65x
+// (default sinks A/B) and 0.17x/2.89x (seat sinks A/B); sub-1x values were isolated realtime
+// dropout windows absorbed by the 18/20 rule. Own-tone-below-floor margins were 86.6x/72.5x.
+// Minimum seat near/far ratios were 23.37x/9.89x, retaining approximately 4x over K_A/K_B.
+// The fixed-file BRIR DFTs are codec-independent; no threshold changed.
+//
+// Dropout-rate classification (2026-07-23): the seat run twice failed at 17/20 on sink B during
+// codec-era verification (floor sub-check, not the near/far ratio). Matched experiment on this
+// machine: pre-codec baseline (3004bd0) 10/10 green; codec branch with the dev-profile Debug C
+// build of libopus 9/10 (one 17/20); with opusic-sys built at opt-level 3 under the dev profile
+// (Cargo.toml [profile.dev.package.opusic-sys]) 15/15 green. Unoptimised libopus starved
+// realtime pacing under test load; release builds were never affected.
 const FLOOR_COEFF: f64 = 0.01;
 
 #[derive(Clone, Copy)]
 enum Ear {
     Left,
     Right,
+}
+
+#[test]
+fn audio_datagram_size_check_rejects_v3_pcm_sized_payload() {
+    let mut old_v3_audio = vec![0; 1_942];
+    old_v3_audio[0] = 3;
+    old_v3_audio[1] = 1;
+    let result = std::panic::catch_unwind(|| assert_audio_datagrams_fit(&[old_v3_audio]));
+
+    assert!(result.is_err(), "1,942-byte audio datagram was accepted");
+}
+
+fn assert_audio_datagrams_fit(datagrams: &[Vec<u8>]) {
+    let mut audio_seen = false;
+    for datagram in datagrams
+        .iter()
+        .filter(|datagram| datagram.get(1) == Some(&1))
+    {
+        audio_seen = true;
+        assert!(
+            datagram.len() <= 300,
+            "audio datagram was {} bytes, exceeding 300 bytes",
+            datagram.len()
+        );
+    }
+    assert!(audio_seen, "no audio datagrams received");
 }
 
 #[test]
@@ -174,9 +214,10 @@ fn scripted_peer_sees_mute_transitions_and_clean_exit() {
     let s_addr = socket.local_addr().expect("test peer local addr");
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    let events = with_retries(|attempt| {
+    let (events, datagrams) = with_retries(|attempt| {
         run_scripted_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
     });
+    assert_audio_datagrams_fit(&datagrams);
 
     let events = String::from_utf8(events).expect("event log is utf-8");
     let log = parse_log(&events);
@@ -427,14 +468,15 @@ fn run_scripted_attempt(
     socket: &UdpSocket,
     s_addr: SocketAddr,
     fixture: &Path,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let port = free_port();
     let events = dir.file(&format!("scripted_events_{attempt}.jsonl"));
     let mut child = spawn_instance(port, s_addr, fixture, None, &events);
+    let mut datagrams = Vec::new();
 
     // The instance pings from startup, so a first datagram proves it is bound
     // and will receive ours.
-    if !wait_for_startup(socket, &mut child, deadline) {
+    if !wait_for_startup_collecting(socket, &mut child, deadline, &mut datagrams) {
         match child.try_wait().expect("try_wait scripted") {
             Some(status) => {
                 let err = drain_stderr(&mut child);
@@ -458,16 +500,17 @@ fn run_scripted_attempt(
     let mut seq = 1;
     send_ping(socket, target, seq, false); // connect, peer starts unmuted (no event)
     seq += 1;
-    drain_for(socket, Duration::from_millis(300));
+    drain_for_collecting(socket, Duration::from_millis(300), &mut datagrams);
     send_ping(socket, target, seq, true); // -> peer_muted true
     seq += 1;
-    drain_for(socket, Duration::from_millis(300));
+    drain_for_collecting(socket, Duration::from_millis(300), &mut datagrams);
     send_ping(socket, target, seq, false); // -> peer_muted false, then we go silent
 
     loop {
         if let Some(status) = child.try_wait().expect("try_wait scripted") {
             if status.success() {
-                return Some(std::fs::read(&events).expect("read scripted events"));
+                let events = std::fs::read(&events).expect("read scripted events");
+                return Some((events, datagrams));
             }
             let err = drain_stderr(&mut child);
             if is_bind_failure(&err) {
@@ -482,7 +525,7 @@ fn run_scripted_attempt(
                 drain_stderr(&mut child)
             );
         }
-        drain_for(socket, Duration::from_millis(20));
+        drain_for_collecting(socket, Duration::from_millis(20), &mut datagrams);
     }
 }
 
@@ -718,6 +761,15 @@ fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
 }
 
 fn wait_for_startup(socket: &UdpSocket, child: &mut Child, deadline: Instant) -> bool {
+    wait_for_startup_collecting(socket, child, deadline, &mut Vec::new())
+}
+
+fn wait_for_startup_collecting(
+    socket: &UdpSocket,
+    child: &mut Child,
+    deadline: Instant,
+    datagrams: &mut Vec<Vec<u8>>,
+) -> bool {
     let mut buf = [0u8; 65_536];
     loop {
         if child.try_wait().expect("try_wait startup").is_some() || Instant::now() >= deadline {
@@ -726,13 +778,18 @@ fn wait_for_startup(socket: &UdpSocket, child: &mut Child, deadline: Instant) ->
         socket
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        if socket.recv_from(&mut buf).is_ok() {
+        if let Ok((len, _)) = socket.recv_from(&mut buf) {
+            datagrams.push(buf[..len].to_vec());
             return true;
         }
     }
 }
 
 fn drain_for(socket: &UdpSocket, dur: Duration) {
+    drain_for_collecting(socket, dur, &mut Vec::new());
+}
+
+fn drain_for_collecting(socket: &UdpSocket, dur: Duration, datagrams: &mut Vec<Vec<u8>>) {
     let end = Instant::now() + dur;
     let mut buf = [0u8; 65_536];
     loop {
@@ -742,7 +799,9 @@ fn drain_for(socket: &UdpSocket, dur: Duration) {
         }
         let slice = (end - now).min(Duration::from_millis(20));
         socket.set_read_timeout(Some(slice)).unwrap();
-        let _ = socket.recv(&mut buf); // discard the instance's audio + pings
+        if let Ok(len) = socket.recv(&mut buf) {
+            datagrams.push(buf[..len].to_vec());
+        }
     }
 }
 

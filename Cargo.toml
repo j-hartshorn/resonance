@@ -21,3 +21,7 @@ tokio = { version = "1.52.3", features = ["rt", "macros", "time"] }
 
 [dev-dependencies]
 insta = "1.48.0"
+
+# Unoptimised libopus starves realtime E2E pacing; cmake maps opt-level 0 to a Debug C build.
+[profile.dev.package.opusic-sys]
+opt-level = 3
