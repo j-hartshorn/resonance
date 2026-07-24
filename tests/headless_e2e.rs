@@ -56,12 +56,52 @@ const DEFAULT_NEAR_SQ_440: f64 = 0.3072; // |H_L(0deg, 440)|^2 (sink B)
 // every channel (default 11-15/20, seat 14-15/20); even 0.02 tail-flakes on default sink A under
 // full-suite load. The dominance claim is carried by the near/far ratio (seat run) and the >=10x
 // own-tone check (default run) - both common-mode-robust; this floor only has to defeat silence.
+//
+// Post-codec remeasurement (2026-07-23): three runs using the same 20 Goertzel windows through
+// the v3 Opus wire (VOIP, 40 kbps, 10 ms). Minimum peer-energy/floor margins were 1.62x/0.65x
+// (default sinks A/B) and 0.17x/2.89x (seat sinks A/B); sub-1x values were isolated realtime
+// dropout windows absorbed by the 18/20 rule. Own-tone-below-floor margins were 86.6x/72.5x.
+// Minimum seat near/far ratios were 23.37x/9.89x, retaining approximately 4x over K_A/K_B.
+// The fixed-file BRIR DFTs are codec-independent; no threshold changed.
+//
+// Dropout-rate classification (2026-07-23): the seat run twice failed at 17/20 on sink B during
+// codec-era verification (floor sub-check, not the near/far ratio). Matched experiment on this
+// machine: pre-codec baseline (3004bd0) 10/10 green; codec branch with the dev-profile Debug C
+// build of libopus 9/10 (one 17/20); with opusic-sys built at opt-level 3 under the dev profile
+// (Cargo.toml [profile.dev.package.opusic-sys]) 15/15 green. Unoptimised libopus starved
+// realtime pacing under test load; release builds were never affected.
 const FLOOR_COEFF: f64 = 0.01;
 
 #[derive(Clone, Copy)]
 enum Ear {
     Left,
     Right,
+}
+
+#[test]
+fn audio_datagram_size_check_rejects_v3_pcm_sized_payload() {
+    let mut old_v3_audio = vec![0; 1_942];
+    old_v3_audio[0] = 3;
+    old_v3_audio[1] = 1;
+    let result = std::panic::catch_unwind(|| assert_audio_datagrams_fit(&[old_v3_audio]));
+
+    assert!(result.is_err(), "1,942-byte audio datagram was accepted");
+}
+
+fn assert_audio_datagrams_fit(datagrams: &[Vec<u8>]) {
+    let mut audio_seen = false;
+    for datagram in datagrams
+        .iter()
+        .filter(|datagram| datagram.get(1) == Some(&1))
+    {
+        audio_seen = true;
+        assert!(
+            datagram.len() <= 300,
+            "audio datagram was {} bytes, exceeding 300 bytes",
+            datagram.len()
+        );
+    }
+    assert!(audio_seen, "no audio datagrams received");
 }
 
 #[test]
@@ -174,9 +214,10 @@ fn scripted_peer_sees_mute_transitions_and_clean_exit() {
     let s_addr = socket.local_addr().expect("test peer local addr");
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    let events = with_retries(|attempt| {
+    let (events, datagrams) = with_retries(|attempt| {
         run_scripted_attempt(deadline, &dir, attempt, &socket, s_addr, &fixture)
     });
+    assert_audio_datagrams_fit(&datagrams);
 
     let events = String::from_utf8(events).expect("event log is utf-8");
     let log = parse_log(&events);
@@ -237,9 +278,9 @@ fn stalled_peer_exit_after_gone() {
     );
 }
 
-// A v1 peer sends this many datagrams before the real v2 pings arrive; each must
+// A v2 peer sends this many datagrams before the real v3 pings arrive; each must
 // fail to decode (raising malformed) without ever connecting.
-const V1_DATAGRAMS: u64 = 5;
+const V2_DATAGRAMS: u64 = 5;
 
 #[test]
 fn mixed_version_peer_never_connects_while_malformed_rises() {
@@ -265,15 +306,15 @@ fn mixed_version_peer_never_connects_while_malformed_rises() {
         .position(|l| l.event == "peer_connected")
         .expect("peer_connected present");
 
-    // Every v1 datagram is from the peer address and fails to decode, so malformed
-    // reaches V1_DATAGRAMS on a stats line emitted before the v2 pings connect.
+    // Every v2 datagram is from the peer address and fails to decode, so malformed
+    // reaches V2_DATAGRAMS on a stats line emitted before the v3 pings connect.
     let malformed_before: Vec<u64> = log[..connected]
         .iter()
         .filter_map(|l| l.counters.map(|c| c[3]))
         .collect();
     assert!(
-        malformed_before.iter().any(|&m| m >= V1_DATAGRAMS),
-        "a pre-connect stats line records malformed >= {V1_DATAGRAMS}: {malformed_before:?}"
+        malformed_before.iter().any(|&m| m >= V2_DATAGRAMS),
+        "a pre-connect stats line records malformed >= {V2_DATAGRAMS}: {malformed_before:?}"
     );
 
     let first_malformed = log
@@ -427,14 +468,15 @@ fn run_scripted_attempt(
     socket: &UdpSocket,
     s_addr: SocketAddr,
     fixture: &Path,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let port = free_port();
     let events = dir.file(&format!("scripted_events_{attempt}.jsonl"));
     let mut child = spawn_instance(port, s_addr, fixture, None, &events);
+    let mut datagrams = Vec::new();
 
     // The instance pings from startup, so a first datagram proves it is bound
     // and will receive ours.
-    if !wait_for_startup(socket, &mut child, deadline) {
+    if !wait_for_startup_collecting(socket, &mut child, deadline, &mut datagrams) {
         match child.try_wait().expect("try_wait scripted") {
             Some(status) => {
                 let err = drain_stderr(&mut child);
@@ -458,16 +500,17 @@ fn run_scripted_attempt(
     let mut seq = 1;
     send_ping(socket, target, seq, false); // connect, peer starts unmuted (no event)
     seq += 1;
-    drain_for(socket, Duration::from_millis(300));
+    drain_for_collecting(socket, Duration::from_millis(300), &mut datagrams);
     send_ping(socket, target, seq, true); // -> peer_muted true
     seq += 1;
-    drain_for(socket, Duration::from_millis(300));
+    drain_for_collecting(socket, Duration::from_millis(300), &mut datagrams);
     send_ping(socket, target, seq, false); // -> peer_muted false, then we go silent
 
     loop {
         if let Some(status) = child.try_wait().expect("try_wait scripted") {
             if status.success() {
-                return Some(std::fs::read(&events).expect("read scripted events"));
+                let events = std::fs::read(&events).expect("read scripted events");
+                return Some((events, datagrams));
             }
             let err = drain_stderr(&mut child);
             if is_bind_failure(&err) {
@@ -482,7 +525,7 @@ fn run_scripted_attempt(
                 drain_stderr(&mut child)
             );
         }
-        drain_for(socket, Duration::from_millis(20));
+        drain_for_collecting(socket, Duration::from_millis(20), &mut datagrams);
     }
 }
 
@@ -553,8 +596,8 @@ fn run_stalled_attempt(
     }
 }
 
-/// Spawns one instance, feeds it only v1 traffic (which never connects), then the
-/// real v2 pings, then goes silent so the liveness timeout drives the clean exit.
+/// Spawns one instance, feeds it only v2 traffic (which never connects), then the
+/// real v3 pings, then goes silent so the liveness timeout drives the clean exit.
 /// Returns the flushed event log on a clean exit, `None` on a bind failure.
 fn run_mixed_version_attempt(
     deadline: Instant,
@@ -588,16 +631,16 @@ fn run_mixed_version_attempt(
     }
 
     let target = peer(port);
-    // Phase 1: only v1 traffic, spread over >2 s so a stats line lands mid-phase.
-    // The instance stays Waiting while malformed climbs to V1_DATAGRAMS.
-    for seq in 0..(V1_DATAGRAMS - 1) {
-        send_v1_ping(socket, target, seq, false);
+    // Phase 1: only v2 traffic, spread over >2 s so a stats line lands mid-phase.
+    // The instance stays Waiting while malformed climbs to V2_DATAGRAMS.
+    for seq in 0..(V2_DATAGRAMS - 1) {
+        send_v2_ping(socket, target, seq, false);
         drain_for(socket, Duration::from_millis(400));
     }
-    send_v1_audio(socket, target);
+    send_v2_audio(socket, target);
     drain_for(socket, Duration::from_millis(1200));
 
-    // Phase 2: valid v2 pings connect, then silence lets the liveness timeout exit.
+    // Phase 2: valid v3 pings connect, then silence lets the liveness timeout exit.
     let mut seq = 1;
     send_ping(socket, target, seq, false);
     for _ in 0..2 {
@@ -718,6 +761,15 @@ fn with_retries<T>(mut attempt: impl FnMut(u32) -> Option<T>) -> T {
 }
 
 fn wait_for_startup(socket: &UdpSocket, child: &mut Child, deadline: Instant) -> bool {
+    wait_for_startup_collecting(socket, child, deadline, &mut Vec::new())
+}
+
+fn wait_for_startup_collecting(
+    socket: &UdpSocket,
+    child: &mut Child,
+    deadline: Instant,
+    datagrams: &mut Vec<Vec<u8>>,
+) -> bool {
     let mut buf = [0u8; 65_536];
     loop {
         if child.try_wait().expect("try_wait startup").is_some() || Instant::now() >= deadline {
@@ -726,13 +778,18 @@ fn wait_for_startup(socket: &UdpSocket, child: &mut Child, deadline: Instant) ->
         socket
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        if socket.recv_from(&mut buf).is_ok() {
+        if let Ok((len, _)) = socket.recv_from(&mut buf) {
+            datagrams.push(buf[..len].to_vec());
             return true;
         }
     }
 }
 
 fn drain_for(socket: &UdpSocket, dur: Duration) {
+    drain_for_collecting(socket, dur, &mut Vec::new());
+}
+
+fn drain_for_collecting(socket: &UdpSocket, dur: Duration, datagrams: &mut Vec<Vec<u8>>) {
     let end = Instant::now() + dur;
     let mut buf = [0u8; 65_536];
     loop {
@@ -742,7 +799,9 @@ fn drain_for(socket: &UdpSocket, dur: Duration) {
         }
         let slice = (end - now).min(Duration::from_millis(20));
         socket.set_read_timeout(Some(slice)).unwrap();
-        let _ = socket.recv(&mut buf); // discard the instance's audio + pings
+        if let Ok(len) = socket.recv(&mut buf) {
+            datagrams.push(buf[..len].to_vec());
+        }
     }
 }
 
@@ -859,7 +918,7 @@ fn send_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool)
 
 fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence: u64, seat: u8) {
     let mut bytes = Vec::with_capacity(24);
-    bytes.push(2); // version
+    bytes.push(3); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -872,7 +931,7 @@ fn send_claim_ping(socket: &UdpSocket, target: SocketAddr, epoch: u64, sequence:
 
 fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(24);
-    bytes.push(2); // version
+    bytes.push(3); // version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -883,29 +942,30 @@ fn encode_ping(epoch: u64, sequence: u64, muted: bool) -> Vec<u8> {
     bytes
 }
 
-// v1 datagrams (the superseded protocol): a v2 binary rejects them on the version
-// byte alone, so each one increments malformed and never connects.
-fn send_v1_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
-    let mut bytes = Vec::with_capacity(23);
-    bytes.push(1); // v1 version
+// v2 datagrams use the complete old wire layout; a v3 binary rejects them on the
+// version byte alone, so each one increments malformed and never connects.
+fn send_v2_ping(socket: &UdpSocket, target: SocketAddr, sequence: u64, muted: bool) {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.push(2); // v2 version
     bytes.push(2); // type: ping
     bytes.extend_from_slice(&7u64.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
     bytes.extend_from_slice(&[0u8; 4]); // bytes 18-21 reserved
     bytes.push(u8::from(muted)); // byte 22 mute flag
-    debug_assert_eq!(bytes.len(), 23);
-    socket.send_to(&bytes, target).expect("send v1 ping");
+    bytes.push(255); // byte 23 seat: unclaimed
+    debug_assert_eq!(bytes.len(), 24);
+    socket.send_to(&bytes, target).expect("send v2 ping");
 }
 
-fn send_v1_audio(socket: &UdpSocket, target: SocketAddr) {
+fn send_v2_audio(socket: &UdpSocket, target: SocketAddr) {
     let mut bytes = Vec::new();
-    bytes.push(1); // v1 version
+    bytes.push(2); // v2 version
     bytes.push(1); // type: audio
     bytes.extend_from_slice(&7u64.to_le_bytes()); // epoch
     bytes.extend_from_slice(&0u64.to_le_bytes()); // sequence
     bytes.extend_from_slice(&RATE.to_le_bytes()); // rate
     bytes.extend_from_slice(&0.25f32.to_le_bytes()); // one sample
-    socket.send_to(&bytes, target).expect("send v1 audio");
+    socket.send_to(&bytes, target).expect("send v2 audio");
 }
 
 // --- Fixtures and WAV IO ---------------------------------------------------

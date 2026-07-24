@@ -1,21 +1,19 @@
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const TYPE_AUDIO: u8 = 1;
 const TYPE_PING: u8 = 2;
-const AUDIO_HEADER_LEN: usize = 22;
+const AUDIO_HEADER_LEN: usize = 18;
 const PING_LEN: usize = 24;
+const PING_MUTE_OFFSET: usize = 22;
 const SEAT_UNCLAIMED: u8 = 255;
 const MAX_SEAT: u8 = 5;
-pub(crate) const MIN_SAMPLE_RATE: u32 = 8_000;
-pub(crate) const MAX_SAMPLE_RATE: u32 = 192_000;
-const MAX_PAYLOAD_MS: u64 = 100;
+const MAX_OPUS_PACKET_BYTES: usize = 1_275;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Packet {
     Audio {
         epoch: u64,
         sequence: u64,
-        rate: u32,
-        samples: Vec<f32>,
+        payload: Vec<u8>,
     },
     Ping {
         epoch: u64,
@@ -25,16 +23,13 @@ pub(crate) enum Packet {
     },
 }
 
-pub(crate) fn encode_audio(epoch: u64, sequence: u64, rate: u32, samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(AUDIO_HEADER_LEN + samples.len() * 4);
+pub(crate) fn encode_audio(epoch: u64, sequence: u64, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(AUDIO_HEADER_LEN + payload.len());
     bytes.push(VERSION);
     bytes.push(TYPE_AUDIO);
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes.extend_from_slice(&rate.to_le_bytes());
-    for &sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
+    bytes.extend_from_slice(payload);
     bytes
 }
 
@@ -45,8 +40,8 @@ pub(crate) fn encode_ping(epoch: u64, sequence: u64, muted: bool, seat: Option<u
     bytes.push(TYPE_PING);
     bytes.extend_from_slice(&epoch.to_le_bytes());
     bytes.extend_from_slice(&sequence.to_le_bytes());
-    // Bytes 18-21 are reserved so the mute flag aligns to byte 22, past audio's rate field.
-    bytes.resize(AUDIO_HEADER_LEN, 0);
+    // Bytes 18-21 are reserved; mute and seat remain at their established offsets.
+    bytes.resize(PING_MUTE_OFFSET, 0);
     bytes.push(u8::from(muted));
     bytes.push(seat.unwrap_or(SEAT_UNCLAIMED));
     bytes
@@ -72,31 +67,14 @@ fn decode_audio(datagram: &[u8]) -> Option<Packet> {
     }
     let epoch = u64::from_le_bytes(datagram[2..10].try_into().unwrap());
     let sequence = u64::from_le_bytes(datagram[10..18].try_into().unwrap());
-    let rate = u32::from_le_bytes(datagram[18..22].try_into().unwrap());
-    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&rate) {
-        return None;
-    }
     let payload = &datagram[AUDIO_HEADER_LEN..];
-    if payload.is_empty() || !payload.len().is_multiple_of(4) {
+    if payload.is_empty() || payload.len() > MAX_OPUS_PACKET_BYTES {
         return None;
-    }
-    let sample_count = payload.len() / 4;
-    if sample_count as u64 * 1000 > rate as u64 * MAX_PAYLOAD_MS {
-        return None;
-    }
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in payload.chunks_exact(4) {
-        let sample = f32::from_le_bytes(chunk.try_into().unwrap());
-        if !sample.is_finite() || sample.abs() > crate::audio::MAX_AMPLITUDE {
-            return None;
-        }
-        samples.push(sample);
     }
     Some(Packet::Audio {
         epoch,
         sequence,
-        rate,
-        samples,
+        payload: payload.to_vec(),
     })
 }
 
@@ -106,12 +84,12 @@ fn decode_ping(datagram: &[u8]) -> Option<Packet> {
     }
     let epoch = u64::from_le_bytes(datagram[2..10].try_into().unwrap());
     let sequence = u64::from_le_bytes(datagram[10..18].try_into().unwrap());
-    let muted = match datagram[AUDIO_HEADER_LEN] {
+    let muted = match datagram[PING_MUTE_OFFSET] {
         0 => false,
         1 => true,
         _ => return None,
     };
-    let seat = match datagram[AUDIO_HEADER_LEN + 1] {
+    let seat = match datagram[PING_MUTE_OFFSET + 1] {
         SEAT_UNCLAIMED => None,
         s if s <= MAX_SEAT => Some(s),
         _ => return None,
@@ -127,23 +105,17 @@ fn decode_ping(datagram: &[u8]) -> Option<Packet> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::MAX_AMPLITUDE;
-
-    fn audio_datagram(rate: u32, sample_count: usize) -> Vec<u8> {
-        encode_audio(7, 3, rate, &vec![0.0; sample_count])
-    }
 
     #[test]
-    fn audio_round_trip_preserves_fields() {
-        let samples = vec![0.0, 0.5, -0.5, 1.0];
-        let bytes = encode_audio(42, 7, 44_100, &samples);
+    fn audio_round_trip_preserves_fields_and_payload() {
+        let payload = vec![0x78, 0x01, 0xab, 0xcd];
+        let bytes = encode_audio(42, 7, &payload);
         assert_eq!(
             decode(&bytes),
             Some(Packet::Audio {
                 epoch: 42,
                 sequence: 7,
-                rate: 44_100,
-                samples,
+                payload,
             })
         );
     }
@@ -170,15 +142,13 @@ mod tests {
     fn audio_layout_matches_documented_offsets() {
         let epoch = 0x0102_0304_0506_0708;
         let sequence = 0x1112_1314_1516_1718;
-        let rate = 48_000;
-        let first = 0.25f32;
-        let bytes = encode_audio(epoch, sequence, rate, &[first, -0.5]);
-        assert_eq!(bytes[0], 2);
+        let payload = [0x78, 0xaa];
+        let bytes = encode_audio(epoch, sequence, &payload);
+        assert_eq!(bytes[0], 3);
         assert_eq!(bytes[1], 1);
         assert_eq!(&bytes[2..10], &epoch.to_le_bytes());
         assert_eq!(&bytes[10..18], &sequence.to_le_bytes());
-        assert_eq!(&bytes[18..22], &rate.to_le_bytes());
-        assert_eq!(&bytes[22..26], &first.to_le_bytes());
+        assert_eq!(&bytes[18..], &payload);
     }
 
     #[test]
@@ -187,7 +157,7 @@ mod tests {
         let sequence = 0x1112_1314_1516_1718;
         let bytes = encode_ping(epoch, sequence, true, Some(4));
         assert_eq!(bytes.len(), 24);
-        assert_eq!(bytes[0], 2);
+        assert_eq!(bytes[0], 3);
         assert_eq!(bytes[1], 2);
         assert_eq!(&bytes[2..10], &epoch.to_le_bytes());
         assert_eq!(&bytes[10..18], &sequence.to_le_bytes());
@@ -199,14 +169,31 @@ mod tests {
     #[test]
     fn datagram_shorter_than_two_bytes_rejected() {
         assert_eq!(decode(&[]), None);
-        assert_eq!(decode(&[1]), None);
+        assert_eq!(decode(&[3]), None);
     }
 
     #[test]
-    fn audio_below_minimum_length_rejected() {
-        let mut bytes = encode_audio(1, 1, 48_000, &[0.0]);
-        bytes.truncate(21);
+    fn audio_below_header_length_rejected() {
+        let mut bytes = encode_audio(1, 1, &[0x78]);
+        bytes.truncate(AUDIO_HEADER_LEN - 1);
         assert_eq!(decode(&bytes), None);
+    }
+
+    #[test]
+    fn empty_audio_payload_rejected() {
+        let bytes = encode_audio(1, 1, &[]);
+        assert_eq!(bytes.len(), AUDIO_HEADER_LEN);
+        assert_eq!(decode(&bytes), None);
+    }
+
+    #[test]
+    fn maximum_opus_payload_accepted() {
+        assert!(decode(&encode_audio(1, 1, &[0x78; 1_275])).is_some());
+    }
+
+    #[test]
+    fn oversized_opus_payload_rejected() {
+        assert_eq!(decode(&encode_audio(1, 1, &[0x78; 1_276])), None);
     }
 
     #[test]
@@ -226,8 +213,8 @@ mod tests {
 
     #[test]
     fn unknown_version_rejected() {
-        for version in [0u8, 1, 3] {
-            let mut bytes = encode_audio(1, 1, 48_000, &[0.0]);
+        for version in [0u8, 1, 2, 4] {
+            let mut bytes = encode_audio(1, 1, &[0x78]);
             bytes[0] = version;
             assert_eq!(decode(&bytes), None);
         }
@@ -235,75 +222,9 @@ mod tests {
 
     #[test]
     fn unknown_type_rejected() {
-        let mut bytes = encode_audio(1, 1, 48_000, &[0.0]);
+        let mut bytes = encode_audio(1, 1, &[0x78]);
         bytes[1] = 3;
         assert_eq!(decode(&bytes), None);
-    }
-
-    #[test]
-    fn rate_below_minimum_rejected() {
-        assert_eq!(decode(&audio_datagram(7_999, 1)), None);
-    }
-
-    #[test]
-    fn rate_at_minimum_accepted() {
-        assert!(decode(&audio_datagram(8_000, 1)).is_some());
-    }
-
-    #[test]
-    fn rate_above_maximum_rejected() {
-        assert_eq!(decode(&audio_datagram(192_001, 1)), None);
-    }
-
-    #[test]
-    fn rate_at_maximum_accepted() {
-        assert!(decode(&audio_datagram(192_000, 1)).is_some());
-    }
-
-    #[test]
-    fn empty_payload_rejected() {
-        let bytes = encode_audio(1, 1, 48_000, &[]);
-        assert_eq!(bytes.len(), 22);
-        assert_eq!(decode(&bytes), None);
-    }
-
-    #[test]
-    fn payload_not_multiple_of_four_rejected() {
-        let mut bytes = encode_audio(1, 1, 48_000, &[]);
-        bytes.push(0);
-        assert_eq!(decode(&bytes), None);
-    }
-
-    #[test]
-    fn payload_over_100ms_rejected() {
-        assert_eq!(decode(&audio_datagram(8_000, 801)), None);
-    }
-
-    #[test]
-    fn payload_at_100ms_accepted() {
-        assert!(decode(&audio_datagram(8_000, 800)).is_some());
-    }
-
-    #[test]
-    fn nan_sample_rejected() {
-        assert_eq!(decode(&encode_audio(1, 1, 48_000, &[f32::NAN])), None);
-    }
-
-    #[test]
-    fn infinite_sample_rejected() {
-        assert_eq!(decode(&encode_audio(1, 1, 48_000, &[f32::INFINITY])), None);
-    }
-
-    #[test]
-    fn sample_at_amplitude_bound_accepted() {
-        let bytes = encode_audio(1, 1, 48_000, &[MAX_AMPLITUDE, -MAX_AMPLITUDE]);
-        assert!(decode(&bytes).is_some());
-    }
-
-    #[test]
-    fn sample_beyond_amplitude_bound_rejected() {
-        let beyond = f32::from_bits(MAX_AMPLITUDE.to_bits() + 1);
-        assert_eq!(decode(&encode_audio(1, 1, 48_000, &[beyond])), None);
     }
 
     #[test]
@@ -323,14 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn v1_datagrams_of_both_types_rejected() {
+    fn v2_datagrams_of_both_types_rejected() {
         let mut ping = encode_ping(1, 1, false, Some(2));
-        ping[0] = 1;
-        assert_eq!(decode(&ping), None, "a v1 ping never decodes");
+        ping[0] = 2;
+        assert_eq!(decode(&ping), None, "a v2 ping never decodes");
 
-        let mut audio = encode_audio(1, 1, 48_000, &[0.5]);
-        audio[0] = 1;
-        assert_eq!(decode(&audio), None, "a v1 audio datagram never decodes");
+        let mut audio = Vec::new();
+        audio.push(2);
+        audio.push(TYPE_AUDIO);
+        audio.extend_from_slice(&1u64.to_le_bytes());
+        audio.extend_from_slice(&1u64.to_le_bytes());
+        audio.extend_from_slice(&48_000u32.to_le_bytes());
+        audio.extend_from_slice(&0.5f32.to_le_bytes());
+        assert_eq!(decode(&audio), None, "a v2 audio datagram never decodes");
     }
 
     #[test]

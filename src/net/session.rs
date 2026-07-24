@@ -31,6 +31,22 @@ pub(crate) struct Outcome {
     pub(crate) mute: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum Decision {
+    Adopt(Outcome),
+    Accept(Outcome),
+    Stale,
+}
+
+impl Decision {
+    fn outcome(self) -> Outcome {
+        match self {
+            Decision::Adopt(outcome) | Decision::Accept(outcome) => outcome,
+            Decision::Stale => stale(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Session {
     epoch: u64,
@@ -52,21 +68,15 @@ impl Session {
         self.muted
     }
 
+    pub(crate) fn classify(&self, packet: &Packet) -> Outcome {
+        self.decision(packet).outcome()
+    }
+
     pub(crate) fn apply(&mut self, packet: &Packet, now: Instant) -> Outcome {
-        match self.connection {
-            Connection::Waiting => self.adopt(packet, now, false),
-            Connection::Gone => self.adopt(packet, now, true),
-            Connection::Connected => {
-                let epoch = packet_epoch(packet);
-                if epoch > self.epoch {
-                    self.adopt(packet, now, true)
-                } else if epoch < self.epoch {
-                    stale()
-                } else {
-                    self.accept_current(packet, now)
-                }
-            }
-        }
+        let decision = self.decision(packet);
+        let outcome = decision.outcome();
+        self.commit(packet, now, decision);
+        outcome
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Transition> {
@@ -80,9 +90,67 @@ impl Session {
         None
     }
 
-    fn adopt(&mut self, packet: &Packet, now: Instant, reset: bool) -> Outcome {
-        let was_connected = self.connection == Connection::Connected;
-        let mute_before = self.muted;
+    fn decision(&self, packet: &Packet) -> Decision {
+        match self.connection {
+            Connection::Waiting => self.classify_adoption(packet, false),
+            Connection::Gone => self.classify_adoption(packet, true),
+            Connection::Connected => {
+                let epoch = packet_epoch(packet);
+                if epoch > self.epoch {
+                    self.classify_adoption(packet, true)
+                } else if epoch < self.epoch {
+                    Decision::Stale
+                } else {
+                    self.classify_current(packet)
+                }
+            }
+        }
+    }
+
+    fn classify_adoption(&self, packet: &Packet, reset: bool) -> Decision {
+        let muted = match packet {
+            Packet::Audio { .. } => false,
+            Packet::Ping { muted, .. } => *muted,
+        };
+        Decision::Adopt(Outcome {
+            verdict: Verdict::Accepted,
+            reset,
+            transition: (self.connection != Connection::Connected).then_some(Transition::Connected),
+            mute: (muted != self.muted).then_some(muted),
+        })
+    }
+
+    fn classify_current(&self, packet: &Packet) -> Decision {
+        match packet {
+            Packet::Audio { sequence, .. } if fresh(self.last_audio, *sequence) => {
+                Decision::Accept(Outcome {
+                    verdict: Verdict::Accepted,
+                    reset: false,
+                    transition: None,
+                    mute: None,
+                })
+            }
+            Packet::Ping {
+                sequence, muted, ..
+            } if fresh(self.last_ping, *sequence) => Decision::Accept(Outcome {
+                verdict: Verdict::Accepted,
+                reset: false,
+                transition: None,
+                mute: (self.muted != *muted).then_some(*muted),
+            }),
+            Packet::Audio { .. } | Packet::Ping { .. } => Decision::Stale,
+        }
+    }
+
+    fn commit(&mut self, packet: &Packet, now: Instant, decision: Decision) {
+        match decision {
+            Decision::Adopt(_) => self.commit_adoption(packet, now),
+            Decision::Accept(_) => self.commit_current(packet, now),
+            Decision::Stale => {}
+        }
+    }
+
+    fn commit_adoption(&mut self, packet: &Packet, now: Instant) {
         self.epoch = packet_epoch(packet);
         self.last_audio = None;
         self.last_ping = None;
@@ -98,49 +166,19 @@ impl Session {
         }
         self.connection = Connection::Connected;
         self.last_accepted = Some(now);
-        Outcome {
-            verdict: Verdict::Accepted,
-            reset,
-            transition: (!was_connected).then_some(Transition::Connected),
-            mute: (self.muted != mute_before).then_some(self.muted),
-        }
     }
 
-    fn accept_current(&mut self, packet: &Packet, now: Instant) -> Outcome {
+    fn commit_current(&mut self, packet: &Packet, now: Instant) {
         match packet {
-            Packet::Audio { sequence, .. } => {
-                if fresh(self.last_audio, *sequence) {
-                    self.last_audio = Some(*sequence);
-                    self.last_accepted = Some(now);
-                    Outcome {
-                        verdict: Verdict::Accepted,
-                        reset: false,
-                        transition: None,
-                        mute: None,
-                    }
-                } else {
-                    stale()
-                }
-            }
+            Packet::Audio { sequence, .. } => self.last_audio = Some(*sequence),
             Packet::Ping {
                 sequence, muted, ..
             } => {
-                if fresh(self.last_ping, *sequence) {
-                    self.last_ping = Some(*sequence);
-                    self.last_accepted = Some(now);
-                    let changed = self.muted != *muted;
-                    self.muted = *muted;
-                    Outcome {
-                        verdict: Verdict::Accepted,
-                        reset: false,
-                        transition: None,
-                        mute: changed.then_some(*muted),
-                    }
-                } else {
-                    stale()
-                }
+                self.last_ping = Some(*sequence);
+                self.muted = *muted;
             }
         }
+        self.last_accepted = Some(now);
     }
 }
 
@@ -171,8 +209,7 @@ mod tests {
         Packet::Audio {
             epoch,
             sequence,
-            rate: 48_000,
-            samples: vec![0.0],
+            payload: vec![0x78],
         }
     }
 
@@ -187,6 +224,42 @@ mod tests {
 
     fn timeout() -> Duration {
         Duration::from_millis(PEER_TIMEOUT_MS)
+    }
+
+    #[test]
+    fn classify_is_repeatable_and_leaves_session_state_unchanged() {
+        let mut s = Session::default();
+        let t0 = Instant::now();
+        s.apply(&ping(100, 0, true), t0);
+        s.apply(&audio(100, 5), t0);
+        let before = (
+            s.epoch,
+            s.last_audio,
+            s.last_ping,
+            s.connection,
+            s.muted,
+            s.last_accepted,
+        );
+        let packet = audio(200, 3);
+
+        let first = s.classify(&packet);
+        let second = s.classify(&packet);
+
+        assert_eq!(first, second);
+        assert_eq!(first.verdict, Verdict::Accepted);
+        assert!(first.reset);
+        assert_eq!(first.mute, Some(false));
+        assert_eq!(
+            (
+                s.epoch,
+                s.last_audio,
+                s.last_ping,
+                s.connection,
+                s.muted,
+                s.last_accepted,
+            ),
+            before
+        );
     }
 
     #[test]
