@@ -17,6 +17,7 @@ rubato = "4.0.0"
 rustfft = "6.4.1"
 sofar = { version = "0.3.0", default-features = false, features = ["dsp"] }
 sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274", version = "0.1.0" }
+str0m = { version = "0.21.0", default-features = false, features = ["aws-lc-rs"] }
 tokio = { version = "1.52.3", features = ["rt", "macros", "time"] }
 
 [dev-dependencies]
