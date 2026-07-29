@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
 use str0m::crypto::{Fingerprint, from_feature_flags};
 use str0m::format::{Codec, FormatParams, PayloadParams};
@@ -12,6 +13,16 @@ use str0m::{Candidate, CandidateKind, IceCreds, Rtc, RtcConfig, RtcError};
 
 const ALLOWED_RTCP_FEEDBACK: &str = "a=rtcp-fb:111 transport-cc";
 const MAX_CANDIDATES: usize = 16;
+
+pub(super) fn control_channel_config() -> ChannelConfig {
+    ChannelConfig {
+        label: "resonance-control".to_owned(),
+        ordered: true,
+        reliability: Reliability::Reliable,
+        negotiated: None,
+        protocol: "resonance-control-v1".to_owned(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -70,13 +81,14 @@ pub(super) fn rtc_config() -> RtcConfig {
     config
 }
 
-pub(super) fn create_offer(rtc: &mut Rtc) -> (SdpOffer, SdpPendingOffer) {
+pub(super) fn create_offer(rtc: &mut Rtc) -> (SdpOffer, SdpPendingOffer, ChannelId) {
     let mut changes = rtc.sdp_api();
     changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-    changes.add_channel("resonance-control".to_owned());
-    changes
+    let channel_id = changes.add_channel_with_config(control_channel_config());
+    let (offer, pending) = changes
         .apply()
-        .expect("initial SDP changes require an offer")
+        .expect("initial SDP changes require an offer");
+    (offer, pending, channel_id)
 }
 
 pub(super) fn accept_offer(rtc: &mut Rtc, offer: ValidatedOffer) -> Result<SdpAnswer, RtcError> {
@@ -530,7 +542,7 @@ mod tests {
             offerer.add_local_candidate(
                 Candidate::host("127.0.0.1:5000".parse::<SocketAddr>().unwrap(), "udp").unwrap(),
             );
-            let (offer, pending) = create_offer(&mut offerer);
+            let (offer, pending, _) = create_offer(&mut offerer);
             let offer_sdp = offer.to_sdp_string();
 
             let mut answerer = rtc_config().build(now);

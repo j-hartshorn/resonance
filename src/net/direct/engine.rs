@@ -1,14 +1,19 @@
+use std::collections::VecDeque;
+use std::fmt;
 use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use str0m::change::SdpPendingOffer;
+use str0m::channel::{ChannelData, ChannelId};
 use str0m::crypto::dtls::ProtocolVersion;
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcError};
 
+use super::Role;
+use super::control::{self, Message};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 
 const FRAME_SAMPLES: u64 = 480;
@@ -22,70 +27,136 @@ pub(super) enum NegotiatedDtlsVersion {
     Dtls12,
 }
 
+#[derive(Debug)]
+pub(super) enum Error {
+    Rtc(RtcError),
+    Control,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rtc(error) => error.fmt(formatter),
+            Self::Control => formatter.write_str("invalid control channel state"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<RtcError> for Error {
+    fn from(error: RtcError) -> Self {
+        Self::Rtc(error)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EngineEvent {
-    Connected {
+    DtlsConnected {
         dtls_version: NegotiatedDtlsVersion,
     },
+    SecureReady {
+        local_seat: u8,
+        peer_seat: u8,
+        peer_muted: bool,
+    },
+    PeerMuted(bool),
     Media {
         time: MediaTime,
         contiguous: bool,
         data: Arc<[u8]>,
     },
+    Closed,
 }
 
 pub(super) struct Engine {
     rtc: Rtc,
+    role: Role,
     now: Instant,
     next_timeout: Instant,
     transmits: Vec<Transmit>,
     events: Vec<EngineEvent>,
     audio_mid: Option<Mid>,
     pending_offer: Option<SdpPendingOffer>,
+    offered_control_channel: Option<ChannelId>,
+    control_channel: Option<ChannelId>,
+    transport_connected: bool,
+    local_initial_written: bool,
+    peer_initial_received: bool,
+    local_muted: bool,
+    peer_muted: bool,
+    ready: bool,
+    closing: bool,
     next_media_time: u64,
 }
 
+enum EventEffect {
+    None,
+    RtcMutation(Result<(), Error>),
+}
+
 impl Engine {
-    pub(super) fn new(now: Instant) -> Result<Self, RtcError> {
+    pub(super) fn new(now: Instant, role: Role) -> Result<Self, Error> {
         let mut engine = Self {
             rtc: sdp::rtc_config().build(now),
+            role,
             now,
             next_timeout: now,
             transmits: Vec::new(),
             events: Vec::new(),
             audio_mid: None,
             pending_offer: None,
+            offered_control_channel: None,
+            control_channel: None,
+            transport_connected: false,
+            local_initial_written: false,
+            peer_initial_received: false,
+            local_muted: false,
+            peer_muted: false,
+            ready: false,
+            closing: false,
             next_media_time: 0,
         };
         engine.drain()?;
         Ok(engine)
     }
 
-    pub(super) fn add_local_candidate(&mut self, address: SocketAddr) -> Result<bool, RtcError> {
-        let candidate = Candidate::host(address, "udp")?;
+    pub(super) fn add_local_candidate(&mut self, address: SocketAddr) -> Result<bool, Error> {
+        let candidate =
+            Candidate::host(address, "udp").map_err(|error| Error::Rtc(error.into()))?;
         self.mutate(move |rtc| Ok(rtc.add_local_candidate(candidate).is_some()))
     }
 
-    pub(super) fn create_offer(&mut self) -> Result<String, RtcError> {
-        let (offer, pending) = self.mutate(|rtc| Ok(sdp::create_offer(rtc)))?;
+    pub(super) fn create_offer(&mut self) -> Result<String, Error> {
+        if self.role != Role::Joiner || self.offered_control_channel.is_some() {
+            return Err(Error::Control);
+        }
+        let (offer, pending, channel_id) = self.mutate(|rtc| Ok(sdp::create_offer(rtc)))?;
         self.audio_mid = Some(offer.media_lines[0].mid());
         self.pending_offer = Some(pending);
+        self.offered_control_channel = Some(channel_id);
         Ok(offer.to_sdp_string())
     }
 
-    pub(super) fn accept_offer(&mut self, offer: ValidatedOffer) -> Result<String, RtcError> {
+    pub(super) fn accept_offer(&mut self, offer: ValidatedOffer) -> Result<String, Error> {
+        if self.role != Role::Minter {
+            return Err(Error::Control);
+        }
         let audio_mid = offer.audio_mid();
-        let answer = self.mutate(move |rtc| sdp::accept_offer(rtc, offer))?;
+        let answer = self.mutate(move |rtc| Ok(sdp::accept_offer(rtc, offer)?))?;
         self.audio_mid = Some(audio_mid);
         Ok(answer.to_sdp_string())
     }
 
-    pub(super) fn accept_answer(&mut self, answer: ValidatedAnswer) -> Result<(), RtcError> {
+    pub(super) fn accept_answer(&mut self, answer: ValidatedAnswer) -> Result<(), Error> {
+        if self.role != Role::Joiner {
+            return Err(Error::Control);
+        }
         let pending = self
             .pending_offer
             .take()
-            .ok_or(RtcError::ChangesOutOfOrder)?;
-        self.mutate(move |rtc| sdp::accept_answer(rtc, pending, answer))
+            .ok_or(Error::Rtc(RtcError::ChangesOutOfOrder))?;
+        self.mutate(move |rtc| Ok(sdp::accept_answer(rtc, pending, answer)?))
     }
 
     pub(super) fn handle_datagram(
@@ -94,33 +165,57 @@ impl Engine {
         source: SocketAddr,
         destination: SocketAddr,
         contents: &[u8],
-    ) -> Result<(), RtcError> {
-        let receive = Receive::new(Protocol::Udp, source, destination, contents)?;
+    ) -> Result<(), Error> {
+        let receive = Receive::new(Protocol::Udp, source, destination, contents)
+            .map_err(|error| Error::Rtc(error.into()))?;
         self.now = self.now.max(now);
         let now = self.now;
-        self.mutate(move |rtc| rtc.handle_input(Input::Receive(now, receive)))
+        self.mutate(move |rtc| Ok(rtc.handle_input(Input::Receive(now, receive))?))
     }
 
-    pub(super) fn handle_timeout(&mut self, now: Instant) -> Result<(), RtcError> {
+    pub(super) fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.now = self.now.max(now);
         let now = self.now;
-        self.mutate(move |rtc| rtc.handle_input(Input::Timeout(now)))
+        self.mutate(move |rtc| Ok(rtc.handle_input(Input::Timeout(now))?))
     }
 
-    pub(super) fn write_frame(&mut self, frame: &[u8]) -> Result<(), RtcError> {
-        let mid = self.audio_mid.ok_or(RtcError::NoSenderSource)?;
+    pub(super) fn write_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
+        if !self.ready {
+            return Ok(());
+        }
+        let mid = self.audio_mid.ok_or(Error::Rtc(RtcError::NoSenderSource))?;
         let now = self.now;
         let media_time = MediaTime::new(self.next_media_time, Frequency::FORTY_EIGHT_KHZ);
         self.mutate(|rtc| {
-            rtc.writer(mid).ok_or(RtcError::NoSenderSource)?.write(
+            Ok(rtc.writer(mid).ok_or(RtcError::NoSenderSource)?.write(
                 opus_pt(),
                 now,
                 media_time,
                 frame.to_vec(),
-            )
+            )?)
         })?;
         self.next_media_time += FRAME_SAMPLES;
         Ok(())
+    }
+
+    pub(super) fn set_muted(&mut self, muted: bool) -> Result<(), Error> {
+        self.local_muted = muted;
+        let Some(channel_id) = self.control_channel else {
+            return Ok(());
+        };
+        let bytes = control::encode(Message::MuteState { muted }).map_err(|_| Error::Control)?;
+        self.write_control(channel_id, &bytes)
+    }
+
+    pub(super) fn close(&mut self) -> Result<(), Error> {
+        self.closing = true;
+        if let Some(channel_id) = self.control_channel {
+            self.mutate(|rtc| {
+                rtc.direct_api().close_data_channel(channel_id);
+                Ok(())
+            })?;
+        }
+        self.mutate(|rtc| Ok(rtc.close()?))
     }
 
     pub(super) fn next_timeout(&self) -> Instant {
@@ -135,16 +230,61 @@ impl Engine {
         mem::take(&mut self.events)
     }
 
-    fn mutate<T>(
-        &mut self,
-        mutation: impl FnOnce(&mut Rtc) -> Result<T, RtcError>,
-    ) -> Result<T, RtcError> {
-        let result = mutation(&mut self.rtc);
-        let drained = self.drain();
-        result.and_then(|value| drained.map(|()| value))
+    fn write_control(&mut self, channel_id: ChannelId, bytes: &[u8]) -> Result<(), Error> {
+        self.mutate(|rtc| {
+            let mut channel = rtc.channel(channel_id).ok_or(Error::Control)?;
+            if channel.write(true, bytes)? {
+                Ok(())
+            } else {
+                Err(Error::Control)
+            }
+        })
     }
 
-    fn drain(&mut self) -> Result<(), RtcError> {
+    fn mutate<T>(
+        &mut self,
+        mutation: impl FnOnce(&mut Rtc) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = mutation(&mut self.rtc);
+        let drained = self.drain();
+        match result {
+            Ok(value) => drained.map(|()| value),
+            Err(error) => {
+                drained?;
+                Err(error)
+            }
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), Error> {
+        let mut queued = VecDeque::new();
+        loop {
+            self.poll_to_timeout(&mut queued)?;
+            let mut rtc_mutation = None;
+            while let Some(event) = queued.pop_front() {
+                match self.apply_event(event)? {
+                    EventEffect::None => {}
+                    EventEffect::RtcMutation(result) => {
+                        rtc_mutation = Some(result);
+                        break;
+                    }
+                }
+            }
+            let Some(result) = rtc_mutation else {
+                return Ok(());
+            };
+            let drained = self.poll_to_timeout(&mut queued);
+            match result {
+                Ok(()) => drained?,
+                Err(error) => {
+                    drained?;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn poll_to_timeout(&mut self, queued: &mut VecDeque<Event>) -> Result<(), Error> {
         loop {
             match self.rtc.poll_output()? {
                 Output::Timeout(timeout) => {
@@ -152,29 +292,119 @@ impl Engine {
                     return Ok(());
                 }
                 Output::Transmit(transmit) => self.transmits.push(transmit),
-                Output::Event(event) => self.record_event(event),
+                Output::Event(event) => queued.push_back(event),
             }
         }
     }
 
-    fn record_event(&mut self, event: Event) {
+    fn apply_event(&mut self, event: Event) -> Result<EventEffect, Error> {
         match event {
-            Event::Connected
-                if self.rtc.direct_api().dtls_protocol_version()
-                    == Some(ProtocolVersion::DTLS1_2) =>
-            {
-                self.events.push(EngineEvent::Connected {
+            Event::Connected => {
+                if self.rtc.direct_api().dtls_protocol_version() != Some(ProtocolVersion::DTLS1_2) {
+                    return Err(Error::Control);
+                }
+                self.transport_connected = true;
+                self.events.push(EngineEvent::DtlsConnected {
                     dtls_version: NegotiatedDtlsVersion::Dtls12,
                 });
+                self.maybe_ready();
+                Ok(EventEffect::None)
             }
-            Event::MediaData(data) if Some(data.mid) == self.audio_mid && data.pt == opus_pt() => {
+            Event::ChannelOpen(channel_id, label) => self.open_control(channel_id, label),
+            Event::ChannelData(data) => {
+                self.read_control(data)?;
+                Ok(EventEffect::None)
+            }
+            Event::ChannelClose(_) if self.closing => Ok(EventEffect::None),
+            Event::ChannelClose(_) => Err(Error::Control),
+            Event::MediaData(data)
+                if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
+            {
                 self.events.push(EngineEvent::Media {
                     time: data.time,
                     contiguous: data.contiguous,
                     data: data.data,
                 });
+                Ok(EventEffect::None)
             }
-            _ => {}
+            Event::Closed => {
+                self.events.push(EngineEvent::Closed);
+                Ok(EventEffect::None)
+            }
+            _ => Ok(EventEffect::None),
+        }
+    }
+
+    fn open_control(&mut self, channel_id: ChannelId, label: String) -> Result<EventEffect, Error> {
+        if self.control_channel.is_some()
+            || self.role == Role::Joiner && self.offered_control_channel != Some(channel_id)
+        {
+            return Err(Error::Control);
+        }
+        let expected = sdp::control_channel_config();
+        let bytes = control::encode(Message::InitialState {
+            seat: self.role.local_seat(),
+            muted: self.local_muted,
+        })
+        .map_err(|_| Error::Control)?;
+        let mut channel = self.rtc.channel(channel_id).ok_or(Error::Control)?;
+        if label != expected.label || channel.config() != Some(&expected) {
+            return Err(Error::Control);
+        }
+        let written = channel.write(true, &bytes).map_err(Error::Rtc);
+        let result = match written {
+            Ok(true) => {
+                self.control_channel = Some(channel_id);
+                self.local_initial_written = true;
+                self.maybe_ready();
+                Ok(())
+            }
+            Ok(false) => Err(Error::Control),
+            Err(error) => Err(error),
+        };
+        Ok(EventEffect::RtcMutation(result))
+    }
+
+    fn read_control(&mut self, data: ChannelData) -> Result<(), Error> {
+        if self.control_channel != Some(data.id) || !data.binary {
+            return Err(Error::Control);
+        }
+        match control::decode(&data.data).map_err(|_| Error::Control)? {
+            Message::InitialState { seat, muted }
+                if !self.ready
+                    && !self.peer_initial_received
+                    && seat == self.role.expected_peer_seat() =>
+            {
+                self.peer_initial_received = true;
+                self.peer_muted = muted;
+                self.maybe_ready();
+                Ok(())
+            }
+            Message::MuteState { muted } if self.ready => {
+                if muted != self.peer_muted {
+                    self.peer_muted = muted;
+                    self.events.push(EngineEvent::PeerMuted(muted));
+                }
+                Ok(())
+            }
+            _ => Err(Error::Control),
+        }
+    }
+
+    fn maybe_ready(&mut self) {
+        if !self.ready
+            && self.transport_connected
+            && self.rtc.is_connected()
+            && self.control_channel.is_some()
+            && self.local_initial_written
+            && self.peer_initial_received
+        {
+            self.ready = true;
+            self.events.push(EngineEvent::SecureReady {
+                local_seat: self.role.local_seat(),
+                peer_seat: self.role.expected_peer_seat(),
+                peer_muted: self.peer_muted,
+            });
         }
     }
 }
@@ -213,12 +443,18 @@ mod tests {
     }
 
     impl Pair {
-        fn negotiating() -> Result<Self, RtcError> {
+        fn negotiating() -> Result<Self, Error> {
+            Self::negotiating_with_mutes(false, false)
+        }
+
+        fn negotiating_with_mutes(left_muted: bool, right_muted: bool) -> Result<Self, Error> {
             let now = Instant::now();
             let left_address = "127.0.0.1:41000".parse().unwrap();
             let right_address = "127.0.0.1:41001".parse().unwrap();
-            let mut left = Engine::new(now)?;
-            let mut right = Engine::new(now)?;
+            let mut left = Engine::new(now, Role::Joiner)?;
+            let mut right = Engine::new(now, Role::Minter)?;
+            left.set_muted(left_muted)?;
+            right.set_muted(right_muted)?;
             assert!(left.add_local_candidate(left_address)?);
             assert!(right.add_local_candidate(right_address)?);
 
@@ -241,17 +477,43 @@ mod tests {
             })
         }
 
-        fn connected() -> Result<Self, RtcError> {
+        fn dtls_connected() -> Result<Self, Error> {
             let mut pair = Self::negotiating()?;
-            pair.pump_until(|pair| pair.both_connected())?;
+            pair.pump_until(|pair| pair.both_dtls_connected())?;
             Ok(pair)
         }
 
-        fn both_connected(&self) -> bool {
-            connected(&self.left_events) && connected(&self.right_events)
+        fn ready() -> Result<Self, Error> {
+            let mut pair = Self::negotiating()?;
+            pair.pump_until(|pair| pair.both_ready())?;
+            Ok(pair)
         }
 
-        fn pump_until(&mut self, done: impl Fn(&Self) -> bool) -> Result<(), RtcError> {
+        fn ready_with_mutes(left_muted: bool, right_muted: bool) -> Result<Self, Error> {
+            let mut pair = Self::negotiating_with_mutes(left_muted, right_muted)?;
+            pair.pump_until(|pair| pair.both_ready())?;
+            Ok(pair)
+        }
+
+        fn awaiting_joiner_initial() -> Result<Self, Error> {
+            let mut pair = Self::negotiating()?;
+            pair.pump_until(|pair| {
+                pair.left.control_channel.is_some() && pair.right.control_channel.is_some()
+            })?;
+            assert!(!ready(&pair.right_events));
+            pair.discard_pending_output();
+            Ok(pair)
+        }
+
+        fn both_dtls_connected(&self) -> bool {
+            dtls_connected(&self.left_events) && dtls_connected(&self.right_events)
+        }
+
+        fn both_ready(&self) -> bool {
+            ready(&self.left_events) && ready(&self.right_events)
+        }
+
+        fn pump_until(&mut self, done: impl Fn(&Self) -> bool) -> Result<(), Error> {
             for _ in 0..10_000 {
                 self.harvest_events();
                 if done(self) {
@@ -266,7 +528,7 @@ mod tests {
             panic!("deterministic pump did not converge")
         }
 
-        fn pump_until_error(&mut self) -> RtcError {
+        fn pump_until_error(&mut self) -> Error {
             for _ in 0..10_000 {
                 self.harvest_events();
                 match self.step() {
@@ -284,7 +546,7 @@ mod tests {
             panic!("expected DTLS failure")
         }
 
-        fn step(&mut self) -> Result<(), RtcError> {
+        fn step(&mut self) -> Result<(), Error> {
             let mut transmitted = false;
             for transmit in self.left.take_transmits() {
                 transmitted = true;
@@ -311,7 +573,7 @@ mod tests {
             Ok(())
         }
 
-        fn deliver(&mut self, from: Side, transmit: Transmit) -> Result<(), RtcError> {
+        fn deliver(&mut self, from: Side, transmit: Transmit) -> Result<(), Error> {
             let (source, destination) = match from {
                 Side::Left => (self.left_address, self.right_address),
                 Side::Right => (self.right_address, self.left_address),
@@ -350,10 +612,30 @@ mod tests {
         }
     }
 
-    fn connected(events: &[EngineEvent]) -> bool {
+    fn rejected_control(bytes: &[u8], binary: bool) {
+        let mut pair = Pair::awaiting_joiner_initial().unwrap();
+        let error = pair
+            .right
+            .read_control(ChannelData {
+                id: pair.right.control_channel.unwrap(),
+                binary,
+                data: bytes.to_vec(),
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::Control));
+        assert!(!ready(&pair.right_events));
+    }
+
+    fn dtls_connected(events: &[EngineEvent]) -> bool {
         events
             .iter()
-            .any(|event| matches!(event, EngineEvent::Connected { .. }))
+            .any(|event| matches!(event, EngineEvent::DtlsConnected { .. }))
+    }
+
+    fn ready(events: &[EngineEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::SecureReady { .. }))
     }
 
     fn opus_packet(frame_index: usize) -> Vec<u8> {
@@ -372,6 +654,16 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 EngineEvent::Media { time, data, .. } => Some((*time, data.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn peer_mutes(events: &[EngineEvent]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::PeerMuted(muted) => Some(*muted),
                 _ => None,
             })
             .collect()
@@ -396,13 +688,138 @@ mod tests {
     }
 
     #[test]
+    fn dtls_connection_alone_is_not_secure_readiness() {
+        let mut pair = Pair::dtls_connected().unwrap();
+
+        assert!(!ready(&pair.left_events));
+        assert!(!ready(&pair.right_events));
+        pair.pump_until(|pair| pair.both_ready()).unwrap();
+        assert!(pair.left_events.contains(&EngineEvent::SecureReady {
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted: false,
+        }));
+        assert!(pair.right_events.contains(&EngineEvent::SecureReady {
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: false,
+        }));
+        assert!(matches!(pair.left.create_offer(), Err(Error::Control)));
+        assert_eq!(
+            pair.left
+                .rtc
+                .channel(pair.left.control_channel.unwrap())
+                .unwrap()
+                .config(),
+            Some(&sdp::control_channel_config())
+        );
+        assert_eq!(
+            pair.right
+                .rtc
+                .channel(pair.right.control_channel.unwrap())
+                .unwrap()
+                .config(),
+            Some(&sdp::control_channel_config())
+        );
+    }
+
+    #[test]
+    fn initial_mute_state_is_part_of_secure_readiness() {
+        let pair = Pair::ready_with_mutes(true, false).unwrap();
+
+        assert!(pair.left_events.contains(&EngineEvent::SecureReady {
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted: false,
+        }));
+        assert!(pair.right_events.contains(&EngineEvent::SecureReady {
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: true,
+        }));
+    }
+
+    #[test]
+    fn mute_updates_are_ordered_bidirectional_and_idempotent() {
+        let mut pair = Pair::ready_with_mutes(true, false).unwrap();
+        pair.discard_pending_output();
+        pair.left_events.clear();
+        pair.right_events.clear();
+
+        pair.left.set_muted(false).unwrap();
+        pair.left.set_muted(true).unwrap();
+        pair.left.set_muted(true).unwrap();
+        pair.right.set_muted(true).unwrap();
+        pair.right.set_muted(false).unwrap();
+        pair.right.set_muted(false).unwrap();
+        pair.pump_until(|pair| {
+            peer_mutes(&pair.left_events).len() == 2 && peer_mutes(&pair.right_events).len() == 2
+        })
+        .unwrap();
+
+        assert_eq!(peer_mutes(&pair.left_events), [true, false]);
+        assert_eq!(peer_mutes(&pair.right_events), [false, true]);
+    }
+
+    #[test]
+    fn mute_change_after_channel_open_is_not_lost_before_local_readiness() {
+        let mut pair = Pair::awaiting_joiner_initial().unwrap();
+        assert!(!pair.right.ready);
+
+        pair.right.set_muted(true).unwrap();
+        pair.pump_until(|pair| pair.both_ready() && peer_mutes(&pair.left_events) == [true])
+            .unwrap();
+
+        assert!(pair.right.ready);
+        assert!(pair.left.peer_muted);
+    }
+
+    #[test]
+    fn wrong_malformed_oversized_and_text_control_messages_fail_before_readiness() {
+        let wrong_seat = control::encode(Message::InitialState {
+            seat: 0,
+            muted: false,
+        })
+        .unwrap();
+        rejected_control(&wrong_seat, true);
+        rejected_control(b"RSC1 malformed", true);
+        rejected_control(&[0; 65], true);
+        let initial = control::encode(Message::InitialState {
+            seat: 1,
+            muted: false,
+        })
+        .unwrap();
+        rejected_control(&initial, false);
+    }
+
+    #[test]
+    fn an_unexpected_channel_fails_before_readiness() {
+        let mut pair = Pair::negotiating().unwrap();
+        pair.left
+            .mutate(|rtc| {
+                rtc.direct_api()
+                    .create_data_channel(str0m::channel::ChannelConfig {
+                        label: "unexpected".to_owned(),
+                        ..Default::default()
+                    });
+                Ok(())
+            })
+            .unwrap();
+
+        let error = pair.pump_until_error();
+        assert!(matches!(error, Error::Control));
+        assert!(!ready(&pair.left_events));
+        assert!(!ready(&pair.right_events));
+    }
+
+    #[test]
     fn two_engines_complete_sdp_ice_and_negotiated_dtls_12() {
-        let pair = Pair::connected().unwrap();
+        let pair = Pair::dtls_connected().unwrap();
 
         for events in [&pair.left_events, &pair.right_events] {
             assert!(events.iter().any(|event| matches!(
                 event,
-                EngineEvent::Connected {
+                EngineEvent::DtlsConnected {
                     dtls_version: NegotiatedDtlsVersion::Dtls12
                 }
             )));
@@ -418,8 +835,52 @@ mod tests {
     }
 
     #[test]
+    fn media_is_dropped_before_readiness_and_not_queued() {
+        let dropped = opus_packet(0);
+        let mut pair = Pair::awaiting_joiner_initial().unwrap();
+        assert!(pair.left.ready);
+        assert!(!pair.right.ready);
+
+        pair.right.write_frame(&dropped).unwrap();
+        assert!(pair.right.take_transmits().is_empty());
+        assert_eq!(pair.right.next_media_time, 0);
+
+        pair.left.write_frame(&dropped).unwrap();
+        let mut media_transmits = Vec::new();
+        for _ in 0..100 {
+            media_transmits.extend(
+                pair.left
+                    .take_transmits()
+                    .into_iter()
+                    .filter(|transmit| transmit.contents[0] >> 6 == 2),
+            );
+            if !media_transmits.is_empty() {
+                break;
+            }
+            let deadline = pair.left.next_timeout();
+            pair.now = deadline.max(pair.now + Duration::from_millis(1));
+            pair.left.handle_timeout(pair.now).unwrap();
+        }
+        assert!(!media_transmits.is_empty());
+        for transmit in media_transmits {
+            pair.deliver(Side::Left, transmit).unwrap();
+        }
+        pair.harvest_events();
+        assert!(media(&pair.right_events).is_empty());
+
+        let mut ready_pair = Pair::ready().unwrap();
+        ready_pair.discard_pending_output();
+        let sent = opus_packet(1);
+        ready_pair.left.write_frame(&sent).unwrap();
+        ready_pair
+            .pump_until(|pair| !media(&pair.right_events).is_empty())
+            .unwrap();
+        assert_eq!(&*media(&ready_pair.right_events)[0].1, sent.as_slice());
+    }
+
+    #[test]
     fn reference_opus_frame_crosses_srtp_byte_identical_without_plaintext() {
-        let mut pair = Pair::connected().unwrap();
+        let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
         let packet = opus_packet(0);
 
@@ -440,7 +901,7 @@ mod tests {
 
     #[test]
     fn consecutive_frames_advance_media_time_by_480_on_the_48_khz_clock() {
-        let mut pair = Pair::connected().unwrap();
+        let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
 
         for frame_index in 0..2 {
@@ -460,8 +921,8 @@ mod tests {
         let now = Instant::now();
         let left_address = "127.0.0.1:41000".parse().unwrap();
         let right_address = "127.0.0.1:41001".parse().unwrap();
-        let mut left = Engine::new(now).unwrap();
-        let mut right = Engine::new(now).unwrap();
+        let mut left = Engine::new(now, Role::Joiner).unwrap();
+        let mut right = Engine::new(now, Role::Minter).unwrap();
         assert!(left.add_local_candidate(left_address).unwrap());
         assert!(right.add_local_candidate(right_address).unwrap());
 
@@ -485,13 +946,84 @@ mod tests {
 
         let error = pair.pump_until_error();
         assert!(error.to_string().contains("fingerprint"), "{error}");
-        assert!(!connected(&pair.left_events));
-        assert!(!connected(&pair.right_events));
+        assert!(!dtls_connected(&pair.left_events));
+        assert!(!dtls_connected(&pair.right_events));
+    }
+
+    #[test]
+    fn a_fresh_attempt_has_no_discarded_channel_or_mute_state() {
+        {
+            let mut discarded = Pair::awaiting_joiner_initial().unwrap();
+            let channel_id = discarded.right.control_channel.unwrap();
+            let error = discarded
+                .right
+                .read_control(ChannelData {
+                    id: channel_id,
+                    binary: true,
+                    data: b"malformed".to_vec(),
+                })
+                .unwrap_err();
+            assert!(matches!(error, Error::Control));
+        }
+
+        let fresh = Pair::ready().unwrap();
+        assert!(fresh.left.peer_initial_received);
+        assert!(fresh.right.peer_initial_received);
+        assert!(!fresh.left.peer_muted);
+        assert!(!fresh.right.peer_muted);
+        assert!(fresh.left_events.contains(&EngineEvent::SecureReady {
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted: false,
+        }));
+        assert!(fresh.right_events.contains(&EngineEvent::SecureReady {
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: false,
+        }));
+        assert!(peer_mutes(&fresh.left_events).is_empty());
+        assert!(peer_mutes(&fresh.right_events).is_empty());
+    }
+
+    #[test]
+    fn closing_the_control_channel_fails_the_attempt() {
+        let mut pair = Pair::awaiting_joiner_initial().unwrap();
+        let channel_id = pair.left.control_channel.unwrap();
+        let result = pair.left.mutate(|rtc| {
+            rtc.direct_api().close_data_channel(channel_id);
+            Ok(())
+        });
+        let error = match result {
+            Ok(()) => pair.pump_until_error(),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, Error::Control));
+        assert!(!ready(&pair.right_events));
+    }
+
+    #[test]
+    fn clean_close_drains_the_channel_and_dtls_close_notify() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+
+        pair.left.close().unwrap();
+        assert!(!pair.left.rtc.is_alive());
+        let transmits = pair.left.take_transmits();
+        assert!(transmits.iter().any(|transmit| {
+            transmit.contents.len() >= 3
+                && transmit.contents[0] == 21
+                && transmit.contents[1..3] == [0xfe, 0xfd]
+        }));
+        assert!(matches!(
+            pair.left.rtc.poll_output().unwrap(),
+            Output::Timeout(_)
+        ));
     }
 
     #[test]
     fn every_engine_mutation_is_drained_before_the_next_mutation() {
-        let mut pair = Pair::connected().unwrap();
+        let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
 
         let left_timeout = pair.left.next_timeout();
