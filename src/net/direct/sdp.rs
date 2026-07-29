@@ -6,7 +6,7 @@ use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::config::DtlsVersion;
 use str0m::crypto::{Fingerprint, from_feature_flags};
 use str0m::format::{Codec, FormatParams, PayloadParams};
-use str0m::media::{Direction, Frequency, MediaKind, Pt};
+use str0m::media::{Direction, Frequency, MediaKind, Mid, Pt};
 use str0m::net::Protocol;
 use str0m::{Candidate, CandidateKind, IceCreds, Rtc, RtcConfig, RtcError};
 
@@ -27,6 +27,10 @@ impl ValidatedOffer {
         let offer = SdpOffer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
         ParsedProfile::from_offer(&offer)?.validate(text.candidate_count)?;
         Ok(Self(offer))
+    }
+
+    pub(super) fn audio_mid(&self) -> Mid {
+        self.0.media_lines[0].mid()
     }
 }
 
