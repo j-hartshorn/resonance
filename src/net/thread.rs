@@ -13,13 +13,13 @@ use crate::audio::codec;
 use crate::audio::convolve::Convolver;
 use crate::audio::playback::{PlayoutProducer, ResetControl, crossfade_frames};
 use crate::audio::resample::StreamResampler;
+use crate::net::peer_audio::OutboundSender;
 use crate::net::protocol::{Packet, decode, encode_audio, encode_ping};
 use crate::net::session::{Connection, Session, Transition, Verdict};
 use crate::seat::relative_azimuth;
-use crate::tuning::{
-    AUDIO_FRAME_MS, CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS,
-    samples_at_rate,
-};
+#[cfg(test)]
+use crate::tuning::{AUDIO_FRAME_MS, samples_at_rate};
+use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
 const RECV_BUF_LEN: usize = 64 * 1024;
@@ -352,11 +352,7 @@ fn run(
 ) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     let mut pop = vec![0.0f32; POP_CHUNK];
-    let mut accum: Vec<f32> = Vec::new();
-    let mut resampler =
-        StreamResampler::new(capture_rate, 48_000).expect("capture rate supports send resampling");
-    let mut encoder = codec::Encoder::new().expect("Opus encoder initialises");
-    let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
+    let mut sender = OutboundSender::new(capture_rate);
     let ping_interval = Duration::from_millis(PING_INTERVAL_MS);
     let mut audio_seq: u64 = 0;
     let mut ping_seq: u64 = 0;
@@ -382,18 +378,18 @@ fn run(
         if send_stopped_now && !send_flushed {
             loop {
                 let popped = outbound.pop_slice(&mut pop);
-                resampler.push(&pop[..popped], &mut accum);
+                sender.push(&pop[..popped]);
                 if popped < pop.len() {
                     break;
                 }
             }
-            resampler.flush(&mut accum);
+            sender.finish();
 
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now {
-                accum.clear();
-            } else {
-                if !accum.is_empty() && (last_ping.is_none() || own_seat != last_pinged_seat) {
+                sender.reset_for_mute();
+            } else if let Some(payload) = sender.next_packet() {
+                if last_ping.is_none() || own_seat != last_pinged_seat {
                     let packet = encode_ping(epoch, ping_seq, muted_now, own_seat);
                     ping_seq += 1;
                     let _ = socket.send_to(&packet, peer);
@@ -401,21 +397,13 @@ fn run(
                     last_pinged_mute = muted_now;
                     last_pinged_seat = own_seat;
                 }
-                while accum.len() >= frame_len {
-                    let payload = encoder
-                        .encode(&accum[..frame_len])
-                        .expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
+                let packet = encode_audio(epoch, audio_seq, &payload);
+                audio_seq += 1;
+                let _ = socket.send_to(&packet, peer);
+                while let Some(payload) = sender.next_packet() {
+                    let packet = encode_audio(epoch, audio_seq, &payload);
                     audio_seq += 1;
                     let _ = socket.send_to(&packet, peer);
-                    accum.drain(..frame_len);
-                }
-                if !accum.is_empty() {
-                    accum.resize(frame_len, 0.0);
-                    let payload = encoder.encode(&accum).expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
-                    let _ = socket.send_to(&packet, peer);
-                    accum.clear();
                 }
             }
             send_flushed = true;
@@ -440,34 +428,35 @@ fn run(
 
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now && !prev_muted {
-                accum.clear();
-                resampler = StreamResampler::new(capture_rate, 48_000)
-                    .expect("capture rate supports send resampling");
+                sender.reset_for_mute();
             }
             prev_muted = muted_now;
 
             loop {
                 let popped = outbound.pop_slice(&mut pop);
-                resampler.push(&pop[..popped], &mut accum);
+                if !muted_now {
+                    sender.push(&pop[..popped]);
+                }
                 if popped < pop.len() {
                     break;
                 }
             }
-            while accum.len() >= frame_len {
+            loop {
                 // Re-read per frame: a backlog must not flush on a stale snapshot
                 // after [m] or a stop-sending signal.
                 if send_stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                if !muted.load(Ordering::Relaxed) {
-                    let payload = encoder
-                        .encode(&accum[..frame_len])
-                        .expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
-                    audio_seq += 1;
-                    let _ = socket.send_to(&packet, peer);
+                if muted.load(Ordering::Relaxed) {
+                    sender.reset_for_mute();
+                    break;
                 }
-                accum.drain(..frame_len);
+                let Some(payload) = sender.next_packet() else {
+                    break;
+                };
+                let packet = encode_audio(epoch, audio_seq, &payload);
+                audio_seq += 1;
+                let _ = socket.send_to(&packet, peer);
             }
         }
 

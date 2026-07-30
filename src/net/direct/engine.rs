@@ -15,6 +15,7 @@ use str0m::{Candidate, Event, Input, Output, Rtc, RtcError};
 use super::Role;
 use super::control::{self, Message};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
+use crate::net::peer_audio::OutboundSender;
 
 const FRAME_SAMPLES: u64 = 480;
 
@@ -87,6 +88,7 @@ pub(super) struct Engine {
     peer_muted: bool,
     ready: bool,
     closing: bool,
+    outbound: OutboundSender,
     next_media_time: u64,
 }
 
@@ -96,7 +98,7 @@ enum EventEffect {
 }
 
 impl Engine {
-    pub(super) fn new(now: Instant, role: Role) -> Result<Self, Error> {
+    pub(super) fn new(now: Instant, role: Role, capture_rate: u32) -> Result<Self, Error> {
         let mut engine = Self {
             rtc: sdp::rtc_config().build(now),
             role,
@@ -115,6 +117,7 @@ impl Engine {
             peer_muted: false,
             ready: false,
             closing: false,
+            outbound: OutboundSender::new(capture_rate),
             next_media_time: 0,
         };
         engine.drain()?;
@@ -179,27 +182,27 @@ impl Engine {
         self.mutate(move |rtc| Ok(rtc.handle_input(Input::Timeout(now))?))
     }
 
-    pub(super) fn write_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
-        if !self.ready {
-            return Ok(());
+    pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
+        if self.ready && !self.local_muted {
+            self.outbound.push(samples);
+            self.write_available_packets()?;
         }
-        let mid = self.audio_mid.ok_or(Error::Rtc(RtcError::NoSenderSource))?;
-        let now = self.now;
-        let media_time = MediaTime::new(self.next_media_time, Frequency::FORTY_EIGHT_KHZ);
-        self.mutate(|rtc| {
-            Ok(rtc.writer(mid).ok_or(RtcError::NoSenderSource)?.write(
-                opus_pt(),
-                now,
-                media_time,
-                frame.to_vec(),
-            )?)
-        })?;
-        self.next_media_time += FRAME_SAMPLES;
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), Error> {
+        if self.ready && !self.local_muted {
+            self.outbound.finish();
+            self.write_available_packets()?;
+        }
         Ok(())
     }
 
     pub(super) fn set_muted(&mut self, muted: bool) -> Result<(), Error> {
         self.local_muted = muted;
+        if muted {
+            self.outbound.reset_for_mute();
+        }
         let Some(channel_id) = self.control_channel else {
             return Ok(());
         };
@@ -228,6 +231,29 @@ impl Engine {
 
     pub(super) fn take_events(&mut self) -> Vec<EngineEvent> {
         mem::take(&mut self.events)
+    }
+
+    fn write_available_packets(&mut self) -> Result<(), Error> {
+        while let Some(packet) = self.outbound.next_packet() {
+            self.write_packet(&packet)?;
+        }
+        Ok(())
+    }
+
+    fn write_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        let mid = self.audio_mid.ok_or(Error::Rtc(RtcError::NoSenderSource))?;
+        let now = self.now;
+        let media_time = MediaTime::new(self.next_media_time, Frequency::FORTY_EIGHT_KHZ);
+        self.mutate(|rtc| {
+            Ok(rtc.writer(mid).ok_or(RtcError::NoSenderSource)?.write(
+                opus_pt(),
+                now,
+                media_time,
+                packet.to_vec(),
+            )?)
+        })?;
+        self.next_media_time += FRAME_SAMPLES;
+        Ok(())
     }
 
     fn write_control(&mut self, channel_id: ChannelId, bytes: &[u8]) -> Result<(), Error> {
@@ -414,7 +440,7 @@ mod tests {
     use std::f32::consts::TAU;
     use std::time::Duration;
 
-    use crate::audio::codec::Encoder as OpusEncoder;
+    use crate::net::peer_audio::OutboundSender;
 
     use super::*;
 
@@ -451,8 +477,8 @@ mod tests {
             let now = Instant::now();
             let left_address = "127.0.0.1:41000".parse().unwrap();
             let right_address = "127.0.0.1:41001".parse().unwrap();
-            let mut left = Engine::new(now, Role::Joiner)?;
-            let mut right = Engine::new(now, Role::Minter)?;
+            let mut left = Engine::new(now, Role::Joiner, 48_000)?;
+            let mut right = Engine::new(now, Role::Minter, 48_000)?;
             left.set_muted(left_muted)?;
             right.set_muted(right_muted)?;
             assert!(left.add_local_candidate(left_address)?);
@@ -638,15 +664,20 @@ mod tests {
             .any(|event| matches!(event, EngineEvent::SecureReady { .. }))
     }
 
-    fn opus_packet(frame_index: usize) -> Vec<u8> {
-        let frame = (0..480)
+    fn pcm_frame(frame_index: usize) -> Vec<f32> {
+        (0..480)
             .map(|sample| {
                 let index = frame_index * 480 + sample;
                 let time = index as f32 / SAMPLE_RATE;
                 0.2 * (TAU * 220.0 * time).sin() + 0.1 * (TAU * 880.0 * time).sin()
             })
-            .collect::<Vec<_>>();
-        OpusEncoder::new().unwrap().encode(&frame).unwrap().to_vec()
+            .collect()
+    }
+
+    fn outbound_packet(frame: &[f32]) -> Vec<u8> {
+        let mut sender = OutboundSender::new(48_000);
+        sender.push(frame);
+        sender.next_packet().unwrap()
     }
 
     fn media(events: &[EngineEvent]) -> Vec<(MediaTime, Arc<[u8]>)> {
@@ -836,16 +867,16 @@ mod tests {
 
     #[test]
     fn media_is_dropped_before_readiness_and_not_queued() {
-        let dropped = opus_packet(0);
+        let dropped = pcm_frame(0);
         let mut pair = Pair::awaiting_joiner_initial().unwrap();
         assert!(pair.left.ready);
         assert!(!pair.right.ready);
 
-        pair.right.write_frame(&dropped).unwrap();
+        pair.right.push_samples(&dropped).unwrap();
         assert!(pair.right.take_transmits().is_empty());
         assert_eq!(pair.right.next_media_time, 0);
 
-        pair.left.write_frame(&dropped).unwrap();
+        pair.left.push_samples(&dropped).unwrap();
         let mut media_transmits = Vec::new();
         for _ in 0..100 {
             media_transmits.extend(
@@ -870,32 +901,77 @@ mod tests {
 
         let mut ready_pair = Pair::ready().unwrap();
         ready_pair.discard_pending_output();
-        let sent = opus_packet(1);
-        ready_pair.left.write_frame(&sent).unwrap();
+        let sent = pcm_frame(1);
+        let expected = outbound_packet(&sent);
+        ready_pair.left.push_samples(&sent).unwrap();
         ready_pair
             .pump_until(|pair| !media(&pair.right_events).is_empty())
             .unwrap();
-        assert_eq!(&*media(&ready_pair.right_events)[0].1, sent.as_slice());
+        assert_eq!(&*media(&ready_pair.right_events)[0].1, expected.as_slice());
     }
 
     #[test]
-    fn reference_opus_frame_crosses_srtp_byte_identical_without_plaintext() {
+    fn finish_sends_one_zero_padded_pcm_tail() {
         let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
-        let packet = opus_packet(0);
+        let frame = pcm_frame(0);
+        let tail = &frame[..137];
+        let mut sender = OutboundSender::new(48_000);
+        sender.push(tail);
+        sender.finish();
+        let expected = sender.next_packet().unwrap();
 
-        pair.left.write_frame(&packet).unwrap();
+        pair.left.push_samples(tail).unwrap();
+        assert_eq!(pair.left.next_media_time, 0);
+        pair.left.finish().unwrap();
+        assert_eq!(pair.left.next_media_time, 480);
+        pair.pump_until(|pair| !media(&pair.right_events).is_empty())
+            .unwrap();
+
+        assert_eq!(&*media(&pair.right_events)[0].1, expected.as_slice());
+    }
+
+    #[test]
+    fn muting_drops_pending_pcm_before_unmute() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        let stale = pcm_frame(0);
+        let muted = pcm_frame(1);
+        let fresh = pcm_frame(2);
+        let expected = outbound_packet(&fresh);
+
+        pair.left.push_samples(&stale[..137]).unwrap();
+        pair.left.set_muted(true).unwrap();
+        pair.left.push_samples(&muted).unwrap();
+        pair.left.set_muted(false).unwrap();
+        pair.left.push_samples(&fresh).unwrap();
         pair.pump_until(|pair| !media(&pair.right_events).is_empty())
             .unwrap();
 
         let received = media(&pair.right_events);
-        assert_eq!(&*received[0].1, packet.as_slice());
+        assert_eq!(received.len(), 1);
+        assert_eq!(&*received[0].1, expected.as_slice());
+    }
+
+    #[test]
+    fn shared_pcm_sender_crosses_srtp_byte_identically() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        let frame = pcm_frame(0);
+        let expected = outbound_packet(&frame);
+
+        pair.left.push_samples(&frame).unwrap();
+
+        assert_eq!(pair.left.next_media_time, 480);
+        pair.pump_until(|pair| !media(&pair.right_events).is_empty())
+            .unwrap();
+        assert_eq!(&*media(&pair.right_events)[0].1, expected.as_slice());
         assert!(!pair.wire.is_empty());
         assert!(pair.wire.iter().all(|datagram| {
             !datagram
                 .contents
-                .windows(packet.len())
-                .any(|window| window == packet)
+                .windows(expected.len())
+                .any(|window| window == expected)
         }));
     }
 
@@ -905,7 +981,7 @@ mod tests {
         pair.discard_pending_output();
 
         for frame_index in 0..2 {
-            pair.left.write_frame(&opus_packet(frame_index)).unwrap();
+            pair.left.push_samples(&pcm_frame(frame_index)).unwrap();
             pair.pump_until(|pair| media(&pair.right_events).len() == frame_index + 1)
                 .unwrap();
         }
@@ -921,8 +997,8 @@ mod tests {
         let now = Instant::now();
         let left_address = "127.0.0.1:41000".parse().unwrap();
         let right_address = "127.0.0.1:41001".parse().unwrap();
-        let mut left = Engine::new(now, Role::Joiner).unwrap();
-        let mut right = Engine::new(now, Role::Minter).unwrap();
+        let mut left = Engine::new(now, Role::Joiner, 48_000).unwrap();
+        let mut right = Engine::new(now, Role::Minter, 48_000).unwrap();
         assert!(left.add_local_candidate(left_address).unwrap());
         assert!(right.add_local_candidate(right_address).unwrap());
 
@@ -1031,9 +1107,9 @@ mod tests {
         let right_timeout = pair.right.next_timeout();
         pair.right.handle_timeout(right_timeout).unwrap();
 
-        let packet = opus_packet(0);
-        pair.left.write_frame(&packet).unwrap();
-        pair.left.write_frame(&packet).unwrap();
+        let frame = pcm_frame(0);
+        pair.left.push_samples(&frame).unwrap();
+        pair.left.push_samples(&frame).unwrap();
         let transmits = pair.left.take_transmits();
         assert!(!transmits.is_empty());
         for transmit in transmits {
