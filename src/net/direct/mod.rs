@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod bootstrap;
+#[allow(dead_code)]
 mod capability;
 #[allow(dead_code)]
 mod control;
