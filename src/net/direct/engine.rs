@@ -15,7 +15,9 @@ use str0m::{Candidate, Event, Input, Output, Rtc, RtcError};
 use super::Role;
 use super::control::{self, Message};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
-use crate::net::peer_audio::OutboundSender;
+use crate::audio::codec;
+use crate::net::peer_audio::{InboundRenderer, OutboundSender};
+use crate::seat::Direction;
 
 const FRAME_SAMPLES: u64 = 480;
 
@@ -32,6 +34,7 @@ pub(super) enum NegotiatedDtlsVersion {
 pub(super) enum Error {
     Rtc(RtcError),
     Control,
+    Audio(codec::CodecError),
 }
 
 impl fmt::Display for Error {
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
         match self {
             Self::Rtc(error) => error.fmt(formatter),
             Self::Control => formatter.write_str("invalid control channel state"),
+            Self::Audio(error) => write!(formatter, "invalid authenticated audio: {error}"),
         }
     }
 }
@@ -89,7 +93,9 @@ pub(super) struct Engine {
     ready: bool,
     closing: bool,
     outbound: OutboundSender,
+    inbound: InboundRenderer,
     next_media_time: u64,
+    gaps: u64,
 }
 
 enum EventEffect {
@@ -98,7 +104,13 @@ enum EventEffect {
 }
 
 impl Engine {
-    pub(super) fn new(now: Instant, role: Role, capture_rate: u32) -> Result<Self, Error> {
+    pub(super) fn new(
+        now: Instant,
+        role: Role,
+        capture_rate: u32,
+        mut inbound: InboundRenderer,
+    ) -> Result<Self, Error> {
+        inbound.reset_for_attempt(Some(Direction::Ahead));
         let mut engine = Self {
             rtc: sdp::rtc_config().build(now),
             role,
@@ -118,10 +130,16 @@ impl Engine {
             ready: false,
             closing: false,
             outbound: OutboundSender::new(capture_rate),
+            inbound,
             next_media_time: 0,
+            gaps: 0,
         };
         engine.drain()?;
         Ok(engine)
+    }
+
+    pub(super) fn into_inbound(self) -> InboundRenderer {
+        self.inbound
     }
 
     pub(super) fn add_local_candidate(&mut self, address: SocketAddr) -> Result<bool, Error> {
@@ -346,11 +364,7 @@ impl Engine {
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
             {
-                self.events.push(EngineEvent::Media {
-                    time: data.time,
-                    contiguous: data.contiguous,
-                    data: data.data,
-                });
+                self.apply_media(data.time, data.contiguous, data.data)?;
                 Ok(EventEffect::None)
             }
             Event::Closed => {
@@ -359,6 +373,25 @@ impl Engine {
             }
             _ => Ok(EventEffect::None),
         }
+    }
+
+    fn apply_media(
+        &mut self,
+        time: MediaTime,
+        contiguous: bool,
+        data: Arc<[u8]>,
+    ) -> Result<(), Error> {
+        if !contiguous {
+            self.gaps += 1;
+        }
+        let decoded = self.inbound.decode(&data, false).map_err(Error::Audio)?;
+        self.inbound.render(decoded, Some(Direction::Ahead));
+        self.events.push(EngineEvent::Media {
+            time,
+            contiguous,
+            data,
+        });
+        Ok(())
     }
 
     fn open_control(&mut self, channel_id: ChannelId, label: String) -> Result<EventEffect, Error> {
@@ -438,9 +471,18 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    use crate::net::peer_audio::OutboundSender;
+    use ringbuf::HeapCons;
+    use ringbuf::traits::{Consumer, Observer, Split};
+
+    use crate::audio::brir::Brirs;
+    use crate::audio::codec::{CodecError, Decoder};
+    use crate::audio::convolve::Convolver;
+    use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
+    use crate::net::peer_audio::{InboundInput, InboundRenderer, OutboundSender};
+    use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
 
     use super::*;
 
@@ -466,6 +508,8 @@ mod tests {
         wire: Vec<CapturedDatagram>,
         left_events: Vec<EngineEvent>,
         right_events: Vec<EngineEvent>,
+        left_playout: HeapCons<[f32; 5]>,
+        right_playout: HeapCons<[f32; 5]>,
     }
 
     impl Pair {
@@ -477,8 +521,8 @@ mod tests {
             let now = Instant::now();
             let left_address = "127.0.0.1:41000".parse().unwrap();
             let right_address = "127.0.0.1:41001".parse().unwrap();
-            let mut left = Engine::new(now, Role::Joiner, 48_000)?;
-            let mut right = Engine::new(now, Role::Minter, 48_000)?;
+            let (mut left, left_playout) = test_engine(now, Role::Joiner)?;
+            let (mut right, right_playout) = test_engine(now, Role::Minter)?;
             left.set_muted(left_muted)?;
             right.set_muted(right_muted)?;
             assert!(left.add_local_candidate(left_address)?);
@@ -500,6 +544,8 @@ mod tests {
                 wire: Vec::new(),
                 left_events: Vec::new(),
                 right_events: Vec::new(),
+                left_playout,
+                right_playout,
             })
         }
 
@@ -636,6 +682,92 @@ mod tests {
             self.harvest_events();
             self.wire.clear();
         }
+    }
+
+    fn test_engine(now: Instant, role: Role) -> Result<(Engine, HeapCons<[f32; 5]>), Error> {
+        let LiveCore { reset, .. } = live_core(48_000, 1, 1, 1, 1);
+        let (playout, consumer) = ringbuf::HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let inbound = InboundInput {
+            output_rate: 48_000,
+            brirs: Brirs::prepare(48_000).unwrap(),
+            playout,
+            reset,
+            overflows: Arc::new(AtomicU64::new(0)),
+        };
+        Ok((
+            Engine::new(now, role, 48_000, InboundRenderer::new(inbound))?,
+            consumer,
+        ))
+    }
+
+    fn take_rtp(pair: &mut Pair) -> Transmit {
+        for _ in 0..100 {
+            let mut rtp = pair
+                .left
+                .take_transmits()
+                .into_iter()
+                .filter(|transmit| {
+                    transmit.contents.len() >= 12
+                        && transmit.contents[0] >> 6 == 2
+                        && transmit.contents[1] & 0x7f == 111
+                })
+                .collect::<Vec<_>>();
+            if rtp.len() == 1 {
+                return rtp.pop().unwrap();
+            }
+            assert!(
+                rtp.is_empty(),
+                "one encoded frame produces at most one RTP datagram"
+            );
+            let deadline = pair.left.next_timeout();
+            pair.now = deadline.max(pair.now + Duration::from_millis(1));
+            pair.left.handle_timeout(pair.now).unwrap();
+        }
+        panic!("RTP datagram was not produced")
+    }
+
+    fn drain_playout(playout: &mut HeapCons<[f32; 5]>) -> Vec<[f32; 5]> {
+        std::iter::from_fn(|| playout.try_pop()).collect()
+    }
+
+    fn ahead_oracle(packets: &[Arc<[u8]>]) -> Vec<[f32; 5]> {
+        let mut decoder = Decoder::new().unwrap();
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let mut centre = Convolver::new(brirs.centre().ir());
+        let mut ahead = Convolver::new(brirs.seat_for(Direction::Ahead).ir());
+        let mut accumulated = Vec::new();
+        let mut output = Vec::new();
+        let fade_frames = crossfade_frames(48_000);
+        let mut fade_position = 0;
+
+        for packet in packets {
+            accumulated.extend_from_slice(decoder.decode(packet).unwrap());
+            let block_len = accumulated.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
+            if block_len == 0 {
+                continue;
+            }
+            let emitted = &accumulated[..block_len];
+            let mut centre_l = vec![0.0; block_len];
+            let mut centre_r = vec![0.0; block_len];
+            centre.process(emitted, &mut centre_l, &mut centre_r);
+            let mut ahead_l = vec![0.0; block_len];
+            let mut ahead_r = vec![0.0; block_len];
+            ahead.process(emitted, &mut ahead_l, &mut ahead_r);
+            for index in 0..block_len {
+                let dry = emitted[index] * DRY_LANE_SCALE;
+                let weight = (fade_position + 1).min(fade_frames) as f32 / fade_frames as f32;
+                output.push([
+                    dry,
+                    centre_l[index],
+                    centre_r[index],
+                    dry * (1.0 - weight) + ahead_l[index] * weight,
+                    dry * (1.0 - weight) + ahead_r[index] * weight,
+                ]);
+                fade_position += 1;
+            }
+            accumulated.drain(..block_len);
+        }
+        output
     }
 
     fn rejected_control(bytes: &[u8], binary: bool) {
@@ -993,12 +1125,163 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_media_uses_fixed_ahead_spatial_rendering_without_clock_advance() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        pair.left_events.clear();
+        pair.right_events.clear();
+        pair.left.push_samples(&pcm_frame(0)).unwrap();
+        let datagram = take_rtp(&mut pair);
+        let arrival = pair.now;
+        pair.deliver(Side::Left, datagram).unwrap();
+        pair.harvest_events();
+
+        let received = media(&pair.right_events);
+        assert_eq!(pair.now, arrival);
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            drain_playout(&mut pair.right_playout),
+            ahead_oracle(&[received[0].1.clone()])
+        );
+        assert_eq!(pair.right.gaps, 0);
+    }
+
+    #[test]
+    fn a_dropped_frame_compacts_immediately_and_its_late_arrival_is_discarded() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        pair.left_events.clear();
+        pair.right_events.clear();
+
+        pair.left.push_samples(&pcm_frame(0)).unwrap();
+        let first = take_rtp(&mut pair);
+        pair.deliver(Side::Left, first).unwrap();
+        pair.harvest_events();
+        let first_packet = media(&pair.right_events)[0].1.clone();
+        let mut actual = drain_playout(&mut pair.right_playout);
+        assert_eq!(actual.len(), 448);
+        pair.right_events.clear();
+
+        let reset_before_gap = pair.right.inbound.reset_generation();
+        pair.left.push_samples(&pcm_frame(1)).unwrap();
+        let omitted = take_rtp(&mut pair);
+        pair.now += Duration::from_millis(10);
+        pair.left.push_samples(&pcm_frame(2)).unwrap();
+        let following = take_rtp(&mut pair);
+        let arrival = pair.now;
+        pair.deliver(Side::Left, following).unwrap();
+        pair.harvest_events();
+        let following_packet = media(&pair.right_events)[0].1.clone();
+        actual.extend(drain_playout(&mut pair.right_playout));
+
+        assert_eq!(pair.now, arrival, "the gap adds no timeout holdback");
+        assert!(matches!(
+            pair.right_events.as_slice(),
+            [EngineEvent::Media {
+                contiguous: false,
+                ..
+            }]
+        ));
+        assert_eq!(pair.right.gaps, 1);
+        assert_eq!(pair.right.inbound.reset_generation(), reset_before_gap);
+        assert_eq!(actual.len(), 960, "the missing frame adds no silence");
+        assert_eq!(
+            actual,
+            ahead_oracle(&[first_packet, following_packet]),
+            "one persistent decoder sees packet zero then packet two"
+        );
+
+        pair.right_events.clear();
+        pair.deliver(Side::Left, omitted).unwrap();
+        pair.harvest_events();
+        assert!(pair.right_events.is_empty());
+        assert!(drain_playout(&mut pair.right_playout).is_empty());
+        assert_eq!(pair.right.gaps, 1);
+    }
+
+    #[test]
+    fn a_reused_renderer_resets_between_sequential_engine_attempts() {
+        let now = Instant::now();
+        let LiveCore {
+            mut renderer,
+            playout,
+            reset,
+            ..
+        } = live_core(48_000, 2, 4096, 4096, 4096);
+        let inbound = InboundRenderer::new(InboundInput {
+            output_rate: 48_000,
+            brirs: Brirs::prepare(48_000).unwrap(),
+            playout,
+            reset,
+            overflows: Arc::new(AtomicU64::new(0)),
+        });
+        let mut first = Engine::new(now, Role::Joiner, 48_000, inbound).unwrap();
+        let mut first_sender = OutboundSender::new(48_000);
+        first_sender.push(&pcm_frame(0));
+        first
+            .apply_media(
+                MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ),
+                true,
+                Arc::from(first_sender.next_packet().unwrap()),
+            )
+            .unwrap();
+
+        let inbound = first.into_inbound();
+        let mut second = Engine::new(now, Role::Joiner, 48_000, inbound).unwrap();
+        let mut discarded = [9.0f32; 2];
+        renderer.render(&mut discarded);
+        assert_eq!(discarded, [0.0; 2]);
+
+        let mut second_sender = OutboundSender::new(48_000);
+        let mut packets = Vec::new();
+        for frame_index in 1..=4 {
+            second_sender.push(&pcm_frame(frame_index));
+            let packet: Arc<[u8]> = Arc::from(second_sender.next_packet().unwrap());
+            second
+                .apply_media(
+                    MediaTime::new(
+                        (frame_index as u64 - 1) * FRAME_SAMPLES,
+                        Frequency::FORTY_EIGHT_KHZ,
+                    ),
+                    true,
+                    packet.clone(),
+                )
+                .unwrap();
+            packets.push(packet);
+        }
+        let expected = ahead_oracle(&packets)
+            .into_iter()
+            .flat_map(|quintet| [quintet[3], quintet[4]])
+            .collect::<Vec<_>>();
+        let mut output = vec![9.0; expected.len()];
+        renderer.render(&mut output);
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn authenticated_malformed_opus_fails_with_an_audio_error() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        pair.left_events.clear();
+        pair.right_events.clear();
+        pair.left.write_packet(&[0b0000_0001, 0xff]).unwrap();
+
+        let datagram = take_rtp(&mut pair);
+        let error = pair.deliver(Side::Left, datagram).unwrap_err();
+        pair.harvest_events();
+
+        assert!(matches!(error, Error::Audio(CodecError::InvalidPacket)));
+        assert!(media(&pair.right_events).is_empty());
+        assert!(pair.right_playout.is_empty());
+    }
+
+    #[test]
     fn consistently_substituted_valid_fingerprint_fails_dtls() {
         let now = Instant::now();
         let left_address = "127.0.0.1:41000".parse().unwrap();
         let right_address = "127.0.0.1:41001".parse().unwrap();
-        let mut left = Engine::new(now, Role::Joiner, 48_000).unwrap();
-        let mut right = Engine::new(now, Role::Minter, 48_000).unwrap();
+        let (mut left, left_playout) = test_engine(now, Role::Joiner).unwrap();
+        let (mut right, right_playout) = test_engine(now, Role::Minter).unwrap();
         assert!(left.add_local_candidate(left_address).unwrap());
         assert!(right.add_local_candidate(right_address).unwrap());
 
@@ -1018,6 +1301,8 @@ mod tests {
             wire: Vec::new(),
             left_events: Vec::new(),
             right_events: Vec::new(),
+            left_playout,
+            right_playout,
         };
 
         let error = pair.pump_until_error();
