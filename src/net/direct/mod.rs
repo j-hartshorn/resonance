@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod capability;
+#[allow(dead_code)]
 mod control;
 #[allow(dead_code)]
 mod engine;
