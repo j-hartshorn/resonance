@@ -7,6 +7,8 @@ mod control;
 #[allow(dead_code)]
 mod engine;
 #[allow(dead_code)]
+mod runtime;
+#[allow(dead_code)]
 mod sdp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

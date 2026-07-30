@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -30,29 +30,53 @@ pub(super) enum Error {
     Unsupported,
 }
 
-pub(super) struct ValidatedOffer(SdpOffer);
+pub(super) struct ValidatedOffer {
+    sdp: SdpOffer,
+    candidate_addresses: Vec<SocketAddr>,
+}
 
 impl ValidatedOffer {
     pub(super) fn parse(sdp: &str) -> Result<Self, Error> {
         let text = TextProfile::validate(sdp, SdpKind::Offer)?;
-        let offer = SdpOffer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
-        ParsedProfile::from_offer(&offer)?.validate(text.candidate_count)?;
-        Ok(Self(offer))
+        let sdp = SdpOffer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
+        let profile = ParsedProfile::from_offer(&sdp)?;
+        profile.validate(text.candidate_count)?;
+        let candidate_addresses = profile.candidates.iter().map(Candidate::addr).collect();
+        Ok(Self {
+            sdp,
+            candidate_addresses,
+        })
     }
 
     pub(super) fn audio_mid(&self) -> Mid {
-        self.0.media_lines[0].mid()
+        self.sdp.media_lines[0].mid()
+    }
+
+    pub(super) fn candidate_addresses(&self) -> &[SocketAddr] {
+        &self.candidate_addresses
     }
 }
 
-pub(super) struct ValidatedAnswer(SdpAnswer);
+pub(super) struct ValidatedAnswer {
+    sdp: SdpAnswer,
+    candidate_addresses: Vec<SocketAddr>,
+}
 
 impl ValidatedAnswer {
     pub(super) fn parse(sdp: &str) -> Result<Self, Error> {
         let text = TextProfile::validate(sdp, SdpKind::Answer)?;
-        let answer = SdpAnswer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
-        ParsedProfile::from_answer(&answer)?.validate(text.candidate_count)?;
-        Ok(Self(answer))
+        let sdp = SdpAnswer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
+        let profile = ParsedProfile::from_answer(&sdp)?;
+        profile.validate(text.candidate_count)?;
+        let candidate_addresses = profile.candidates.iter().map(Candidate::addr).collect();
+        Ok(Self {
+            sdp,
+            candidate_addresses,
+        })
+    }
+
+    pub(super) fn candidate_addresses(&self) -> &[SocketAddr] {
+        &self.candidate_addresses
     }
 }
 
@@ -92,7 +116,7 @@ pub(super) fn create_offer(rtc: &mut Rtc) -> (SdpOffer, SdpPendingOffer, Channel
 }
 
 pub(super) fn accept_offer(rtc: &mut Rtc, offer: ValidatedOffer) -> Result<SdpAnswer, RtcError> {
-    rtc.sdp_api().accept_offer(offer.0)
+    rtc.sdp_api().accept_offer(offer.sdp)
 }
 
 pub(super) fn accept_answer(
@@ -100,7 +124,7 @@ pub(super) fn accept_answer(
     pending: SdpPendingOffer,
     answer: ValidatedAnswer,
 ) -> Result<(), RtcError> {
-    rtc.sdp_api().accept_answer(pending, answer.0)
+    rtc.sdp_api().accept_answer(pending, answer.sdp)
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +702,22 @@ mod tests {
                 Kind::Answer => assert!(ValidatedAnswer::parse(sdp).is_ok()),
             }
         }
+    }
+
+    #[test]
+    fn validated_sdp_exposes_addresses_from_parsed_candidates() {
+        let (offer, answer) = approved_sdps();
+
+        assert_eq!(
+            ValidatedOffer::parse(offer).unwrap().candidate_addresses(),
+            ["127.0.0.1:5000".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            ValidatedAnswer::parse(answer)
+                .unwrap()
+                .candidate_addresses(),
+            ["127.0.0.1:5001".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

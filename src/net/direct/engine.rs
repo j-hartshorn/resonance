@@ -37,6 +37,23 @@ pub(super) enum Error {
     Audio(codec::CodecError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DatagramErrorClass {
+    Discard,
+    Fatal,
+}
+
+impl Error {
+    pub(super) fn classify_datagram(&self) -> DatagramErrorClass {
+        match self {
+            Self::Rtc(RtcError::Net(_) | RtcError::Rtp(_) | RtcError::Packet(_, _, _)) => {
+                DatagramErrorClass::Discard
+            }
+            _ => DatagramErrorClass::Fatal,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -198,6 +215,10 @@ impl Engine {
         self.now = self.now.max(now);
         let now = self.now;
         self.mutate(move |rtc| Ok(rtc.handle_input(Input::Timeout(now))?))
+    }
+
+    pub(super) fn advance_now(&mut self, now: Instant) {
+        self.now = self.now.max(now);
     }
 
     pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
@@ -1380,6 +1401,21 @@ mod tests {
             pair.left.rtc.poll_output().unwrap(),
             Output::Timeout(_)
         ));
+    }
+
+    #[test]
+    fn application_writes_use_an_advanced_monotonic_timestamp_without_firing_timeout() {
+        let now = Instant::now();
+        let advanced = now + Duration::from_secs(1);
+        let (mut engine, _) = test_engine(now, Role::Joiner).unwrap();
+        let deadline = engine.next_timeout();
+
+        engine.advance_now(advanced);
+
+        assert_eq!(engine.now, advanced);
+        assert_eq!(engine.next_timeout(), deadline);
+        assert!(engine.take_transmits().is_empty());
+        assert!(engine.take_events().is_empty());
     }
 
     #[test]
