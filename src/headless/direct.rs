@@ -357,10 +357,13 @@ fn apply_step<W: io::Write>(
 
 fn finish<W: io::Write>(
     outcome: Result<(), HeadlessDirectError>,
-    handle: DirectHandle,
+    mut handle: DirectHandle,
     sink: Sink,
     mut events: Option<EventWriter<W>>,
 ) -> Result<(), HeadlessDirectError> {
+    let signalling_result = handle
+        .stop_signalling()
+        .map_err(HeadlessDirectError::Worker);
     let event_result = events
         .as_mut()
         .map_or(Ok(()), EventWriter::flush)
@@ -368,6 +371,7 @@ fn finish<W: io::Write>(
     let sink_result = sink.close().map_err(HeadlessDirectError::Sink);
     let worker_result = handle.shutdown().map_err(HeadlessDirectError::Worker);
     outcome
+        .and(signalling_result)
         .and(event_result)
         .and(sink_result)
         .and(worker_result)
@@ -568,7 +572,7 @@ fn setup_failure() -> WorkerError {
 mod tests {
     use super::*;
     use std::fs;
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1034,6 +1038,44 @@ mod tests {
     }
 
     #[test]
+    fn finish_stops_signalling_before_events_and_finalises_sink_afterwards() {
+        let fixture = Fixture::new("finish-order");
+        let sink_path = fixture.path().join("sink.wav");
+        let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
+        let endpoint = minted.endpoint();
+        let handle = prepared.activate_one_session().unwrap();
+        let start = Instant::now();
+        let LiveCore { renderer, .. } = live_core(48_000, 2, 12_000, 1, 1);
+        let sink = Sink::new(renderer, start, start, Some(&sink_path)).unwrap();
+        let flushed = Arc::new(AtomicBool::new(false));
+        let events = EventWriter::new(
+            start,
+            FinishOrderWriter {
+                endpoint,
+                sink_path: sink_path.clone(),
+                flushed: flushed.clone(),
+            },
+        );
+
+        let result = finish(
+            Err(HeadlessDirectError::Events(io::Error::other("primary"))),
+            handle,
+            sink,
+            Some(events),
+        );
+
+        assert!(matches!(
+            result,
+            Err(HeadlessDirectError::Events(error)) if error.to_string() == "primary"
+        ));
+        assert!(flushed.load(Ordering::Acquire));
+        let reader = hound::WavReader::open(&sink_path).unwrap();
+        assert_eq!(reader.len(), 0);
+        assert!(fs::metadata(&sink_path).unwrap().len() > 0);
+        assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
     fn event_flush_failure_removes_publication_and_closes_listener() {
         let fixture = Fixture::new("flush");
         let destination = fixture.path().join("link");
@@ -1150,6 +1192,32 @@ mod tests {
         while !condition() {
             assert!(Instant::now() < deadline, "condition missed local deadline");
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    struct FinishOrderWriter {
+        endpoint: SocketAddr,
+        sink_path: PathBuf,
+        flushed: Arc<AtomicBool>,
+    }
+
+    impl io::Write for FinishOrderWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(
+                TcpStream::connect_timeout(&self.endpoint, Duration::from_millis(100)).is_err(),
+                "signalling listener was open during final event flush"
+            );
+            assert_eq!(
+                fs::metadata(&self.sink_path)?.len(),
+                0,
+                "sink was finalised before final event flush"
+            );
+            self.flushed.store(true, Ordering::Release);
+            Ok(())
         }
     }
 
