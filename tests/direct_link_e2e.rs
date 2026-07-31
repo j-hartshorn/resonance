@@ -1,5 +1,10 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
 use std::f32::consts::TAU;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -18,8 +23,156 @@ const GUARD: usize = RATE as usize / 2;
 const LEFT_RESPONSE_SQ_1000: f64 = 1.2887;
 const LEFT_RESPONSE_SQ_440: f64 = 0.3072;
 const DEADLINE: Duration = Duration::from_secs(15);
+const FAILURE_SOURCE_FRAMES: usize = RATE as usize * 2;
+const CAPABILITY_PREFIX: &str = "resonance://join/";
+const BOOTSTRAP_DOMAIN: &[u8] = b"resonance/bootstrap/v1\0";
 
 static SERIAL: Mutex<()> = Mutex::new(());
+
+#[test]
+fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() {
+    let _serial = serial_lock();
+    let dir = TempDir::new();
+    let source = dir.file("silence.wav");
+    write_silent_source(&source);
+
+    let minter_sink = dir.file("minter-out.wav");
+    let minter_events = dir.file("minter-events.jsonl");
+    let link = dir.file("link");
+    let stale_link = dir.file("stale-link");
+    let wrong_link = dir.file("wrong-link");
+    let unrelated = dir.file("unrelated");
+    let started = Instant::now();
+    let mut minter = spawn(&source, &minter_sink, &minter_events, "--mint-link", &link);
+    wait_for_mint(&mut minter, &minter_events, &link, started + DEADLINE);
+
+    let uri = std::fs::read_to_string(&link).unwrap();
+    let capability = TestCapability::parse(&uri);
+    std::fs::write(&stale_link, &uri).unwrap();
+    let wrong_uri = capability.tampered_uri();
+    let wrong_capability = TestCapability::parse(&wrong_uri);
+    std::fs::write(&wrong_link, &wrong_uri).unwrap();
+    std::fs::write(&unrelated, b"not owned by the minter").unwrap();
+    let secrets = secret_fragments([&capability, &wrong_capability]);
+
+    let wrong_sink = dir.file("wrong-out.wav");
+    let wrong_events = dir.file("wrong-events.jsonl");
+    let mut wrong = spawn(
+        &source,
+        &wrong_sink,
+        &wrong_events,
+        "--join-link",
+        &wrong_link,
+    );
+    assert_pre_ready_failure(
+        "wrong-secret join",
+        &mut wrong,
+        &wrong_events,
+        &wrong_sink,
+        None,
+        &secrets,
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), uri);
+    assert!(minter.try_wait().unwrap().is_none());
+
+    let holder = ReservationHolder::connect(&capability);
+    let busy_sink = dir.file("busy-out.wav");
+    let busy_events = dir.file("busy-events.jsonl");
+    let mut busy = spawn(&source, &busy_sink, &busy_events, "--join-link", &link);
+    assert_pre_ready_failure(
+        "provisionally busy join",
+        &mut busy,
+        &busy_events,
+        &busy_sink,
+        Some("direct-link seat is provisionally reserved"),
+        &secrets,
+        Instant::now() + Duration::from_secs(5),
+    );
+    drop(holder);
+    sleep(Duration::from_millis(100));
+
+    let joiner_sink = dir.file("joiner-out.wav");
+    let joiner_events = dir.file("joiner-events.jsonl");
+    let mut joiner = spawn(&source, &joiner_sink, &joiner_events, "--join-link", &link);
+    let ready = wait_for_ready(
+        &mut minter,
+        &mut joiner,
+        &minter_events,
+        &joiner_events,
+        started + DEADLINE,
+    );
+
+    let full_sink = dir.file("full-out.wav");
+    let full_events = dir.file("full-events.jsonl");
+    let mut full = spawn(&source, &full_sink, &full_events, "--join-link", &link);
+    assert_pre_ready_failure(
+        "full direct link",
+        &mut full,
+        &full_events,
+        &full_sink,
+        Some("direct-link room is full"),
+        &secrets,
+        Instant::now() + Duration::from_secs(5),
+    );
+
+    let (minter_status, joiner_status) = wait_pair(
+        &mut minter,
+        &mut joiner,
+        ready + Duration::from_secs(3),
+        started + DEADLINE,
+    );
+    let minter_stdout = drain(&mut minter.stdout);
+    let minter_stderr = drain(&mut minter.stderr);
+    let joiner_stdout = drain(&mut joiner.stdout);
+    let joiner_stderr = drain(&mut joiner.stderr);
+    assert!(
+        minter_status.success() && joiner_status.success(),
+        "replacement pair failed: minter={minter_status:?} joiner={joiner_status:?}\nminter stderr: {minter_stderr}\njoiner stderr: {joiner_stderr}"
+    );
+    for (label, output) in [
+        ("minter stdout", minter_stdout.as_str()),
+        ("minter stderr", minter_stderr.as_str()),
+        ("joiner stdout", joiner_stdout.as_str()),
+        ("joiner stderr", joiner_stderr.as_str()),
+    ] {
+        assert!(output.is_empty(), "{label}: {output}");
+        assert_redacted(label, output, &secrets);
+    }
+    let minter_log = std::fs::read_to_string(&minter_events).unwrap();
+    let joiner_log = std::fs::read_to_string(&joiner_events).unwrap();
+    assert_redacted("minter events", &minter_log, &secrets);
+    assert_redacted("joiner events", &joiner_log, &secrets);
+    assert_ready_events(&parse_events(&minter_log), 0);
+    assert_ready_events(&parse_events(&joiner_log), 1);
+
+    assert!(!link.exists(), "the minter left its owned link behind");
+    assert_eq!(std::fs::read_to_string(&stale_link).unwrap(), uri);
+    assert_eq!(std::fs::read_to_string(&wrong_link).unwrap(), wrong_uri);
+    assert_eq!(
+        std::fs::read(&unrelated).unwrap(),
+        b"not owned by the minter"
+    );
+
+    let stale_sink = dir.file("stale-out.wav");
+    let stale_events = dir.file("stale-events.jsonl");
+    let mut stale = spawn(
+        &source,
+        &stale_sink,
+        &stale_events,
+        "--join-link",
+        &stale_link,
+    );
+    assert_pre_ready_failure(
+        "stale join",
+        &mut stale,
+        &stale_events,
+        &stale_sink,
+        None,
+        &secrets,
+        Instant::now() + Duration::from_secs(5),
+    );
+}
 
 #[test]
 fn loopback_link_exchanges_spatial_tones_tail_and_cleans_up() {
@@ -110,6 +263,20 @@ fn serial_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn write_silent_source(path: &Path) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for _ in 0..FAILURE_SOURCE_FRAMES {
+        writer.write_sample(0.0_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
 fn write_sources(a: &Path, b: &Path) {
     let spec = hound::WavSpec {
         channels: 1,
@@ -157,6 +324,225 @@ fn spawn(source: &Path, sink: &Path, events: &Path, link_flag: &str, link: &Path
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Reaper(command.spawn().expect("spawn release resonance binary"))
+}
+
+fn assert_pre_ready_failure(
+    label: &str,
+    child: &mut Child,
+    events: &Path,
+    sink: &Path,
+    diagnostic: Option<&str>,
+    secrets: &[String],
+    deadline: Instant,
+) {
+    let status = wait_for_exit(child, deadline, label);
+    let stdout = drain(&mut child.stdout);
+    let stderr = drain(&mut child.stderr);
+    let event_log = std::fs::read_to_string(events).unwrap();
+
+    assert_eq!(status.code(), Some(1), "{label} status: {status:?}");
+    assert!(stdout.is_empty(), "{label} stdout: {stdout}");
+    if let Some(diagnostic) = diagnostic {
+        assert!(
+            stderr.contains(diagnostic),
+            "{label} missing diagnostic '{diagnostic}': {stderr}"
+        );
+    }
+    for (channel, output) in [
+        ("stdout", stdout.as_str()),
+        ("stderr", stderr.as_str()),
+        ("events", event_log.as_str()),
+    ] {
+        assert!(
+            !output.contains("seat_assigned") && !output.contains("peer_connected"),
+            "{label} announced readiness in {channel}: {output}"
+        );
+        assert_redacted(&format!("{label} {channel}"), output, secrets);
+    }
+    assert!(
+        event_log.is_empty(),
+        "{label} emitted pre-readiness events: {event_log}"
+    );
+    assert_silent_sink(sink, label);
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant, label: &str) -> ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{label} did not exit in time");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_silent_sink(path: &Path, label: &str) {
+    let mut reader = hound::WavReader::open(path).unwrap();
+    assert!(
+        reader.samples::<f32>().all(|sample| sample.unwrap() == 0.0),
+        "{label} produced non-silent playout"
+    );
+}
+
+fn assert_redacted(label: &str, output: &str, secrets: &[String]) {
+    for secret in secrets {
+        assert!(
+            !output.contains(secret),
+            "{label} leaked capability material: {output}"
+        );
+    }
+}
+
+fn secret_fragments<'a>(capabilities: impl IntoIterator<Item = &'a TestCapability>) -> Vec<String> {
+    capabilities
+        .into_iter()
+        .flat_map(|capability| {
+            let mut fragments = vec![capability.uri.clone()];
+            for material in [
+                capability.secret.as_slice(),
+                capability.context.as_slice(),
+                capability.minter_to_joiner_key.as_slice(),
+                capability.joiner_to_minter_key.as_slice(),
+            ] {
+                fragments.extend([
+                    URL_SAFE_NO_PAD.encode(material),
+                    material.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    material.iter().map(|byte| format!("{byte:02X}")).collect(),
+                ]);
+            }
+            fragments
+        })
+        .collect()
+}
+
+struct TestCapability {
+    uri: String,
+    endpoints: Vec<SocketAddrV4>,
+    secret: [u8; 32],
+    context: [u8; 16],
+    minter_to_joiner_key: [u8; 32],
+    joiner_to_minter_key: [u8; 32],
+}
+
+impl TestCapability {
+    fn parse(uri: &str) -> Self {
+        let payload = URL_SAFE_NO_PAD
+            .decode(uri.strip_prefix(CAPABILITY_PREFIX).unwrap())
+            .unwrap();
+        assert_eq!(payload[0], 1);
+        let endpoint_count = usize::from(payload[1]);
+        assert_eq!(payload.len(), 2 + endpoint_count * 6 + 32);
+        let endpoints = payload[2..2 + endpoint_count * 6]
+            .chunks_exact(6)
+            .map(|bytes| {
+                SocketAddrV4::new(
+                    [bytes[0], bytes[1], bytes[2], bytes[3]].into(),
+                    u16::from_be_bytes([bytes[4], bytes[5]]),
+                )
+            })
+            .collect();
+        let secret: [u8; 32] = payload[2 + endpoint_count * 6..].try_into().unwrap();
+        Self {
+            uri: uri.to_owned(),
+            endpoints,
+            secret,
+            context: derive(&secret, b"context"),
+            minter_to_joiner_key: derive(&secret, b"bootstrap/minter-to-joiner"),
+            joiner_to_minter_key: derive(&secret, b"bootstrap/joiner-to-minter"),
+        }
+    }
+
+    fn tampered_uri(&self) -> String {
+        let mut payload = URL_SAFE_NO_PAD
+            .decode(self.uri.strip_prefix(CAPABILITY_PREFIX).unwrap())
+            .unwrap();
+        *payload.last_mut().unwrap() ^= 1;
+        format!("{CAPABILITY_PREFIX}{}", URL_SAFE_NO_PAD.encode(payload))
+    }
+}
+
+fn derive<const N: usize>(secret: &[u8; 32], info: &[u8]) -> [u8; N] {
+    let mut output = [0; N];
+    Hkdf::<Sha256>::new(Some(b"resonance/direct-link/v1"), secret)
+        .expand(info, &mut output)
+        .unwrap();
+    output
+}
+
+struct ReservationHolder {
+    _stream: TcpStream,
+}
+
+impl ReservationHolder {
+    fn connect(capability: &TestCapability) -> Self {
+        let mut stream = capability
+            .endpoints
+            .iter()
+            .find_map(|endpoint| {
+                TcpStream::connect_timeout(&SocketAddr::V4(*endpoint), Duration::from_millis(500))
+                    .ok()
+            })
+            .expect("connect independent bootstrap holder");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        let nonce = [0x5a; 32];
+        let hello = encode_hello(capability, nonce);
+        stream.write_all(&hello).unwrap();
+        let ready = read_bootstrap_frame(&mut stream);
+        assert_authenticated_ready(capability, nonce, &ready);
+        Self { _stream: stream }
+    }
+}
+
+fn encode_hello(capability: &TestCapability, nonce: [u8; 32]) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(125);
+    encoded.extend_from_slice(&121_u32.to_be_bytes());
+    encoded.extend_from_slice(b"RSB1");
+    encoded.push(0x01);
+    encoded.extend_from_slice(&capability.context);
+    encoded.extend_from_slice(&nonce);
+    encoded.extend_from_slice(&[0; 32]);
+    encoded.extend_from_slice(&0_u32.to_be_bytes());
+    let tag = sign(&capability.joiner_to_minter_key, &encoded[4..]);
+    encoded.extend_from_slice(&tag);
+    encoded
+}
+
+fn read_bootstrap_frame(stream: &mut TcpStream) -> Vec<u8> {
+    let mut prefix = [0; 4];
+    stream.read_exact(&mut prefix).unwrap();
+    let frame_len = u32::from_be_bytes(prefix) as usize;
+    assert!((121..=32_889).contains(&frame_len));
+    let mut encoded = vec![0; 4 + frame_len];
+    encoded[..4].copy_from_slice(&prefix);
+    stream.read_exact(&mut encoded[4..]).unwrap();
+    encoded
+}
+
+fn assert_authenticated_ready(capability: &TestCapability, nonce: [u8; 32], encoded: &[u8]) {
+    assert_eq!(&encoded[4..8], b"RSB1");
+    assert_eq!(encoded[8], 0x02);
+    assert_eq!(&encoded[9..25], &capability.context);
+    assert_eq!(&encoded[25..57], &nonce);
+    assert_ne!(&encoded[57..89], &[0; 32]);
+    assert_eq!(&encoded[89..93], &0_u32.to_be_bytes());
+    let tag_start = encoded.len() - 32;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&capability.minter_to_joiner_key).unwrap();
+    mac.update(BOOTSTRAP_DOMAIN);
+    mac.update(&encoded[4..tag_start]);
+    mac.verify_slice(&encoded[tag_start..]).unwrap();
+}
+
+fn sign(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(BOOTSTRAP_DOMAIN);
+    mac.update(input);
+    mac.finalize().into_bytes().into()
 }
 
 fn wait_for_mint(child: &mut Child, events: &Path, link: &Path, deadline: Instant) {

@@ -256,7 +256,17 @@ async fn run_direct_headless(
         )),
         None => None,
     };
+    let local_addresses = match net::direct::discover_ipv4_addresses() {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            let _ = sink.close();
+            return Err(format!(
+                "Could not discover direct-link addresses: {error}."
+            ));
+        }
+    };
     let input = net::direct::SessionInput {
+        local_addresses,
         capture_rate: source.rate(),
         output_rate: 48_000,
         brirs,
@@ -267,7 +277,7 @@ async fn run_direct_headless(
 
     match mode {
         DirectMode::Mint(path) => {
-            let (prepared, minted) = match net::direct::prepare_mint_loopback(input) {
+            let (prepared, minted) = match net::direct::prepare_mint(input) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = sink.close();
@@ -288,7 +298,7 @@ async fn run_direct_headless(
             .map_err(|error| error.message())
         }
         DirectMode::Join(path) => {
-            let handle = match net::direct::join_loopback_file(input, path) {
+            let handle = match net::direct::join_file(input, path) {
                 Ok(handle) => handle,
                 Err(error) => {
                     let _ = sink.close();

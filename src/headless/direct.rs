@@ -774,6 +774,7 @@ mod tests {
     fn session_input() -> SessionInput {
         let LiveCore { playout, reset, .. } = live_core(48_000, 2, 12_000, 1, 1);
         SessionInput {
+            local_addresses: vec!["127.0.0.1".parse().unwrap()],
             capture_rate: 48_000,
             output_rate: 48_000,
             brirs: Brirs::prepare(48_000).unwrap(),

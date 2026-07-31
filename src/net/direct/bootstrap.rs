@@ -1000,15 +1000,51 @@ impl fmt::Display for JoinOutcome {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ConnectionLimit {
+    permits: Arc<Semaphore>,
+}
+
+impl ConnectionLimit {
+    pub(super) fn new() -> Self {
+        Self::with_max(MAX_OPEN_CONNECTIONS)
+    }
+
+    fn with_max(max_open_connections: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_open_connections)),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+}
+
 pub(super) struct BootstrapServer {
     listener: TcpListener,
     minter: Minter,
-    permits: Arc<Semaphore>,
+    connection_limit: ConnectionLimit,
 }
 
 impl BootstrapServer {
     pub(super) fn new(listener: TcpListener, capability: Capability, admission: Admission) -> Self {
-        Self::with_settings(listener, capability, admission, Settings::production())
+        Self::with_connection_limit(listener, capability, admission, ConnectionLimit::new())
+    }
+
+    pub(super) fn with_connection_limit(
+        listener: TcpListener,
+        capability: Capability,
+        admission: Admission,
+        connection_limit: ConnectionLimit,
+    ) -> Self {
+        Self::build(
+            listener,
+            capability,
+            admission,
+            Settings::production(),
+            connection_limit,
+        )
     }
 
     fn with_settings(
@@ -1017,6 +1053,17 @@ impl BootstrapServer {
         admission: Admission,
         settings: Settings,
     ) -> Self {
+        let connection_limit = ConnectionLimit::with_max(settings.max_open_connections);
+        Self::build(listener, capability, admission, settings, connection_limit)
+    }
+
+    fn build(
+        listener: TcpListener,
+        capability: Capability,
+        admission: Admission,
+        settings: Settings,
+        connection_limit: ConnectionLimit,
+    ) -> Self {
         Self {
             listener,
             minter: Minter {
@@ -1024,7 +1071,7 @@ impl BootstrapServer {
                 admission,
                 settings,
             },
-            permits: Arc::new(Semaphore::new(settings.max_open_connections)),
+            connection_limit,
         }
     }
 
@@ -1034,13 +1081,13 @@ impl BootstrapServer {
 
     pub(super) async fn accept(&self) -> Result<Accepted, Error> {
         let (stream, _) = self.listener.accept().await.map_err(Error::from)?;
-        match Arc::clone(&self.permits).try_acquire_owned() {
-            Ok(permit) => Ok(Accepted::Connection(AcceptedConnection {
+        match self.connection_limit.try_acquire() {
+            Some(permit) => Ok(Accepted::Connection(AcceptedConnection {
                 stream,
                 minter: self.minter.clone(),
                 _permit: permit,
             })),
-            Err(_) => {
+            None => {
                 drop(stream);
                 Ok(Accepted::Capacity)
             }

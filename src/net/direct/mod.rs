@@ -16,8 +16,9 @@ pub(crate) use capability::{Cleanup, FileError};
 #[allow(unused_imports)]
 pub(crate) use runtime::{
     ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,
-    SessionInput, WorkerError, WorkerErrorCategory, WorkerEvent, join_loopback, join_loopback_file,
-    mint_loopback, prepare_mint_loopback,
+    SessionInput, WorkerError, WorkerErrorCategory, WorkerEvent, discover_ipv4_addresses, join,
+    join_file, join_loopback, join_loopback_file, mint_loopback, prepare_mint,
+    prepare_mint_loopback,
 };
 #[allow(dead_code)]
 mod sdp;
