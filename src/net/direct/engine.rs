@@ -109,6 +109,8 @@ pub(super) struct Engine {
     peer_muted: bool,
     ready: bool,
     closing: bool,
+    receiving_close_notify: bool,
+    closed: bool,
     outbound: OutboundSender,
     inbound: InboundRenderer,
     next_media_time: u64,
@@ -125,8 +127,27 @@ impl Engine {
         now: Instant,
         role: Role,
         capture_rate: u32,
-        mut inbound: InboundRenderer,
+        inbound: InboundRenderer,
     ) -> Result<Self, Error> {
+        Self::new_recoverable(now, role, capture_rate, inbound).map_err(|(error, _)| error)
+    }
+
+    pub(super) fn new_recoverable(
+        now: Instant,
+        role: Role,
+        capture_rate: u32,
+        inbound: InboundRenderer,
+    ) -> Result<Self, (Error, Box<InboundRenderer>)> {
+        Self::new_recoverable_with_initialise(now, role, capture_rate, inbound, Self::drain)
+    }
+
+    fn new_recoverable_with_initialise(
+        now: Instant,
+        role: Role,
+        capture_rate: u32,
+        mut inbound: InboundRenderer,
+        initialise: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<Self, (Error, Box<InboundRenderer>)> {
         inbound.reset_for_attempt(Some(Direction::Ahead));
         let mut engine = Self {
             rtc: sdp::rtc_config().build(now),
@@ -146,12 +167,16 @@ impl Engine {
             peer_muted: false,
             ready: false,
             closing: false,
+            receiving_close_notify: false,
+            closed: false,
             outbound: OutboundSender::new(capture_rate),
             inbound,
             next_media_time: 0,
             gaps: 0,
         };
-        engine.drain()?;
+        if let Err(error) = initialise(&mut engine) {
+            return Err((error, Box::new(engine.into_inbound())));
+        }
         Ok(engine)
     }
 
@@ -208,7 +233,18 @@ impl Engine {
             .map_err(|error| Error::Rtc(error.into()))?;
         self.now = self.now.max(now);
         let now = self.now;
-        self.mutate(move |rtc| Ok(rtc.handle_input(Input::Receive(now, receive))?))
+        let close_notify = contents.starts_with(&[21, 0xfe, 0xfd]);
+        let result = self.rtc.handle_input(Input::Receive(now, receive));
+        self.receiving_close_notify = close_notify && result.is_ok();
+        let drained = self.drain();
+        self.receiving_close_notify = false;
+        match result {
+            Ok(()) => drained,
+            Err(error) => {
+                drained?;
+                Err(Error::Rtc(error))
+            }
+        }
     }
 
     pub(super) fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -388,10 +424,12 @@ impl Engine {
                 self.apply_media(data.time, data.contiguous, data.data)?;
                 Ok(EventEffect::None)
             }
-            Event::Closed => {
+            Event::Closed if self.closing || self.receiving_close_notify => {
+                self.closed = true;
                 self.events.push(EngineEvent::Closed);
                 Ok(EventEffect::None)
             }
+            Event::Closed => Err(Error::Control),
             _ => Ok(EventEffect::None),
         }
     }
@@ -1221,6 +1259,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_engine_construction_returns_the_renderer_for_a_fresh_attempt() {
+        let now = Instant::now();
+        let LiveCore { reset, .. } = live_core(48_000, 1, 1, 1, 1);
+        let (playout, _consumer) = ringbuf::HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let inbound = InboundRenderer::new(InboundInput {
+            output_rate: 48_000,
+            brirs: Brirs::prepare(48_000).unwrap(),
+            playout,
+            reset,
+            overflows: Arc::new(AtomicU64::new(0)),
+        });
+
+        let (construction_error, inbound) = match Engine::new_recoverable_with_initialise(
+            now,
+            Role::Minter,
+            48_000,
+            inbound,
+            |_| Err(Error::Control),
+        ) {
+            Ok(_) => panic!("injected construction failure expected"),
+            Err(failure) => failure,
+        };
+
+        assert!(matches!(construction_error, Error::Control));
+        Engine::new(now, Role::Minter, 48_000, *inbound).unwrap();
+    }
+
+    #[test]
     fn a_reused_renderer_resets_between_sequential_engine_attempts() {
         let now = Instant::now();
         let LiveCore {
@@ -1401,6 +1467,50 @@ mod tests {
             pair.left.rtc.poll_output().unwrap(),
             Output::Timeout(_)
         ));
+    }
+
+    #[test]
+    fn delivered_orderly_close_emits_closed() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+
+        pair.left.close().unwrap();
+        pair.pump_until(|pair| pair.right_events.contains(&EngineEvent::Closed))
+            .unwrap();
+
+        assert!(pair.right.closed);
+    }
+
+    #[test]
+    fn closed_without_dtls_close_notify_fails_control() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+
+        let error = match pair.right.apply_event(Event::Closed) {
+            Ok(_) => panic!("association loss must fail"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, Error::Control));
+        assert!(pair.right.take_events().is_empty());
+    }
+
+    #[test]
+    fn forged_dtls_alert_cannot_emit_closed() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+
+        pair.right
+            .handle_datagram(
+                pair.now,
+                pair.left_address,
+                pair.right_address,
+                &[21, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0],
+            )
+            .unwrap();
+
+        assert!(!pair.right.closed);
+        assert!(pair.right.take_events().is_empty());
     }
 
     #[test]

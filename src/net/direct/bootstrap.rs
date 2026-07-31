@@ -93,7 +93,7 @@ impl fmt::Display for MessageType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RejectReason {
+pub(crate) enum RejectReason {
     MalformedSdp = 1,
     UnsupportedSdp = 2,
     LocalSetup = 3,
@@ -596,6 +596,19 @@ impl Reservation {
             Err(Error::ReservationExpired)
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_reservation(
+    admission: &Admission,
+    now: Instant,
+    timeout: Duration,
+) -> Reservation {
+    let AdmissionDecision::Ready(mut reservation) = admission.admit(now) else {
+        panic!("vacant test admission expected")
+    };
+    reservation.arm(now, timeout).unwrap();
+    reservation
 }
 
 impl fmt::Debug for Reservation {

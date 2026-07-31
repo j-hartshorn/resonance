@@ -351,7 +351,7 @@ impl std::error::Error for CapabilityError {
 }
 
 #[derive(Debug)]
-pub(super) enum FileError {
+pub(crate) enum FileError {
     InvalidDestination,
     DestinationNotRegular,
     Random(getrandom::Error),
@@ -394,7 +394,7 @@ impl From<io::Error> for FileError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Cleanup {
+pub(crate) enum Cleanup {
     Removed,
     Missing,
     NotOwned,

@@ -8,6 +8,16 @@ mod control;
 mod engine;
 #[allow(dead_code)]
 mod runtime;
+
+#[allow(unused_imports)]
+pub(crate) use bootstrap::RejectReason;
+#[allow(unused_imports)]
+pub(crate) use capability::{Cleanup, FileError};
+#[allow(unused_imports)]
+pub(crate) use runtime::{
+    ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, SessionInput,
+    WorkerError, WorkerErrorCategory, WorkerEvent, join_loopback, mint_loopback,
+};
 #[allow(dead_code)]
 mod sdp;
 
