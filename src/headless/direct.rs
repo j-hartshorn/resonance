@@ -331,7 +331,11 @@ fn apply_step<W: io::Write>(
     stop_signalling: impl FnOnce() -> Result<(), WorkerError>,
     events: Option<&mut EventWriter<W>>,
 ) -> io::Result<TickAction> {
-    let signalling = if draining { stop_signalling() } else { Ok(()) };
+    let signalling = if draining || step.failure.is_some() {
+        stop_signalling()
+    } else {
+        Ok(())
+    };
     if let Some(writer) = events {
         for event in &step.log {
             match *event {
@@ -725,7 +729,7 @@ mod tests {
         let action = apply_step(
             now,
             &step,
-            true,
+            false,
             || {
                 stopped.store(true, Ordering::Release);
                 Err(signalling_error)

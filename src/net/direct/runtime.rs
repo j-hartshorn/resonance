@@ -398,6 +398,7 @@ pub(super) struct Handle {
     commands: UnboundedSender<Command>,
     events: HeapCons<WorkerEvent>,
     state: Arc<PublishedState>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
     outbound_overflows: Arc<AtomicU64>,
     playout_overflows: Arc<AtomicU64>,
     local_addresses: Vec<SocketAddr>,
@@ -601,6 +602,16 @@ impl Handle {
         self.request_value(|reply| Command::SendRaw { contents, reply })
     }
 
+    #[cfg(test)]
+    fn trigger_fatal_io(&self) -> Result<(), WorkerError> {
+        self.send(Command::TriggerFatalIo)
+    }
+
+    #[cfg(test)]
+    fn thread_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     fn shutdown_inner(&mut self) -> Result<(), WorkerError> {
         let Some(thread) = self.thread.take() else {
             return self.state.error().map_or(Ok(()), Err);
@@ -768,6 +779,8 @@ enum Command {
         contents: Vec<u8>,
         reply: SyncSender<Result<(), WorkerError>>,
     },
+    #[cfg(test)]
+    TriggerFatalIo,
     Shutdown(SyncSender<Result<(), WorkerError>>),
 }
 
@@ -811,6 +824,7 @@ fn start_inner(
     let role = input.role;
     let playout_overflows = input.playout_overflows.clone();
     let state = Arc::new(PublishedState::new(role));
+    let one_session_occupancy = Arc::new(Mutex::new(None));
     let outbound_overflows = Arc::new(AtomicU64::new(0));
     let (capture_producer, capture_consumer) = HeapRb::<f32>::new(MIN_RING_CAPACITY).split();
     let (event_producer, event_consumer) = HeapRb::<WorkerEvent>::new(EVENT_RING_CAPACITY).split();
@@ -818,6 +832,7 @@ fn start_inner(
     let (startup_sender, startup_receiver) = sync_channel(1);
     let panic_state = state.clone();
     let thread_state = state.clone();
+    let thread_one_session_occupancy = one_session_occupancy.clone();
 
     let thread = std::thread::Builder::new()
         .name("resonance-direct".to_owned())
@@ -831,6 +846,7 @@ fn start_inner(
                     command_receiver,
                     event_producer,
                     thread_state,
+                    thread_one_session_occupancy,
                     startup_sender,
                     #[cfg(test)]
                     trace,
@@ -861,6 +877,7 @@ fn start_inner(
         commands: command_sender,
         events: event_consumer,
         state,
+        one_session_occupancy,
         outbound_overflows,
         playout_overflows,
         local_addresses,
@@ -1287,6 +1304,7 @@ fn run_thread(
     commands: UnboundedReceiver<Command>,
     events: HeapProd<WorkerEvent>,
     state: Arc<PublishedState>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
     startup: SyncSender<Result<Vec<SocketAddr>, WorkerError>>,
     #[cfg(test)] trace: Option<Trace>,
 ) {
@@ -1313,6 +1331,7 @@ fn run_thread(
             commands,
             events,
             state.clone(),
+            one_session_occupancy,
             #[cfg(test)]
             trace,
         )
@@ -1353,6 +1372,7 @@ struct Core {
     readiness_deadline: Option<Instant>,
     reservation: Option<Reservation>,
     occupancy: Option<Occupancy>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
     pending_ready: Option<ReadyPayload>,
     relisten: bool,
     one_session: bool,
@@ -1371,6 +1391,7 @@ impl Core {
         commands: UnboundedReceiver<Command>,
         events: HeapProd<WorkerEvent>,
         state: Arc<PublishedState>,
+        one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
         #[cfg(test)] trace: Option<Trace>,
     ) -> Result<Self, WorkerError> {
         let sockets = sockets
@@ -1417,6 +1438,7 @@ impl Core {
             readiness_deadline: None,
             reservation: None,
             occupancy: None,
+            one_session_occupancy,
             pending_ready: None,
             relisten: matches!(engine_start, EngineStart::Dormant),
             one_session: false,
@@ -1582,6 +1604,8 @@ impl Core {
                 self.publish_failure(worker_error);
                 Ok(true)
             }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Err(error(WorkerErrorCategory::Io)),
             Command::SetMuted(muted) => {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.advance_now(Instant::now());
@@ -1719,6 +1743,10 @@ impl Core {
                 Ok(true)
             }
             Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(error(WorkerErrorCategory::Protocol)));
+                    return Ok(true);
+                }
                 let result = self.replace_attempt().await;
                 let failed = result.as_ref().err().copied();
                 let _ = reply.send(result);
@@ -1802,6 +1830,10 @@ impl Core {
                 Ok(true)
             }
             Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(closed_error));
+                    return Ok(true);
+                }
                 let result = self.replace_attempt().await;
                 let failed = result.as_ref().err().copied();
                 let _ = reply.send(result);
@@ -1817,6 +1849,8 @@ impl Core {
                 let _ = reply.send(Err(closed_error));
                 Ok(true)
             }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Ok(true),
             Command::Shutdown(reply) => {
                 let _ = reply.send(Ok(()));
                 Ok(false)
@@ -1865,6 +1899,10 @@ impl Core {
                 offer,
                 reply,
             } => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(RejectReason::LocalSetup));
+                    return Ok(true);
+                }
                 let _ = self.retire_to_dormant().await;
                 let result = self.accept_direct_offer(lease, offer).await;
                 let _ = reply.send(result);
@@ -1889,6 +1927,10 @@ impl Core {
                 Ok(true)
             }
             Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(attempt_error));
+                    return Ok(true);
+                }
                 let result = self.replace_attempt().await;
                 let failed = result.as_ref().err().copied();
                 let _ = reply.send(result);
@@ -1904,6 +1946,8 @@ impl Core {
                 let _ = reply.send(Err(attempt_error));
                 Ok(true)
             }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Ok(true),
             Command::Shutdown(reply) => {
                 let result = self.close().await;
                 let _ = reply.send(result);
@@ -2096,9 +2140,7 @@ impl Core {
                     self.publish_closed();
                     return Ok(false);
                 }
-                EngineEvent::Closed
-                    if self.relisten && self.one_session && self.occupancy.is_some() =>
-                {
+                EngineEvent::Closed if self.relisten && self.one_session_consumed() => {
                     self.publish_closed();
                     return Ok(true);
                 }
@@ -2236,7 +2278,14 @@ impl Core {
         match reservation.commit(Instant::now()) {
             Ok(occupancy) => {
                 self.lease = None;
-                self.occupancy = Some(occupancy);
+                if self.one_session {
+                    *self
+                        .one_session_occupancy
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(occupancy);
+                } else {
+                    self.occupancy = Some(occupancy);
+                }
                 self.publish_ready(ready);
             }
             Err(_) => {
@@ -2261,7 +2310,20 @@ impl Core {
         });
     }
 
+    fn one_session_consumed(&self) -> bool {
+        self.one_session
+            && (self.occupancy.is_some()
+                || self
+                    .one_session_occupancy
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some())
+    }
+
     async fn retire_to_dormant(&mut self) -> Result<(), WorkerError> {
+        if self.one_session_consumed() {
+            return Ok(());
+        }
         let mut result = Ok(());
         if let Some(mut old) = self.engine.take() {
             let _ = old.close();
@@ -2872,6 +2934,31 @@ mod tests {
         )
     }
 
+    fn mint_one_session_traced(
+        input: SessionInput,
+        trace: Trace,
+    ) -> (DirectHandle, MintedCapability) {
+        let worker = start_dormant_traced(input.into_worker(Role::Minter), trace).unwrap();
+        let control = worker.arm_one_session().unwrap();
+        let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            panic!("IPv4 expected")
+        };
+        let capability = Capability::mint([endpoint]).unwrap();
+        let signalling =
+            SignallingThread::spawn_one_session(vec![listener], capability.clone(), control)
+                .unwrap();
+        (
+            DirectHandle {
+                worker: Some(worker),
+                signalling: Some(signalling),
+                _capability: capability.clone(),
+            },
+            MintedCapability { capability },
+        )
+    }
+
     #[test]
     fn link_file_read_is_bounded_utf8_and_does_not_trim_whitespace() {
         let path =
@@ -3336,7 +3423,159 @@ mod tests {
     }
 
     #[test]
-    fn worker_failure_releases_its_owned_occupancy() {
+    fn consumed_one_session_failure_stays_full_and_cannot_replace_its_attempt() {
+        let trace = Trace::default();
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_one_session_traced(minter_input, trace.clone());
+        let endpoint = capability.endpoint();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+        let control = minter.worker.as_ref().unwrap().control();
+        let worker_error = error(WorkerErrorCategory::Engine);
+
+        control.fail(worker_error);
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }]
+        );
+
+        let (second_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(second_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_secs(1));
+        let probe = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(control.accept_direct_offer(
+                reservation.lease(),
+                probe.handle.create_offer().unwrap(),
+            )),
+            Err(RejectReason::LocalSetup)
+        ));
+        drop(reservation);
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(worker_error)
+        );
+
+        assert_eq!(minter.connection(), ConnectionState::Failed);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        probe.handle.shutdown().unwrap();
+        joiner.shutdown().unwrap();
+        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        assert!(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
+        );
+    }
+
+    #[test]
+    fn consumed_one_session_fatal_io_stays_full_until_handle_shutdown() {
+        let trace = Trace::default();
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_one_session_traced(minter_input, trace.clone());
+        let endpoint = capability.endpoint();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+        let worker_error = error(WorkerErrorCategory::Io);
+
+        minter.worker.as_ref().unwrap().trigger_fatal_io().unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::Failed
+                && minter.worker.as_ref().unwrap().thread_finished()
+        });
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }]
+        );
+
+        let (second_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(second_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        joiner.shutdown().unwrap();
+        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        assert!(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
+        );
+    }
+
+    #[test]
+    fn pre_ready_one_session_failure_reopens_for_its_first_committed_session() {
+        let (minter_input, _) = direct_worker_input();
+        let (prepared, capability) = prepare_mint_loopback(minter_input).unwrap();
+        let mut minter = prepared.activate_one_session().unwrap();
+        let worker_error = error(WorkerErrorCategory::Engine);
+        minter.worker.as_ref().unwrap().control().fail(worker_error);
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        minter.drain_events();
+
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+
+        assert_eq!(minter.attempt_id(), 1);
+        assert!(
+            minter
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
+        );
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reusable_worker_failure_releases_its_owned_occupancy() {
         let (input, _) = direct_worker_input();
         let worker =
             start_dormant_traced(input.into_worker(Role::Minter), Trace::default()).unwrap();
@@ -3371,6 +3610,46 @@ mod tests {
             worker.shutdown().unwrap_err().category,
             WorkerErrorCategory::Engine
         );
+    }
+
+    #[test]
+    fn reusable_worker_failure_reopens_for_a_replacement_session() {
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_loopback(minter_input).unwrap();
+        let (first_input, _) = direct_worker_input();
+        let first = join_loopback(first_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && first.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+
+        minter
+            .worker
+            .as_ref()
+            .unwrap()
+            .control()
+            .fail(error(WorkerErrorCategory::Engine));
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        minter.drain_events();
+
+        let (replacement_input, _) = direct_worker_input();
+        let replacement = join_loopback(replacement_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && replacement.connection() == ConnectionState::SecureReady
+        });
+
+        assert_eq!(minter.attempt_id(), 1);
+        assert!(
+            minter
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
+        );
+        first.shutdown().unwrap();
+        replacement.shutdown().unwrap();
+        minter.shutdown().unwrap();
     }
 
     #[test]
@@ -3434,6 +3713,13 @@ mod tests {
                 && joiner.connection() == ConnectionState::SecureReady
         });
         minter.drain_events();
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(error(WorkerErrorCategory::Protocol))
+        );
+        assert_eq!(minter.connection(), ConnectionState::SecureReady);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
 
         joiner.shutdown().unwrap();
         wait_for(|| minter.connection() == ConnectionState::Closed);
@@ -3442,6 +3728,13 @@ mod tests {
             minter.drain_events(),
             [WorkerEvent::Closed { attempt_id: 0 }]
         );
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(error(WorkerErrorCategory::Protocol))
+        );
+        assert_eq!(minter.connection(), ConnectionState::Closed);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
         let (replacement_input, _) = direct_worker_input();
         assert!(matches!(
             join_loopback(replacement_input, &capability.uri()),
@@ -3575,6 +3868,7 @@ mod tests {
             commands,
             events,
             state: Arc::new(PublishedState::new(Role::Joiner)),
+            one_session_occupancy: Arc::new(Mutex::new(None)),
             outbound_overflows: outbound_overflows.clone(),
             playout_overflows: Arc::new(AtomicU64::new(0)),
             local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
