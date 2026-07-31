@@ -15,8 +15,9 @@ pub(crate) use bootstrap::RejectReason;
 pub(crate) use capability::{Cleanup, FileError};
 #[allow(unused_imports)]
 pub(crate) use runtime::{
-    ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, SessionInput,
-    WorkerError, WorkerErrorCategory, WorkerEvent, join_loopback, mint_loopback,
+    ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,
+    SessionInput, WorkerError, WorkerErrorCategory, WorkerEvent, join_loopback, join_loopback_file,
+    mint_loopback, prepare_mint_loopback,
 };
 #[allow(dead_code)]
 mod sdp;

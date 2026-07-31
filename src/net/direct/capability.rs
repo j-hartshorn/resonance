@@ -21,7 +21,7 @@ const MAX_ENDPOINTS: usize = 16;
 const SECRET_LEN: usize = 32;
 const MIN_PAYLOAD_LEN: usize = 40;
 const MAX_PAYLOAD_LEN: usize = 130;
-const MAX_URI_LEN: usize = 191;
+pub(super) const MAX_URI_LEN: usize = 191;
 const HKDF_SALT: &[u8] = b"resonance/direct-link/v1";
 
 #[derive(Clone, PartialEq, Eq)]

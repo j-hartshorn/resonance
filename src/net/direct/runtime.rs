@@ -1,4 +1,6 @@
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -29,7 +31,7 @@ use super::bootstrap::{
     Accepted, Admission, BootstrapServer, JoinOutcome, Joiner as BootstrapJoiner, MinterOutcome,
     Occupancy, RejectReason, Reservation, ReservationLease,
 };
-use super::capability::{Capability, Cleanup, FileError};
+use super::capability::{Capability, Cleanup, FileError, MAX_URI_LEN};
 use super::engine::{DatagramErrorClass, Engine, EngineEvent};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 
@@ -218,6 +220,11 @@ impl MintedCapability {
     pub(crate) fn cleanup_file(&self, destination: &Path) -> Result<Cleanup, FileError> {
         self.capability.cleanup_file(destination)
     }
+
+    #[cfg(test)]
+    pub(crate) fn endpoint(&self) -> SocketAddr {
+        self.capability.endpoints()[0].into()
+    }
 }
 
 impl fmt::Debug for MintedCapability {
@@ -283,6 +290,10 @@ impl DirectHandle {
         self.worker_mut()?.push_samples(samples)
     }
 
+    pub(crate) fn push_samples_lossless(&mut self, samples: &[f32]) -> Result<usize, WorkerError> {
+        self.worker_mut()?.push_samples_lossless(samples)
+    }
+
     pub(crate) fn set_muted(&self, muted: bool) -> Result<(), WorkerError> {
         self.worker()?.set_muted(muted)
     }
@@ -295,6 +306,10 @@ impl DirectHandle {
         self.worker
             .as_ref()
             .map_or(ConnectionState::Closed, Handle::connection)
+    }
+
+    pub(crate) fn attempt_id(&self) -> AttemptId {
+        self.worker.as_ref().map_or(0, Handle::attempt_id)
     }
 
     pub(crate) fn local_seat(&self) -> u8 {
@@ -394,6 +409,17 @@ impl Handle {
             self.send(Command::CaptureReady(pushed))?;
         }
         Ok(())
+    }
+
+    pub(super) fn push_samples_lossless(&mut self, samples: &[f32]) -> Result<usize, WorkerError> {
+        if self.capture_finished {
+            return Err(error(WorkerErrorCategory::Protocol));
+        }
+        let pushed = self.capture.push_slice(samples);
+        if pushed > 0 {
+            self.send(Command::CaptureReady(pushed))?;
+        }
+        Ok(pushed)
     }
 
     pub(super) fn set_muted(&self, muted: bool) -> Result<(), WorkerError> {
@@ -800,9 +826,38 @@ fn start_inner(
     })
 }
 
-pub(crate) fn mint_loopback(
+pub(crate) struct PreparedMinter {
+    worker: Handle,
+    listener: StdTcpListener,
+    capability: Capability,
+}
+
+impl PreparedMinter {
+    pub(crate) fn activate(self) -> Result<DirectHandle, DirectError> {
+        let Self {
+            worker,
+            listener,
+            capability,
+        } = self;
+        let signalling =
+            match SignallingThread::spawn(listener, capability.clone(), worker.control()) {
+                Ok(signalling) => signalling,
+                Err(error) => {
+                    let _ = worker.shutdown();
+                    return Err(error);
+                }
+            };
+        Ok(DirectHandle {
+            worker: Some(worker),
+            signalling: Some(signalling),
+            _capability: capability,
+        })
+    }
+}
+
+pub(crate) fn prepare_mint_loopback(
     input: SessionInput,
-) -> Result<(DirectHandle, MintedCapability), DirectError> {
+) -> Result<(PreparedMinter, MintedCapability), DirectError> {
     let worker =
         start_dormant_minter(input.into_worker(Role::Minter)).map_err(DirectError::Worker)?;
     let listener = match StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
@@ -812,32 +867,57 @@ pub(crate) fn mint_loopback(
             return Err(DirectError::Configuration);
         }
     };
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| DirectError::Configuration)?;
+    if listener.set_nonblocking(true).is_err() {
+        let _ = worker.shutdown();
+        return Err(DirectError::Configuration);
+    }
     let endpoint = match listener.local_addr() {
         Ok(SocketAddr::V4(endpoint)) => endpoint,
-        _ => return Err(DirectError::Configuration),
-    };
-    let capability = Capability::mint([endpoint]).map_err(|_| DirectError::Configuration)?;
-    let signalling = match SignallingThread::spawn(listener, capability.clone(), worker.control()) {
-        Ok(signalling) => signalling,
-        Err(error) => {
+        _ => {
             let _ = worker.shutdown();
-            return Err(error);
+            return Err(DirectError::Configuration);
+        }
+    };
+    let capability = match Capability::mint([endpoint]) {
+        Ok(capability) => capability,
+        Err(_) => {
+            let _ = worker.shutdown();
+            return Err(DirectError::Configuration);
         }
     };
     let minted = MintedCapability {
         capability: capability.clone(),
     };
     Ok((
-        DirectHandle {
-            worker: Some(worker),
-            signalling: Some(signalling),
-            _capability: capability,
+        PreparedMinter {
+            worker,
+            listener,
+            capability,
         },
         minted,
     ))
+}
+
+pub(crate) fn mint_loopback(
+    input: SessionInput,
+) -> Result<(DirectHandle, MintedCapability), DirectError> {
+    let (prepared, minted) = prepare_mint_loopback(input)?;
+    Ok((prepared.activate()?, minted))
+}
+
+pub(crate) fn join_loopback_file(
+    input: SessionInput,
+    path: &Path,
+) -> Result<DirectHandle, JoinError> {
+    let mut bytes = Vec::with_capacity(MAX_URI_LEN + 1);
+    File::open(path)
+        .and_then(|file| file.take((MAX_URI_LEN + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| JoinError::InvalidCapability)?;
+    if bytes.len() > MAX_URI_LEN {
+        return Err(JoinError::InvalidCapability);
+    }
+    let uri = std::str::from_utf8(&bytes).map_err(|_| JoinError::InvalidCapability)?;
+    join_loopback(input, uri)
 }
 
 pub(crate) fn join_loopback(input: SessionInput, uri: &str) -> Result<DirectHandle, JoinError> {
@@ -2198,6 +2278,7 @@ enum RouteTrace {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+    use std::fs;
     use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket as StdUdpSocket};
     use std::thread;
     use std::time::Duration;
@@ -2414,6 +2495,38 @@ mod tests {
             },
             MintedCapability { capability },
         )
+    }
+
+    #[test]
+    fn link_file_read_is_bounded_utf8_and_does_not_trim_whitespace() {
+        let path =
+            std::env::temp_dir().join(format!("resonance-direct-link-read-{}", std::process::id()));
+        let (minter_input, _) = direct_worker_input();
+        let (minter, capability) = mint_loopback(minter_input).unwrap();
+
+        fs::write(&path, format!("{}\n", capability.uri())).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::write(&path, vec![b'x'; MAX_URI_LEN + 1]).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::write(&path, [0xff]).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::remove_file(&path).unwrap();
+        minter.shutdown().unwrap();
     }
 
     #[test]
@@ -2872,6 +2985,45 @@ mod tests {
             }]
         );
         assert_eq!(joiner.handle.shutdown().unwrap_err(), worker_error);
+    }
+
+    #[test]
+    fn lossless_capture_push_reports_bounded_acceptance_without_overflow() {
+        let (capture, mut captured) = HeapRb::<f32>::new(2).split();
+        let (_event_producer, events) = HeapRb::<WorkerEvent>::new(1).split();
+        let (commands, mut received) = unbounded_channel();
+        let outbound_overflows = Arc::new(AtomicU64::new(0));
+        let mut handle = Handle {
+            capture,
+            commands,
+            events,
+            state: Arc::new(PublishedState::new(Role::Joiner)),
+            outbound_overflows: outbound_overflows.clone(),
+            playout_overflows: Arc::new(AtomicU64::new(0)),
+            local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into(),
+            capture_finished: false,
+            thread: None,
+        };
+        let samples = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let mut accepted = 0;
+        let mut actual = Vec::new();
+
+        while accepted < samples.len() {
+            accepted += handle.push_samples_lossless(&samples[accepted..]).unwrap();
+            actual.extend(std::iter::from_fn(|| captured.try_pop()));
+        }
+        handle.finish().unwrap();
+
+        assert_eq!(actual, samples);
+        assert_eq!(outbound_overflows.load(Ordering::Relaxed), 0);
+        for expected in [2, 2, 1] {
+            assert!(matches!(
+                received.try_recv().unwrap(),
+                Command::CaptureReady(count) if count == expected
+            ));
+        }
+        assert!(matches!(received.try_recv().unwrap(), Command::Finish));
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

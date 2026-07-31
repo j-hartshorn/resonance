@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -17,6 +17,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     let mut sink: Option<PathBuf> = None;
     let mut events: Option<PathBuf> = None;
     let mut seat: Option<u8> = None;
+    let mut mint_link: Option<PathBuf> = None;
+    let mut join_link: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--render-to" {
             if render_to.is_some() {
@@ -117,6 +119,28 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 return Err(CliError::new("Missing value for --events."));
             }
             events = Some(PathBuf::from(value));
+        } else if arg == "--mint-link" {
+            if mint_link.is_some() {
+                return Err(CliError::new("Only one --mint-link argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --mint-link."))?;
+            if value == "--mint-link" {
+                return Err(CliError::new("Missing value for --mint-link."));
+            }
+            mint_link = Some(PathBuf::from(value));
+        } else if arg == "--join-link" {
+            if join_link.is_some() {
+                return Err(CliError::new("Only one --join-link argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --join-link."))?;
+            if value == "--join-link" {
+                return Err(CliError::new("Missing value for --join-link."));
+            }
+            join_link = Some(PathBuf::from(value));
         } else if arg == "--seat" {
             if seat.is_some() {
                 return Err(CliError::new("Only one --seat argument is allowed."));
@@ -151,8 +175,42 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
         if events.is_some() {
             return Err(CliError::new("--events requires --headless."));
         }
+        if mint_link.is_some() {
+            return Err(CliError::new("--mint-link requires --headless."));
+        }
+        if join_link.is_some() {
+            return Err(CliError::new("--join-link requires --headless."));
+        }
+    }
+    if mint_link.is_some() && join_link.is_some() {
+        return Err(CliError::new(
+            "--mint-link and --join-link are mutually exclusive.",
+        ));
     }
     let file_present = !input_files.is_empty() || render_to.is_some();
+    let direct_mode = mint_link
+        .map(DirectMode::Mint)
+        .or_else(|| join_link.map(DirectMode::Join));
+    if let Some(mode) = direct_mode {
+        if port.is_some() || peer.is_some() || seat.is_some() {
+            return Err(CliError::new(
+                "Direct headless mode cannot be combined with --port, --peer, or --seat.",
+            ));
+        }
+        if file_present {
+            return Err(CliError::new(
+                "Direct headless mode cannot be combined with --input-file or --render-to.",
+            ));
+        }
+        return source
+            .map(|source| Launch::DirectHeadless {
+                source,
+                sink,
+                events,
+                mode,
+            })
+            .ok_or_else(|| CliError::new("--headless requires --source."));
+    }
     if seat.is_some() && (port.is_none() || peer.is_none()) {
         return Err(CliError::new("--seat requires --port and --peer."));
     }
@@ -196,6 +254,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum DirectMode {
+    Mint(PathBuf),
+    Join(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
     MicOnly,
     Playback(Vec<PathBuf>),
@@ -215,6 +279,12 @@ pub enum Launch {
         sink: Option<PathBuf>,
         events: Option<PathBuf>,
         seat: Option<u8>,
+    },
+    DirectHeadless {
+        source: PathBuf,
+        sink: Option<PathBuf>,
+        events: Option<PathBuf>,
+        mode: DirectMode,
     },
 }
 
@@ -245,7 +315,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -1145,6 +1215,156 @@ mod tests {
                 format!("--seat requires --port and --peer.\n{USAGE}"),
                 "the seat context error wins over the lone port/peer errors"
             );
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn direct_headless_mint_and_join_use_native_link_paths() {
+        assert_eq!(
+            parse(args(&[
+                "--headless",
+                "--source",
+                "in.wav",
+                "--sink",
+                "out.wav",
+                "--events",
+                "events.jsonl",
+                "--mint-link",
+                "links/room",
+            ])),
+            Ok(Launch::DirectHeadless {
+                source: PathBuf::from("in.wav"),
+                sink: Some(PathBuf::from("out.wav")),
+                events: Some(PathBuf::from("events.jsonl")),
+                mode: super::DirectMode::Mint(PathBuf::from("links/room")),
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "--headless",
+                "--source",
+                "in.wav",
+                "--join-link",
+                "links/room",
+            ])),
+            Ok(Launch::DirectHeadless {
+                source: PathBuf::from("in.wav"),
+                sink: None,
+                events: None,
+                mode: super::DirectMode::Join(PathBuf::from("links/room")),
+            })
+        );
+    }
+
+    #[test]
+    fn direct_link_flags_are_mutually_exclusive_and_require_headless_source() {
+        for (items, reason) in [
+            (
+                vec![
+                    "--headless",
+                    "--source",
+                    "in.wav",
+                    "--mint-link",
+                    "a",
+                    "--join-link",
+                    "b",
+                ],
+                "--mint-link and --join-link are mutually exclusive.",
+            ),
+            (vec!["--mint-link", "a"], "--mint-link requires --headless."),
+            (vec!["--join-link", "a"], "--join-link requires --headless."),
+            (
+                vec!["--headless", "--mint-link", "a"],
+                "--headless requires --source.",
+            ),
+            (
+                vec!["--headless", "--join-link", "a"],
+                "--headless requires --source.",
+            ),
+        ] {
+            let error = err(&items);
+            assert_eq!(error.report(), format!("{reason}\n{USAGE}"));
+            assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn direct_headless_rejects_every_raw_and_offline_flag() {
+        for link_flag in ["--mint-link", "--join-link"] {
+            let base = ["--headless", "--source", "in.wav", link_flag, "link"];
+            for extra in [
+                vec!["--port", "7001"],
+                vec!["--peer", "127.0.0.1:7002"],
+                vec!["--seat", "0"],
+                vec!["--input-file", "other.wav"],
+                vec!["--render-to", "out.wav"],
+            ] {
+                let mut items = base.to_vec();
+                items.extend(extra);
+                assert_eq!(err(&items).code(), 2, "accepted conflict: {items:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_link_duplicate_and_missing_values_are_usage_errors() {
+        for (items, reason) in [
+            (
+                vec!["--headless", "--source", "in.wav", "--mint-link"],
+                "Missing value for --mint-link.",
+            ),
+            (
+                vec![
+                    "--headless",
+                    "--source",
+                    "in.wav",
+                    "--mint-link",
+                    "--mint-link",
+                ],
+                "Missing value for --mint-link.",
+            ),
+            (
+                vec!["--headless", "--source", "in.wav", "--join-link"],
+                "Missing value for --join-link.",
+            ),
+            (
+                vec![
+                    "--headless",
+                    "--source",
+                    "in.wav",
+                    "--join-link",
+                    "--join-link",
+                ],
+                "Missing value for --join-link.",
+            ),
+            (
+                vec![
+                    "--headless",
+                    "--source",
+                    "in.wav",
+                    "--mint-link",
+                    "a",
+                    "--mint-link",
+                    "b",
+                ],
+                "Only one --mint-link argument is allowed.",
+            ),
+            (
+                vec![
+                    "--headless",
+                    "--source",
+                    "in.wav",
+                    "--join-link",
+                    "a",
+                    "--join-link",
+                    "b",
+                ],
+                "Only one --join-link argument is allowed.",
+            ),
+        ] {
+            let error = err(&items);
+            assert_eq!(error.report(), format!("{reason}\n{USAGE}"));
             assert_eq!(error.code(), 2);
         }
     }
