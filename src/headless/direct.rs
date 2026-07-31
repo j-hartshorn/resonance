@@ -108,7 +108,7 @@ fn publish_and_activate<W: io::Write>(
             ));
         }
     }
-    let handle = match prepared.activate() {
+    let handle = match prepared.activate_one_session() {
         Ok(handle) => handle,
         Err(error) => {
             return Err(cleanup_after_failure(
@@ -225,13 +225,30 @@ async fn run<W: io::Write>(
             handle.worker_error(),
         );
 
-        if let Some(error) = step.failure {
-            return finish(
-                Err(HeadlessDirectError::Worker(error)),
-                handle,
-                sink,
-                events,
-            );
+        match apply_step(
+            now,
+            &step,
+            lifecycle.draining(),
+            || handle.stop_signalling(),
+            events.as_mut(),
+        ) {
+            Ok(TickAction::Continue) => {}
+            Ok(TickAction::Fail(error)) => {
+                return finish(
+                    Err(HeadlessDirectError::Worker(error)),
+                    handle,
+                    sink,
+                    events,
+                );
+            }
+            Err(error) => {
+                return finish(
+                    Err(HeadlessDirectError::Events(error)),
+                    handle,
+                    sink,
+                    events,
+                );
+            }
         }
 
         if let Some(elapsed) = lifecycle.pacing_elapsed(now) {
@@ -252,16 +269,23 @@ async fn run<W: io::Write>(
                     );
                 }
             };
-            if ready_to_finish
-                && lifecycle.begin_local_eof(now)
-                && let Err(error) = handle.finish()
-            {
-                return finish(
-                    Err(HeadlessDirectError::Worker(error)),
-                    handle,
-                    sink,
-                    events,
-                );
+            if ready_to_finish && lifecycle.begin_local_eof(now) {
+                if let Err(error) = handle.stop_signalling() {
+                    return finish(
+                        Err(HeadlessDirectError::Worker(error)),
+                        handle,
+                        sink,
+                        events,
+                    );
+                }
+                if let Err(error) = handle.finish() {
+                    return finish(
+                        Err(HeadlessDirectError::Worker(error)),
+                        handle,
+                        sink,
+                        events,
+                    );
+                }
             }
         }
 
@@ -269,38 +293,17 @@ async fn run<W: io::Write>(
             return finish(Err(HeadlessDirectError::Sink(error)), handle, sink, events);
         }
 
-        let event_result = if let Some(writer) = events.as_mut() {
-            let readiness_logged = step.log.contains(&LogEvent::Connected);
-            let mut result = Ok(());
-            for event in step.log {
-                result = match event {
-                    LogEvent::SeatAssigned(seat) => writer.seat_assigned(now, seat),
-                    LogEvent::Connected => writer.peer_connected(now),
-                    LogEvent::Lost => writer.peer_lost(now),
-                    LogEvent::Muted(muted) => writer.peer_muted(now, muted),
-                };
-                if result.is_err() {
-                    break;
-                }
-            }
-            if result.is_ok() && readiness_logged {
-                result = writer.flush();
-            }
-            if result.is_ok() && step.stats_due {
-                result = writer.stats(
-                    now,
-                    underruns.load(Ordering::Relaxed),
-                    handle.outbound_overflows(),
-                    handle.playout_overflows(),
-                    0,
-                    0,
-                );
-            }
-            result
-        } else {
-            Ok(())
-        };
-        if let Err(error) = event_result {
+        if step.stats_due
+            && let Some(writer) = events.as_mut()
+            && let Err(error) = writer.stats(
+                now,
+                underruns.load(Ordering::Relaxed),
+                handle.outbound_overflows(),
+                handle.playout_overflows(),
+                0,
+                0,
+            )
+        {
             return finish(
                 Err(HeadlessDirectError::Events(error)),
                 handle,
@@ -313,6 +316,39 @@ async fn run<W: io::Write>(
             return finish(Ok(()), handle, sink, events);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickAction {
+    Continue,
+    Fail(WorkerError),
+}
+
+fn apply_step<W: io::Write>(
+    now: Instant,
+    step: &Step,
+    draining: bool,
+    stop_signalling: impl FnOnce() -> Result<(), WorkerError>,
+    events: Option<&mut EventWriter<W>>,
+) -> io::Result<TickAction> {
+    let signalling = if draining { stop_signalling() } else { Ok(()) };
+    if let Some(writer) = events {
+        for event in &step.log {
+            match *event {
+                LogEvent::SeatAssigned(seat) => writer.seat_assigned(now, seat)?,
+                LogEvent::Connected => writer.peer_connected(now)?,
+                LogEvent::Lost => writer.peer_lost(now)?,
+                LogEvent::Muted(muted) => writer.peer_muted(now, muted)?,
+            }
+        }
+        if step.log.contains(&LogEvent::Connected) {
+            writer.flush()?;
+        }
+    }
+    Ok(match step.failure.or(signalling.err()) {
+        Some(error) => TickAction::Fail(error),
+        None => TickAction::Continue,
+    })
 }
 
 fn finish<W: io::Write>(
@@ -508,6 +544,10 @@ impl Lifecycle {
         true
     }
 
+    fn draining(&self) -> bool {
+        self.drain_deadline.is_some()
+    }
+
     fn drain_complete(&self, now: Instant) -> bool {
         self.drain_deadline.is_some_and(|deadline| now >= deadline)
     }
@@ -526,12 +566,16 @@ mod tests {
     use std::fs;
     use std::net::TcpStream;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc::sync_channel;
+    use std::thread;
 
     use crate::audio::brir::Brirs;
     use crate::audio::playback::{LiveCore, live_core};
     use crate::net::direct::{
-        SessionInput, WorkerErrorCategory, WorkerEvent, prepare_mint_loopback,
+        JoinError, SessionInput, WorkerErrorCategory, WorkerEvent, join_loopback,
+        prepare_mint_loopback,
     };
 
     fn at(start: Instant, millis: u64) -> Instant {
@@ -642,6 +686,91 @@ mod tests {
     }
 
     #[test]
+    fn secure_ready_is_flushed_before_same_batch_failure_without_pacing() {
+        let start = Instant::now();
+        let now = at(start, 10);
+        let error = worker_error();
+        let signalling_error = WorkerError {
+            category: WorkerErrorCategory::Signalling,
+            message: "direct signalling validation failed",
+        };
+        let mut lifecycle = Lifecycle::new(start);
+        let step = lifecycle.observe(
+            now,
+            &[
+                WorkerEvent::SecureReady {
+                    attempt_id: 0,
+                    local_seat: 1,
+                    peer_seat: 0,
+                    peer_muted: false,
+                },
+                WorkerEvent::Failed {
+                    attempt_id: 0,
+                    error,
+                },
+            ],
+            ConnectionState::Failed,
+            0,
+            1,
+            false,
+            Some(error),
+        );
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut output = FlushRecordingWriter {
+            stopped: stopped.clone(),
+            ..FlushRecordingWriter::default()
+        };
+        let mut writer = EventWriter::new(start, &mut output);
+
+        let action = apply_step(
+            now,
+            &step,
+            true,
+            || {
+                stopped.store(true, Ordering::Release);
+                Err(signalling_error)
+            },
+            Some(&mut writer),
+        )
+        .unwrap();
+
+        assert!(stopped.load(Ordering::Acquire));
+        assert_eq!(
+            output.bytes,
+            b"{\"event\":\"seat_assigned\",\"t\":10,\"seat\":1}\n\
+              {\"event\":\"peer_connected\",\"t\":10}\n"
+        );
+        assert_eq!(output.flushes, 1);
+
+        let mut paced = false;
+        let mut sink_ran = false;
+        {
+            let mut pace = || paced = true;
+            let mut run_sink = || sink_ran = true;
+            match action {
+                TickAction::Continue => {
+                    pace();
+                    run_sink();
+                }
+                TickAction::Fail(actual) => assert_eq!(actual, error),
+            }
+        }
+        assert!(!paced);
+        assert!(!sink_ran);
+
+        let signalling_only = Step {
+            log: Vec::new(),
+            stats_due: false,
+            failure: None,
+        };
+        assert_eq!(
+            apply_step::<Vec<u8>>(now, &signalling_only, true, || Err(signalling_error), None,)
+                .unwrap(),
+            TickAction::Fail(signalling_error)
+        );
+    }
+
+    #[test]
     fn eof_finishes_once_and_uses_one_finite_drain() {
         let start = Instant::now();
         let mut lifecycle = Lifecycle::new(start);
@@ -703,6 +832,159 @@ mod tests {
             Some(worker_error()),
         );
         assert_eq!(failed.failure, Some(worker_error()));
+    }
+
+    #[tokio::test]
+    async fn headless_minter_stops_signalling_during_single_session_peer_close_drain() {
+        let fixture = Fixture::new("one-session");
+        let source_path = fixture.path().join("source.wav");
+        let joiner_source_path = fixture.path().join("joiner-source.wav");
+        write_silent_source(&source_path, 3 * 48_000);
+        write_silent_source(&joiner_source_path, 480);
+        let source = Source::load(&source_path).unwrap();
+        let start = Instant::now();
+        let LiveCore {
+            renderer,
+            playout,
+            reset,
+            underruns,
+            ..
+        } = live_core(48_000, 2, 12_000, 1, 1);
+        let sink = Sink::new(renderer, start, start, None).unwrap();
+        let input = SessionInput {
+            local_addresses: vec!["127.0.0.1".parse().unwrap()],
+            capture_rate: source.rate(),
+            output_rate: 48_000,
+            brirs: Brirs::prepare(48_000).unwrap(),
+            playout,
+            reset,
+            playout_overflows: Arc::new(AtomicU64::new(0)),
+        };
+        let (prepared, minted) = prepare_mint_loopback(input).unwrap();
+        let endpoint = minted.endpoint();
+        let uri = minted.uri();
+        let link_path = fixture.path().join("link");
+        let recorded = SharedWriter::default();
+        let observer = recorded.clone();
+
+        let controller = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let (first, renderer, underruns) = loop {
+                let LiveCore {
+                    renderer,
+                    playout,
+                    reset,
+                    underruns,
+                    ..
+                } = live_core(48_000, 2, 12_000, 1, 1);
+                let input = SessionInput {
+                    local_addresses: vec!["127.0.0.1".parse().unwrap()],
+                    capture_rate: 48_000,
+                    output_rate: 48_000,
+                    brirs: Brirs::prepare(48_000).unwrap(),
+                    playout,
+                    reset,
+                    playout_overflows: Arc::new(AtomicU64::new(0)),
+                };
+                match join_loopback(input, &uri) {
+                    Ok(joiner) => break (joiner, renderer, underruns),
+                    Err(JoinError::Setup) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("initial join failed: {error}"),
+                }
+            };
+            wait_for(|| {
+                first.connection() == ConnectionState::SecureReady
+                    && observer.contains(b"\"peer_connected\"")
+            });
+            let joiner_source = Source::load(&joiner_source_path).unwrap();
+            let joiner_sink = Sink::new(renderer, start, Instant::now(), None).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(run_joiner::<Vec<u8>>(
+                    start,
+                    first,
+                    joiner_source,
+                    joiner_sink,
+                    None,
+                    underruns,
+                ))
+                .unwrap();
+
+            while !observer.contains(b"\"peer_lost\"") {
+                match join_loopback(session_input(), &uri) {
+                    Err(JoinError::Full | JoinError::Setup) => {}
+                    Err(error) => panic!("replacement join failed unexpectedly: {error}"),
+                    Ok(replacement) => {
+                        let _ = replacement.shutdown();
+                        panic!("replacement session reached authenticated setup");
+                    }
+                }
+                assert!(Instant::now() < deadline, "peer close was not observed");
+            }
+            assert!(
+                TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err(),
+                "signalling listener survived the headless drain"
+            );
+        });
+
+        let result = run_minter(
+            start,
+            prepared,
+            minted,
+            link_path,
+            source,
+            sink,
+            Some(EventWriter::new(start, recorded.clone())),
+            underruns,
+        )
+        .await;
+        controller.join().unwrap();
+
+        result.unwrap();
+        let bytes = recorded.bytes();
+        assert_eq!(count_bytes(&bytes, b"\"seat_assigned\""), 1);
+        assert_eq!(count_bytes(&bytes, b"\"peer_connected\""), 1);
+        assert_eq!(count_bytes(&bytes, b"\"peer_lost\""), 1);
+    }
+
+    #[test]
+    fn queued_connection_is_accepted_after_headless_one_session_policy_is_armed() {
+        let fixture = Fixture::new("queued-before-activation");
+        let destination = fixture.path().join("link");
+        let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
+        let uri = minted.uri();
+        let (started_tx, started_rx) = sync_channel(0);
+        let join_uri = uri.clone();
+        let join_thread = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            join_loopback(session_input(), &join_uri)
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        let mut events = Some(EventWriter::new(start, Vec::new()));
+
+        let (mut minter, published) =
+            publish_and_activate(prepared, minted, &destination, &mut events).unwrap();
+        let joiner = join_thread.join().unwrap().unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+
+        joiner.shutdown().unwrap();
+        wait_for(|| minter.connection() == ConnectionState::Closed);
+
+        assert!(matches!(
+            join_loopback(session_input(), &uri),
+            Err(JoinError::Full)
+        ));
+        minter.shutdown().unwrap();
+        published.cleanup().unwrap();
     }
 
     #[test]
@@ -787,6 +1069,84 @@ mod tests {
                 .is_symlink()
         );
         assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err());
+    }
+
+    #[derive(Default)]
+    struct FlushRecordingWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl io::Write for FlushRecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(self.stopped.load(Ordering::Acquire));
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(self.stopped.load(Ordering::Acquire));
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedWriter {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn contains(&self, needle: &[u8]) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .windows(needle.len())
+                .any(|window| window == needle)
+        }
+    }
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+    }
+
+    fn write_silent_source(path: &Path, frames: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames {
+            writer.write_sample(0.0_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition missed local deadline");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     struct FlushFailure;

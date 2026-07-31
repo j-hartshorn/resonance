@@ -358,6 +358,12 @@ impl DirectHandle {
             .map_or_else(Vec::new, Handle::drain_events)
     }
 
+    pub(crate) fn stop_signalling(&mut self) -> Result<(), WorkerError> {
+        self.signalling
+            .take()
+            .map_or(Ok(()), SignallingThread::shutdown)
+    }
+
     pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
         self.shutdown_inner()
     }
@@ -375,10 +381,7 @@ impl DirectHandle {
     }
 
     fn shutdown_inner(&mut self) -> Result<(), WorkerError> {
-        let signalling_result = self
-            .signalling
-            .take()
-            .map_or(Ok(()), SignallingThread::shutdown);
+        let signalling_result = self.stop_signalling();
         let worker_result = self.worker.take().map_or(Ok(()), Handle::shutdown);
         signalling_result.and(worker_result)
     }
@@ -493,6 +496,11 @@ impl Handle {
 
     pub(super) fn drain_events(&mut self) -> Vec<WorkerEvent> {
         std::iter::from_fn(|| self.events.try_pop()).collect()
+    }
+
+    fn arm_one_session(&self) -> Result<OneSessionControl, WorkerError> {
+        self.request_value(Command::ArmOneSession)?;
+        Ok(OneSessionControl(self.control()))
     }
 
     pub(super) fn replace_attempt(&mut self) -> Result<(), WorkerError> {
@@ -627,6 +635,8 @@ struct WorkerControl {
     commands: UnboundedSender<Command>,
 }
 
+struct OneSessionControl(WorkerControl);
+
 impl WorkerControl {
     fn fail(&self, worker_error: WorkerError) {
         let _ = self.commands.send(Command::ExternalFailure(worker_error));
@@ -749,6 +759,7 @@ enum Command {
         attempt: DirectAttemptIdentity,
         reply: oneshot::Sender<()>,
     },
+    ArmOneSession(SyncSender<Result<(), WorkerError>>),
     ReplaceAttempt(SyncSender<Result<(), WorkerError>>),
     #[cfg(test)]
     Barrier(SyncSender<Result<(), WorkerError>>),
@@ -871,19 +882,38 @@ impl PreparedMinter {
             listeners,
             capability,
         } = self;
+        let signalling = SignallingThread::spawn(listeners, capability.clone(), worker.control());
+        Self::finish_activation(worker, capability, signalling)
+    }
+
+    pub(crate) fn activate_one_session(self) -> Result<DirectHandle, DirectError> {
+        let control = self.worker.arm_one_session().map_err(DirectError::Worker)?;
+        let Self {
+            worker,
+            listeners,
+            capability,
+        } = self;
         let signalling =
-            match SignallingThread::spawn(listeners, capability.clone(), worker.control()) {
-                Ok(signalling) => signalling,
-                Err(error) => {
-                    let _ = worker.shutdown();
-                    return Err(error);
-                }
-            };
-        Ok(DirectHandle {
-            worker: Some(worker),
-            signalling: Some(signalling),
-            _capability: capability,
-        })
+            SignallingThread::spawn_one_session(listeners, capability.clone(), control);
+        Self::finish_activation(worker, capability, signalling)
+    }
+
+    fn finish_activation(
+        worker: Handle,
+        capability: Capability,
+        signalling: Result<SignallingThread, DirectError>,
+    ) -> Result<DirectHandle, DirectError> {
+        match signalling {
+            Ok(signalling) => Ok(DirectHandle {
+                worker: Some(worker),
+                signalling: Some(signalling),
+                _capability: capability,
+            }),
+            Err(error) => {
+                let _ = worker.shutdown();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1043,6 +1073,22 @@ enum SignallingTestFailure {
 
 impl SignallingThread {
     fn spawn(
+        listeners: Vec<StdTcpListener>,
+        capability: Capability,
+        control: WorkerControl,
+    ) -> Result<Self, DirectError> {
+        Self::spawn_inner(listeners, capability, control)
+    }
+
+    fn spawn_one_session(
+        listeners: Vec<StdTcpListener>,
+        capability: Capability,
+        control: OneSessionControl,
+    ) -> Result<Self, DirectError> {
+        Self::spawn_inner(listeners, capability, control.0)
+    }
+
+    fn spawn_inner(
         listeners: Vec<StdTcpListener>,
         capability: Capability,
         control: WorkerControl,
@@ -1309,6 +1355,7 @@ struct Core {
     occupancy: Option<Occupancy>,
     pending_ready: Option<ReadyPayload>,
     relisten: bool,
+    one_session: bool,
     closing: bool,
     #[cfg(test)]
     trace: Option<Trace>,
@@ -1372,6 +1419,7 @@ impl Core {
             occupancy: None,
             pending_ready: None,
             relisten: matches!(engine_start, EngineStart::Dormant),
+            one_session: false,
             closing: false,
             #[cfg(test)]
             trace,
@@ -1665,6 +1713,11 @@ impl Core {
                 let _ = reply.send(());
                 Ok(true)
             }
+            Command::ArmOneSession(reply) => {
+                self.one_session = true;
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
             Command::ReplaceAttempt(reply) => {
                 let result = self.replace_attempt().await;
                 let failed = result.as_ref().err().copied();
@@ -1741,6 +1794,11 @@ impl Core {
             }
             Command::RetireLease { reply, .. } => {
                 let _ = reply.send(());
+                Ok(true)
+            }
+            Command::ArmOneSession(reply) => {
+                self.one_session = true;
+                let _ = reply.send(Ok(()));
                 Ok(true)
             }
             Command::ReplaceAttempt(reply) => {
@@ -1824,6 +1882,10 @@ impl Core {
                     let _ = self.retire_to_dormant().await;
                 }
                 let _ = reply.send(());
+                Ok(true)
+            }
+            Command::ArmOneSession(reply) => {
+                let _ = reply.send(Err(attempt_error));
                 Ok(true)
             }
             Command::ReplaceAttempt(reply) => {
@@ -2033,6 +2095,12 @@ impl Core {
                 EngineEvent::Closed if self.closing => {
                     self.publish_closed();
                     return Ok(false);
+                }
+                EngineEvent::Closed
+                    if self.relisten && self.one_session && self.occupancy.is_some() =>
+                {
+                    self.publish_closed();
+                    return Ok(true);
                 }
                 EngineEvent::Closed if self.relisten => {
                     self.publish_closed();
@@ -3351,6 +3419,36 @@ mod tests {
                 && minter.connection() == ConnectionState::SecureReady
         });
         replacement.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn armed_one_session_minter_retains_occupancy_after_clean_peer_close() {
+        let (minter_input, _) = direct_worker_input();
+        let (prepared, capability) = prepare_mint_loopback(minter_input).unwrap();
+        let mut minter = prepared.activate_one_session().unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+
+        joiner.shutdown().unwrap();
+        wait_for(|| minter.connection() == ConnectionState::Closed);
+
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Closed { attempt_id: 0 }]
+        );
+        let (replacement_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(replacement_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+        assert_eq!(minter.connection(), ConnectionState::Closed);
+        assert!(minter.drain_events().is_empty());
         minter.shutdown().unwrap();
     }
 
