@@ -2076,22 +2076,31 @@ impl Core {
     }
 
     async fn flush_engine(&mut self) -> Result<bool, WorkerError> {
+        self.flush_engine_phase(SendPhase::Active).await
+    }
+
+    async fn flush_engine_teardown(&mut self) -> Result<bool, WorkerError> {
+        self.flush_engine_phase(SendPhase::Teardown).await
+    }
+
+    async fn flush_engine_phase(&mut self, phase: SendPhase) -> Result<bool, WorkerError> {
         let transmits = self.engine_mut()?.take_transmits();
+        self.send_transmits(transmits, &self.remote_candidates, phase)
+            .await?;
+        self.publish_engine_events().await
+    }
+
+    async fn send_transmits(
+        &self,
+        transmits: Vec<Transmit>,
+        remote_candidates: &[SocketAddr],
+        phase: SendPhase,
+    ) -> Result<(), WorkerError> {
         for transmit in transmits {
             let socket_index =
-                validate_transmit(&transmit, &self.local_addresses, &self.remote_candidates)?;
-            let sent = self.sockets[socket_index]
-                .send_to(&transmit.contents, transmit.destination)
-                .await;
-            match sent {
-                Ok(sent) if sent == transmit.contents.len() => {}
-                Err(io_error)
-                    if is_stun(&transmit.contents) && is_candidate_route_error(&io_error) =>
-                {
-                    continue;
-                }
-                _ => return Err(error(WorkerErrorCategory::Io)),
-            }
+                validate_transmit(&transmit, &self.local_addresses, remote_candidates)?;
+            let result = self.send_transmit(socket_index, &transmit, phase).await;
+            classify_send_result(phase, &transmit.contents, result)?;
             #[cfg(test)]
             self.record(RouteTrace::Transmit {
                 protocol: transmit.proto,
@@ -2101,7 +2110,26 @@ impl Core {
                 contents: Arc::from(transmit.contents.to_vec()),
             });
         }
-        self.publish_engine_events().await
+        Ok(())
+    }
+
+    async fn send_transmit(
+        &self,
+        socket_index: usize,
+        transmit: &Transmit,
+        _phase: SendPhase,
+    ) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(io_error) = self
+            .trace
+            .as_ref()
+            .and_then(|trace| trace.take_teardown_close_notify_error(_phase, &transmit.contents))
+        {
+            return Err(io_error);
+        }
+        self.sockets[socket_index]
+            .send_to(&transmit.contents, transmit.destination)
+            .await
     }
 
     async fn publish_engine_events(&mut self) -> Result<bool, WorkerError> {
@@ -2328,27 +2356,11 @@ impl Core {
         if let Some(mut old) = self.engine.take() {
             let _ = old.close();
             let old_remotes = std::mem::take(&mut self.remote_candidates);
+            let transmits = old.take_transmits();
             if !old_remotes.is_empty() {
-                for transmit in old.take_transmits() {
-                    let Ok(socket_index) =
-                        validate_transmit(&transmit, &self.local_addresses, &old_remotes)
-                    else {
-                        result = Err(error(WorkerErrorCategory::Routing));
-                        continue;
-                    };
-                    match self.sockets[socket_index]
-                        .send_to(&transmit.contents, transmit.destination)
-                        .await
-                    {
-                        Ok(sent) if sent == transmit.contents.len() => {}
-                        Err(io_error)
-                            if is_stun(&transmit.contents)
-                                && is_candidate_route_error(&io_error) => {}
-                        _ => result = Err(error(WorkerErrorCategory::Io)),
-                    }
-                }
-            } else {
-                old.take_transmits();
+                result = self
+                    .send_transmits(transmits, &old_remotes, SendPhase::Teardown)
+                    .await;
             }
             self.inbound = Some((*old).into_inbound());
         }
@@ -2377,33 +2389,10 @@ impl Core {
             .ok_or_else(|| error(WorkerErrorCategory::Engine))?;
         let _ = old.close();
         let old_remotes = std::mem::take(&mut self.remote_candidates);
+        let transmits = old.take_transmits();
         if !old_remotes.is_empty() {
-            for transmit in old.take_transmits() {
-                let socket_index =
-                    validate_transmit(&transmit, &self.local_addresses, &old_remotes)?;
-                match self.sockets[socket_index]
-                    .send_to(&transmit.contents, transmit.destination)
-                    .await
-                {
-                    Ok(sent) if sent == transmit.contents.len() => {}
-                    Err(io_error)
-                        if is_stun(&transmit.contents) && is_candidate_route_error(&io_error) =>
-                    {
-                        continue;
-                    }
-                    _ => return Err(error(WorkerErrorCategory::Io)),
-                }
-                #[cfg(test)]
-                self.record(RouteTrace::Transmit {
-                    protocol: transmit.proto,
-                    source: transmit.source,
-                    destination: transmit.destination,
-                    close_notify: transmit.contents.starts_with(&[21, 0xfe, 0xfd]),
-                    contents: Arc::from(transmit.contents.to_vec()),
-                });
-            }
-        } else {
-            old.take_transmits();
+            self.send_transmits(transmits, &old_remotes, SendPhase::Teardown)
+                .await?;
         }
         let inbound = (*old).into_inbound();
         self.lease = None;
@@ -2422,6 +2411,8 @@ impl Core {
         });
         let fresh = Engine::new(Instant::now(), self.role, self.capture_rate, inbound)
             .map_err(|_| error(WorkerErrorCategory::Engine))?;
+        #[cfg(test)]
+        self.record(RouteTrace::EngineConstructed);
         self.engine = Some(Box::new(fresh));
         self.add_local_candidates().await?;
         Ok(())
@@ -2438,7 +2429,7 @@ impl Core {
             .close()
             .map_err(|_| error(WorkerErrorCategory::Engine))?;
         if !self.remote_candidates.is_empty() {
-            let _ = self.flush_engine().await?;
+            let _ = self.flush_engine_teardown().await?;
         } else {
             self.engine_mut()?.take_transmits();
             let _ = self.publish_engine_events().await?;
@@ -2605,6 +2596,29 @@ fn candidate_set(candidates: &[SocketAddr]) -> Result<Vec<SocketAddr>, WorkerErr
     Ok(candidates.to_vec())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendPhase {
+    Active,
+    Teardown,
+}
+
+fn classify_send_result(
+    phase: SendPhase,
+    contents: &[u8],
+    result: io::Result<usize>,
+) -> Result<(), WorkerError> {
+    match result {
+        Ok(sent) if sent == contents.len() => Ok(()),
+        Err(io_error)
+            if is_candidate_route_error(&io_error)
+                && (phase == SendPhase::Teardown || is_stun(contents)) =>
+        {
+            Ok(())
+        }
+        _ => Err(error(WorkerErrorCategory::Io)),
+    }
+}
+
 fn is_stun(contents: &[u8]) -> bool {
     contents.len() >= 20
         && contents[0] & 0b1100_0000 == 0
@@ -2660,16 +2674,45 @@ fn error(category: WorkerErrorCategory) -> WorkerError {
 
 #[cfg(test)]
 #[derive(Clone, Default)]
-struct Trace(Arc<std::sync::Mutex<Vec<RouteTrace>>>);
+struct Trace {
+    entries: Arc<std::sync::Mutex<Vec<RouteTrace>>>,
+    teardown_close_notify_error: Arc<std::sync::Mutex<Option<i32>>>,
+}
 
 #[cfg(test)]
 impl Trace {
     fn record(&self, entry: RouteTrace) {
-        self.0.lock().unwrap().push(entry);
+        self.entries.lock().unwrap().push(entry);
     }
 
     fn entries(&self) -> Vec<RouteTrace> {
-        self.0.lock().unwrap().clone()
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn fail_next_teardown_close_notify(&self, errno: Errno) {
+        self.teardown_close_notify_error
+            .lock()
+            .unwrap()
+            .replace(errno.raw_os_error());
+    }
+
+    fn take_teardown_close_notify_error(
+        &self,
+        phase: SendPhase,
+        contents: &[u8],
+    ) -> Option<io::Error> {
+        if phase != SendPhase::Teardown || !contents.starts_with(&[21, 0xfe, 0xfd]) {
+            return None;
+        }
+        self.teardown_close_notify_error
+            .lock()
+            .unwrap()
+            .take()
+            .map(io::Error::from_raw_os_error)
+    }
+
+    fn teardown_close_notify_error_pending(&self) -> bool {
+        self.teardown_close_notify_error.lock().unwrap().is_some()
     }
 }
 
@@ -3420,6 +3463,84 @@ mod tests {
 
         joiner.handle.shutdown().unwrap();
         worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn expired_unattached_reservation_ignores_close_notify_route_loss_and_reopens() {
+        let started = Instant::now();
+        let trace = Trace::default();
+        let (input, _) = direct_worker_input();
+        let mut worker =
+            start_dormant_traced(input.into_worker(Role::Minter), trace.clone()).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_millis(500));
+        let lease = reservation.lease();
+        let joiner = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let attempt = runtime
+            .block_on(control.accept_direct_offer(lease, joiner.handle.create_offer().unwrap()))
+            .unwrap();
+        joiner.handle.accept_answer(attempt.answer).unwrap();
+        while joiner.handle.connection() != ConnectionState::SecureReady {
+            assert!(
+                Instant::now() < lease.deadline(),
+                "negotiation missed lease"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.barrier().unwrap();
+        assert!(Instant::now() < lease.deadline());
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+
+        let retirement_deadline = lease.deadline() + Duration::from_millis(200);
+        while worker.attempt_id() == 0 {
+            assert!(
+                Instant::now() < retirement_deadline,
+                "reservation retirement missed local deadline"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.barrier().unwrap();
+
+        assert!(!trace.teardown_close_notify_error_pending());
+        assert_eq!(worker.attempt_id(), 1);
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        assert_eq!(worker.worker_error(), None);
+        assert_eq!(
+            worker.drain_events(),
+            [WorkerEvent::Waiting { attempt_id: 1 }]
+        );
+        assert!(trace.entries().iter().any(|entry| matches!(
+            entry,
+            RouteTrace::Transmit {
+                close_notify: true,
+                ..
+            }
+        )));
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        drop(reservation);
+        let replacement = test_reservation(&admission, Instant::now(), Duration::from_millis(100));
+        drop(replacement);
+
+        let cleanup_started = Instant::now();
+        joiner.handle.shutdown().unwrap();
+        worker.shutdown().unwrap();
+        assert!(cleanup_started.elapsed() < Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -4500,16 +4621,13 @@ mod tests {
     }
 
     #[test]
-    fn only_stun_route_failures_are_candidate_failures() {
+    fn candidate_route_errors_are_ignored_for_stun_or_teardown_only() {
         let mut stun = [0_u8; 20];
         stun[0..2].copy_from_slice(&1_u16.to_be_bytes());
         stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        let close_notify = [21, 0xfe, 0xfd, 0];
         assert!(is_stun(&stun));
-
-        let mut dtls = stun;
-        dtls[0] = 22;
-        dtls[4..8].fill(0);
-        assert!(!is_stun(&dtls));
+        assert!(!is_stun(&close_notify));
         assert!(!is_stun(&stun[..19]));
 
         for errno in [
@@ -4520,14 +4638,42 @@ mod tests {
             Errno::NETDOWN,
             Errno::NETUNREACH,
         ] {
-            assert!(is_candidate_route_error(&io::Error::from_raw_os_error(
-                errno.raw_os_error()
-            )));
+            let route_error = || io::Error::from_raw_os_error(errno.raw_os_error());
+            assert_eq!(
+                classify_send_result(SendPhase::Active, &close_notify, Err(route_error()),),
+                Err(error(WorkerErrorCategory::Io))
+            );
+            assert_eq!(
+                classify_send_result(SendPhase::Teardown, &close_notify, Err(route_error()),),
+                Ok(())
+            );
+            assert_eq!(
+                classify_send_result(SendPhase::Active, &stun, Err(route_error())),
+                Ok(())
+            );
         }
-        assert!(!is_candidate_route_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "local socket fault"
-        )));
+    }
+
+    #[test]
+    fn local_send_failures_remain_fatal_in_active_and_teardown() {
+        let close_notify = [21, 0xfe, 0xfd, 0];
+        for phase in [SendPhase::Active, SendPhase::Teardown] {
+            assert_eq!(
+                classify_send_result(
+                    phase,
+                    &close_notify,
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local socket fault",
+                    )),
+                ),
+                Err(error(WorkerErrorCategory::Io))
+            );
+            assert_eq!(
+                classify_send_result(phase, &close_notify, Ok(close_notify.len() - 1)),
+                Err(error(WorkerErrorCategory::Io))
+            );
+        }
     }
 
     #[test]
@@ -4600,6 +4746,41 @@ mod tests {
 
         assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
         joiner.handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn replacement_ignores_close_notify_route_loss_and_builds_one_fresh_attempt() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let trace = joiner.trace.clone();
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+
+        joiner.handle.replace_attempt().unwrap();
+
+        assert!(!trace.teardown_close_notify_error_pending());
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        assert_eq!(joiner.handle.worker_error(), None);
+        assert_eq!(joiner.handle.attempt_id(), 1);
+        assert!(trace.entries().iter().any(|entry| matches!(
+            entry,
+            RouteTrace::Transmit {
+                close_notify: true,
+                ..
+            }
+        )));
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+        joiner.handle.create_offer().unwrap();
+        joiner.handle.shutdown().unwrap();
+        let _ = minter.handle.shutdown();
     }
 
     #[test]
@@ -4761,11 +4942,13 @@ mod tests {
         negotiate(&joiner.handle, &minter.handle);
         wait_ready(&joiner.handle, &minter.handle);
         let trace = joiner.trace.clone();
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
         let started = Instant::now();
 
         joiner.handle.shutdown().unwrap();
 
         assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!trace.teardown_close_notify_error_pending());
         assert!(trace.entries().iter().any(|entry| matches!(
             entry,
             RouteTrace::Transmit {
@@ -4773,7 +4956,7 @@ mod tests {
                 ..
             }
         )));
-        let _ = minter.handle.shutdown();
+        minter.handle.shutdown().unwrap();
         assert!(started.elapsed() < Duration::from_millis(750));
     }
 }
