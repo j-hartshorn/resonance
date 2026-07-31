@@ -175,6 +175,10 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "real-time audio assertions run in the release E2E gate"
+)]
 fn loopback_link_exchanges_spatial_tones_tail_and_cleans_up() {
     let _serial = serial_lock();
     let dir = TempDir::new();

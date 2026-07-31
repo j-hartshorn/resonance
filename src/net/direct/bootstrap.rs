@@ -5,7 +5,9 @@ use sha2::Sha256;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
+#[cfg(test)]
+use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -888,46 +890,130 @@ impl Joiner {
         }
     }
 
-    pub(super) async fn offer(&self, offer: String) -> Result<JoinOutcome, Error> {
-        self.offer_with_nonce(offer, fresh_nonzero()?).await
+    #[cfg(test)]
+    pub(super) fn with_reservation_timeout(
+        capability: Capability,
+        reservation_timeout: Duration,
+    ) -> Self {
+        let mut settings = Settings::production();
+        settings.reservation_timeout = reservation_timeout;
+        Self {
+            capability,
+            settings,
+        }
     }
 
-    async fn offer_with_nonce(&self, offer: String, nonce: [u8; 32]) -> Result<JoinOutcome, Error> {
+    pub(super) async fn offer(&self, offer: String) -> Result<JoinOutcome, Error> {
         if offer.is_empty() || offer.len() > MAX_PAYLOAD_LEN {
             return Err(Error::Malformed);
         }
-        let mut stream =
-            connect_parallel(self.capability.endpoints(), self.settings.connect_timeout).await?;
-        self.write(&mut stream, &Frame::hello(nonce)).await?;
-        let status = self.read(&mut stream, Direction::MinterToJoiner).await?;
-        if status.nonce != nonce {
-            return Err(Error::Protocol);
+        let connect_deadline = tokio::time::Instant::now() + self.settings.connect_timeout;
+        let mut attempts = FuturesUnordered::new();
+        for endpoint in self.capability.endpoints() {
+            let joiner = self.clone();
+            let offer = offer.clone();
+            let endpoint = SocketAddr::V4(*endpoint);
+            let nonce = fresh_nonzero()?;
+            attempts.push(async move {
+                let mut stream =
+                    match tokio::time::timeout_at(connect_deadline, TcpStream::connect(endpoint))
+                        .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(_)) => return (false, Err(Error::Connect)),
+                        Err(_) => return (false, Err(Error::Timeout)),
+                    };
+                joiner.converse(&mut stream, &offer, nonce).await
+            });
         }
-        match status.message_type {
-            MessageType::Busy => Ok(JoinOutcome::Busy),
-            MessageType::Full => Ok(JoinOutcome::Full),
-            MessageType::Ready => {
-                let challenge = status.challenge;
-                self.write(
-                    &mut stream,
-                    &Frame::offer(nonce, challenge, offer.as_bytes()),
-                )
-                .await?;
-                let response = self.read(&mut stream, Direction::MinterToJoiner).await?;
-                if response.nonce != nonce || response.challenge != challenge {
-                    return Err(Error::Protocol);
+
+        let mut busy = false;
+        let mut full = false;
+        let mut failure = Error::Connect;
+        let mut ready_failure = None;
+        while let Some((reached_ready, result)) = attempts.next().await {
+            match result {
+                Ok(answer @ JoinOutcome::Answer(_)) | Ok(answer @ JoinOutcome::Rejected(_)) => {
+                    return Ok(answer);
                 }
-                match response.message_type {
-                    MessageType::Answer => String::from_utf8(response.payload)
-                        .map(JoinOutcome::Answer)
-                        .map_err(|_| Error::Malformed),
-                    MessageType::Reject => Ok(JoinOutcome::Rejected(RejectReason::from_byte(
-                        response.payload[0],
-                    )?)),
-                    _ => Err(Error::Protocol),
+                Ok(JoinOutcome::Busy) => busy = true,
+                Ok(JoinOutcome::Full) => full = true,
+                Err(error) if reached_ready => {
+                    ready_failure = Some(
+                        ready_failure.map_or(error, |current| preferred_error(current, error)),
+                    );
                 }
+                Err(error) => failure = preferred_error(failure, error),
             }
-            _ => Err(Error::Protocol),
+        }
+        if let Some(error) = ready_failure {
+            Err(error)
+        } else if full {
+            Ok(JoinOutcome::Full)
+        } else if busy {
+            Ok(JoinOutcome::Busy)
+        } else {
+            Err(failure)
+        }
+    }
+
+    async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        offer: &str,
+        nonce: [u8; 32],
+    ) -> (bool, Result<JoinOutcome, Error>) {
+        let status = match async {
+            self.write(stream, &Frame::hello(nonce)).await?;
+            let status = self.read(stream, Direction::MinterToJoiner).await?;
+            if status.nonce != nonce {
+                return Err(Error::Protocol);
+            }
+            Ok(status)
+        }
+        .await
+        {
+            Ok(status) => status,
+            Err(error) => return (false, Err(error)),
+        };
+        match status.message_type {
+            MessageType::Busy => (false, Ok(JoinOutcome::Busy)),
+            MessageType::Full => (false, Ok(JoinOutcome::Full)),
+            MessageType::Ready => {
+                let readiness_deadline = Instant::now() + self.settings.reservation_timeout;
+                let challenge = status.challenge;
+                let result = async {
+                    self.write_before(
+                        stream,
+                        &Frame::offer(nonce, challenge, offer.as_bytes()),
+                        readiness_deadline,
+                    )
+                    .await?;
+                    let response = self
+                        .read_before(stream, Direction::MinterToJoiner, readiness_deadline)
+                        .await?;
+                    if response.nonce != nonce || response.challenge != challenge {
+                        return Err(Error::Protocol);
+                    }
+                    match response.message_type {
+                        MessageType::Answer => String::from_utf8(response.payload)
+                            .map(|sdp| {
+                                JoinOutcome::Answer(AuthenticatedAnswer {
+                                    sdp,
+                                    readiness_deadline,
+                                })
+                            })
+                            .map_err(|_| Error::Malformed),
+                        MessageType::Reject => Ok(JoinOutcome::Rejected(RejectReason::from_byte(
+                            response.payload[0],
+                        )?)),
+                        _ => Err(Error::Protocol),
+                    }
+                }
+                .await;
+                (true, result)
+            }
+            _ => (false, Err(Error::Protocol)),
         }
     }
 
@@ -940,6 +1026,20 @@ impl Joiner {
         decode(&encoded, &self.capability, direction)
     }
 
+    async fn read_before<S: AsyncRead + Unpin>(
+        &self,
+        stream: &mut S,
+        direction: Direction,
+        deadline: Instant,
+    ) -> Result<Frame, Error> {
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.read(stream, direction),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
     async fn write<S: AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
@@ -947,6 +1047,20 @@ impl Joiner {
     ) -> Result<(), Error> {
         let encoded = encode(frame, &self.capability)?;
         write_encoded_frame(stream, &encoded, self.settings.io_timeout).await
+    }
+
+    async fn write_before<S: AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        frame: &Frame,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.write(stream, frame),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 }
 
@@ -962,8 +1076,19 @@ impl fmt::Display for Joiner {
     }
 }
 
+pub(super) struct AuthenticatedAnswer {
+    sdp: String,
+    readiness_deadline: Instant,
+}
+
+impl AuthenticatedAnswer {
+    pub(super) fn into_parts(self) -> (String, Instant) {
+        (self.sdp, self.readiness_deadline)
+    }
+}
+
 pub(super) enum JoinOutcome {
-    Answer(String),
+    Answer(AuthenticatedAnswer),
     Busy,
     Full,
     Rejected(RejectReason),
@@ -972,7 +1097,7 @@ pub(super) enum JoinOutcome {
 impl JoinOutcome {
     pub(super) fn into_answer(self) -> Option<String> {
         match self {
-            Self::Answer(answer) => Some(answer),
+            Self::Answer(answer) => Some(answer.sdp),
             _ => None,
         }
     }
@@ -1165,24 +1290,20 @@ impl fmt::Display for AcceptedConnection {
     }
 }
 
-async fn connect_parallel(
-    endpoints: &[SocketAddrV4],
-    deadline: Duration,
-) -> Result<TcpStream, Error> {
-    let mut attempts = FuturesUnordered::new();
-    for endpoint in endpoints {
-        attempts.push(TcpStream::connect(SocketAddr::V4(*endpoint)));
+fn preferred_error(current: Error, candidate: Error) -> Error {
+    let priority = |error| match error {
+        Error::Authentication => 5,
+        Error::Protocol | Error::Malformed => 4,
+        Error::Timeout => 3,
+        Error::Io => 2,
+        Error::Connect => 1,
+        Error::Random | Error::ReservationExpired => 0,
+    };
+    if priority(candidate) > priority(current) {
+        candidate
+    } else {
+        current
     }
-    timeout(deadline, async {
-        while let Some(result) = attempts.next().await {
-            if let Ok(stream) = result {
-                return Ok(stream);
-            }
-        }
-        Err(Error::Connect)
-    })
-    .await
-    .map_err(|_| Error::Timeout)?
 }
 
 async fn read_encoded_frame<S: AsyncRead + Unpin>(
@@ -1758,6 +1879,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decoy_endpoint_cannot_preempt_a_valid_authenticated_conversation() {
+        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let valid_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_endpoint = decoy_listener.local_addr().unwrap();
+        let valid_endpoint = valid_listener.local_addr().unwrap();
+        let capability = Capability::mint([v4(decoy_endpoint), v4(valid_endpoint)]).unwrap();
+        let decoy_capability = capability.clone();
+        let decoy_seen = Arc::new(tokio::sync::Notify::new());
+        let decoy_signal = decoy_seen.clone();
+        let decoy = tokio::spawn(async move {
+            let (mut stream, _) = decoy_listener.accept().await.unwrap();
+            let hello = read_encoded_frame(&mut stream, Duration::from_millis(200))
+                .await
+                .unwrap();
+            decode(&hello, &decoy_capability, Direction::JoinerToMinter).unwrap();
+            decoy_signal.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let server = BootstrapServer::with_settings(
+            valid_listener,
+            capability.clone(),
+            Admission::new(),
+            test_settings(),
+        );
+        let valid = tokio::spawn(async move {
+            let Accepted::Connection(connection) = server.accept().await.unwrap() else {
+                panic!("connection expected")
+            };
+            connection
+                .handle(|offer, _| async move {
+                    decoy_seen.notified().await;
+                    assert_eq!(offer, "authenticated offer");
+                    Ok("authenticated answer".to_owned())
+                })
+                .await
+        });
+
+        let outcome = test_joiner(capability)
+            .offer("authenticated offer".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.into_answer().unwrap(), "authenticated answer");
+        assert!(matches!(
+            valid.await.unwrap().unwrap(),
+            MinterOutcome::Answered(_)
+        ));
+        decoy.abort();
+    }
+
+    #[tokio::test]
+    async fn parallel_endpoint_attempts_use_distinct_nonzero_nonces() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let capability = Capability::mint([
+            v4(first.local_addr().unwrap()),
+            v4(second.local_addr().unwrap()),
+        ])
+        .unwrap();
+        let serve = |listener: TcpListener, capability: Capability| async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hello = decode(
+                &read_encoded_frame(&mut stream, Duration::from_millis(200))
+                    .await
+                    .unwrap(),
+                &capability,
+                Direction::JoinerToMinter,
+            )
+            .unwrap();
+            write_encoded_frame(
+                &mut stream,
+                &encode(&Frame::full(hello.nonce), &capability).unwrap(),
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+            hello.nonce
+        };
+        let first_server = tokio::spawn(serve(first, capability.clone()));
+        let second_server = tokio::spawn(serve(second, capability.clone()));
+
+        assert!(matches!(
+            test_joiner(capability)
+                .offer("authenticated offer".to_owned())
+                .await
+                .unwrap(),
+            JoinOutcome::Full
+        ));
+        let first_nonce = first_server.await.unwrap();
+        let second_nonce = second_server.await.unwrap();
+        assert_ne!(first_nonce, ZERO);
+        assert_ne!(second_nonce, ZERO);
+        assert_ne!(first_nonce, second_nonce);
+    }
+
+    #[tokio::test]
+    async fn sibling_busy_does_not_preempt_the_reserved_endpoint_answer() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let capability = Capability::mint([
+            v4(first.local_addr().unwrap()),
+            v4(second.local_addr().unwrap()),
+        ])
+        .unwrap();
+        let admission = Admission::new();
+        let limit = ConnectionLimit::new();
+        let servers = [first, second].map(|listener| {
+            BootstrapServer::with_connection_limit(
+                listener,
+                capability.clone(),
+                admission.clone(),
+                limit.clone(),
+            )
+        });
+        let tasks = servers.map(|server| {
+            tokio::spawn(async move {
+                let Accepted::Connection(connection) = server.accept().await.unwrap() else {
+                    panic!("connection expected")
+                };
+                connection
+                    .handle(|_, _| async { Ok("authenticated answer".to_owned()) })
+                    .await
+                    .unwrap()
+            })
+        });
+
+        let outcome = test_joiner(capability)
+            .offer("authenticated offer".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.into_answer().unwrap(), "authenticated answer");
+        let [first_task, second_task] = tasks;
+        let outcomes = [first_task.await.unwrap(), second_task.await.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, MinterOutcome::Answered(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, MinterOutcome::Busy))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_path_failure_outweighs_sibling_busy() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let capability = Capability::mint([
+            v4(first.local_addr().unwrap()),
+            v4(second.local_addr().unwrap()),
+        ])
+        .unwrap();
+        let admission = Admission::new();
+        let mut settings = test_settings();
+        settings.reservation_timeout = Duration::from_millis(100);
+        let first_server =
+            BootstrapServer::with_settings(first, capability.clone(), admission.clone(), settings);
+        let second_server =
+            BootstrapServer::with_settings(second, capability.clone(), admission, settings);
+        let reserved = Arc::new(tokio::sync::Notify::new());
+        let signal = reserved.clone();
+        let first_task = tokio::spawn(async move {
+            let Accepted::Connection(connection) = first_server.accept().await.unwrap() else {
+                panic!("connection expected")
+            };
+            connection
+                .handle(|_, _| async move {
+                    signal.notify_one();
+                    std::future::pending::<Result<String, RejectReason>>().await
+                })
+                .await
+        });
+        let second_task = tokio::spawn(async move {
+            reserved.notified().await;
+            let Accepted::Connection(connection) = second_server.accept().await.unwrap() else {
+                panic!("connection expected")
+            };
+            connection
+                .handle(|_, _| async { Ok("unexpected answer".to_owned()) })
+                .await
+        });
+
+        let outcome = test_joiner_with_settings(capability, settings)
+            .offer("authenticated offer".to_owned())
+            .await;
+
+        assert!(matches!(outcome, Err(Error::Timeout | Error::Io)));
+        assert!(matches!(first_task.await.unwrap(), Err(Error::Timeout)));
+        assert!(matches!(
+            second_task.await.unwrap().unwrap(),
+            MinterOutcome::Busy
+        ));
+    }
+
+    #[tokio::test]
     async fn successful_authenticated_offer_answer_uses_real_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
@@ -1784,11 +2108,19 @@ mod tests {
                 .await
         });
 
+        let before = Instant::now();
         let outcome = test_joiner(capability)
             .offer("authenticated offer".to_owned())
             .await
             .unwrap();
-        assert_eq!(outcome.into_answer().unwrap(), "authenticated answer");
+        let after = Instant::now();
+        let JoinOutcome::Answer(answer) = outcome else {
+            panic!("answer expected")
+        };
+        let (answer, readiness_deadline) = answer.into_parts();
+        assert_eq!(answer, "authenticated answer");
+        assert!(readiness_deadline >= before + Duration::from_secs(1));
+        assert!(readiness_deadline <= after + Duration::from_secs(1));
         let MinterOutcome::Answered(reservation) = server_task.await.unwrap().unwrap() else {
             panic!("answer expected")
         };
@@ -2345,7 +2677,10 @@ mod tests {
         let challenge = bytes(33);
         let sdp = "v=0 secret-sdp";
         let frame = Frame::offer(nonce, challenge, sdp.as_bytes());
-        let outcome = JoinOutcome::Answer(sdp.to_owned());
+        let outcome = JoinOutcome::Answer(AuthenticatedAnswer {
+            sdp: sdp.to_owned(),
+            readiness_deadline: Instant::now(),
+        });
         for rendered in [
             format!("{frame:?}"),
             frame.to_string(),

@@ -561,9 +561,18 @@ impl Handle {
     }
 
     fn accept_answer(&self, answer: String) -> Result<(), WorkerError> {
+        self.accept_answer_before(answer, None)
+    }
+
+    fn accept_answer_before(
+        &self,
+        answer: String,
+        readiness_deadline: Option<Instant>,
+    ) -> Result<(), WorkerError> {
         self.request_attempt_value(|attempt_id, reply| Command::AcceptAnswer {
             attempt_id,
             answer,
+            readiness_deadline,
             reply,
         })
     }
@@ -723,6 +732,7 @@ enum Command {
     AcceptAnswer {
         attempt_id: AttemptId,
         answer: String,
+        readiness_deadline: Option<Instant>,
         reply: SyncSender<AttemptReply<()>>,
     },
     AcceptDirectOffer {
@@ -983,8 +993,14 @@ pub(crate) fn join_loopback(input: SessionInput, uri: &str) -> Result<DirectHand
 }
 
 fn bootstrap_and_apply_answer(worker: &Handle, capability: Capability) -> Result<(), JoinError> {
+    bootstrap_and_apply_answer_with(worker, BootstrapJoiner::new(capability))
+}
+
+fn bootstrap_and_apply_answer_with(
+    worker: &Handle,
+    bootstrap: BootstrapJoiner,
+) -> Result<(), JoinError> {
     let offer = worker.create_offer().map_err(|_| JoinError::Setup)?;
-    let bootstrap = BootstrapJoiner::new(capability);
     let join = std::thread::Builder::new()
         .name("resonance-direct-join".to_owned())
         .spawn(move || {
@@ -1004,8 +1020,11 @@ fn bootstrap_and_apply_answer(worker: &Handle, capability: Capability) -> Result
         JoinOutcome::Full => return Err(JoinError::Full),
         JoinOutcome::Rejected(reason) => return Err(JoinError::Rejected(reason)),
     };
+    let (answer, readiness_deadline) = answer.into_parts();
     ValidatedAnswer::parse(&answer).map_err(|error| JoinError::Rejected(reject_sdp(error)))?;
-    worker.accept_answer(answer).map_err(|_| JoinError::Setup)
+    worker
+        .accept_answer_before(answer, Some(readiness_deadline))
+        .map_err(|_| JoinError::Setup)
 }
 
 struct SignallingThread {
@@ -1285,6 +1304,7 @@ struct Core {
     engine: Option<Box<Engine>>,
     inbound: Option<InboundRenderer>,
     lease: Option<ReservationLease>,
+    readiness_deadline: Option<Instant>,
     reservation: Option<Reservation>,
     occupancy: Option<Occupancy>,
     pending_ready: Option<ReadyPayload>,
@@ -1347,6 +1367,7 @@ impl Core {
             engine,
             inbound,
             lease: None,
+            readiness_deadline: None,
             reservation: None,
             occupancy: None,
             pending_ready: None,
@@ -1365,11 +1386,12 @@ impl Core {
         let mut receive_buffer = vec![0; RECEIVE_BUFFER_LEN];
         let mut receive_cursor = 0;
         loop {
-            if self
-                .lease
-                .is_some_and(|lease| lease.deadline() <= Instant::now())
-            {
+            if self.reservation_expired() {
                 self.retire_to_dormant().await?;
+                continue;
+            }
+            if self.readiness_expired() {
+                self.expire_readiness().await?;
                 continue;
             }
             let wake = if matches!(
@@ -1390,12 +1412,14 @@ impl Core {
                 let deadline = self.lease.map_or(engine_deadline, |lease| {
                     engine_deadline.min(lease.deadline())
                 });
+                let deadline = self
+                    .readiness_deadline
+                    .map_or(deadline, |readiness| deadline.min(readiness));
                 if deadline <= Instant::now() {
-                    let timeout_result = if self
-                        .lease
-                        .is_some_and(|lease| lease.deadline() <= Instant::now())
-                    {
+                    let timeout_result = if self.reservation_expired() {
                         self.retire_to_dormant().await.map(|()| true)
+                    } else if self.readiness_expired() {
+                        self.expire_readiness().await.map(|()| true)
                     } else {
                         self.handle_timeout().await
                     };
@@ -1439,11 +1463,10 @@ impl Core {
                 }
                 Wake::Datagram((_, Err(_))) => return Err(error(WorkerErrorCategory::Io)),
                 Wake::Timeout => {
-                    if self
-                        .lease
-                        .is_some_and(|lease| lease.deadline() <= Instant::now())
-                    {
+                    if self.reservation_expired() {
                         self.retire_to_dormant().await.map(|()| true)
+                    } else if self.readiness_expired() {
+                        self.expire_readiness().await.map(|()| true)
                     } else {
                         self.handle_timeout().await
                     }
@@ -1452,6 +1475,24 @@ impl Core {
             if !self.apply_attempt_result(result)? {
                 return Ok(());
             }
+        }
+    }
+
+    fn reservation_expired(&self) -> bool {
+        self.lease
+            .is_some_and(|lease| lease.deadline() <= Instant::now())
+    }
+
+    fn readiness_expired(&self) -> bool {
+        self.readiness_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+    }
+
+    async fn expire_readiness(&mut self) -> Result<(), WorkerError> {
+        if self.role == Role::Minter {
+            self.retire_to_dormant().await
+        } else {
+            Err(error(WorkerErrorCategory::Engine))
         }
     }
 
@@ -1563,19 +1604,29 @@ impl Core {
             Command::AcceptAnswer {
                 attempt_id,
                 answer,
+                readiness_deadline,
                 reply,
             } => {
                 if !self.current_attempt(attempt_id, &reply) {
                     return Ok(true);
                 }
-                let mut result = ValidatedAnswer::parse(&answer)
-                    .map_err(|_| error(WorkerErrorCategory::Signalling))
-                    .and_then(|validated| {
-                        self.remote_candidates = candidate_set(validated.candidate_addresses())?;
-                        self.engine_mut()?
-                            .accept_answer(validated)
-                            .map_err(|_| error(WorkerErrorCategory::Engine))
-                    });
+                if readiness_deadline.is_some() {
+                    self.readiness_deadline = readiness_deadline;
+                }
+                let mut result =
+                    if readiness_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                        Err(error(WorkerErrorCategory::Engine))
+                    } else {
+                        ValidatedAnswer::parse(&answer)
+                            .map_err(|_| error(WorkerErrorCategory::Signalling))
+                            .and_then(|validated| {
+                                self.remote_candidates =
+                                    candidate_set(validated.candidate_addresses())?;
+                                self.engine_mut()?
+                                    .accept_answer(validated)
+                                    .map_err(|_| error(WorkerErrorCategory::Engine))
+                            })
+                    };
                 if result.is_ok()
                     && let Err(worker_error) = self.flush_engine().await
                 {
@@ -2051,6 +2102,7 @@ impl Core {
         }
         self.remote_candidates = remote_candidates;
         self.lease = Some(lease);
+        self.readiness_deadline = Some(lease.deadline());
         self.engine = Some(engine);
         if self.flush_engine().await.is_err() {
             let _ = self.retire_to_dormant().await;
@@ -2086,6 +2138,9 @@ impl Core {
     }
 
     async fn handle_secure_ready(&mut self, ready: ReadyPayload) -> Result<(), WorkerError> {
+        if self.readiness_expired() {
+            return self.expire_readiness().await;
+        }
         if self.role == Role::Minter && self.lease.is_some() {
             self.pending_ready = Some(ready);
             self.publish_pending_ready().await;
@@ -2123,6 +2178,7 @@ impl Core {
     }
 
     fn publish_ready(&mut self, ready: ReadyPayload) {
+        self.readiness_deadline = None;
         self.state
             .peer_muted
             .store(ready.peer_muted, Ordering::Release);
@@ -2168,6 +2224,7 @@ impl Core {
         }
         self.remote_candidates.clear();
         self.lease = None;
+        self.readiness_deadline = None;
         self.reservation = None;
         self.occupancy = None;
         self.pending_ready = None;
@@ -2219,6 +2276,11 @@ impl Core {
             old.take_transmits();
         }
         let inbound = (*old).into_inbound();
+        self.lease = None;
+        self.readiness_deadline = None;
+        self.reservation = None;
+        self.occupancy = None;
+        self.pending_ready = None;
         while self.capture.try_pop().is_some() {}
         self.attempt_id = self
             .attempt_id
@@ -2237,6 +2299,7 @@ impl Core {
 
     async fn close(&mut self) -> Result<(), WorkerError> {
         self.closing = true;
+        self.readiness_deadline = None;
         let Some(engine) = self.engine.as_mut() else {
             self.publish_closed();
             return Ok(());
@@ -2256,6 +2319,7 @@ impl Core {
 
     fn publish_failure(&mut self, worker_error: WorkerError) {
         self.lease = None;
+        self.readiness_deadline = None;
         self.reservation = None;
         self.occupancy = None;
         self.pending_ready = None;
@@ -2907,6 +2971,45 @@ mod tests {
     }
 
     #[test]
+    fn joiner_fails_at_its_readiness_deadline_when_the_answer_route_is_unavailable() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let (capability, server) = spawn_authenticated_answer_server(AnswerFixture::Unavailable);
+        let timeout = Duration::from_millis(50);
+        let secret = capability.to_uri();
+        let bootstrap = BootstrapJoiner::with_reservation_timeout(capability, timeout);
+        let started = Instant::now();
+
+        bootstrap_and_apply_answer_with(&joiner.handle, bootstrap).unwrap();
+        let minter = server.join().unwrap();
+        assert_eq!(
+            minter.handle.shutdown().unwrap_err(),
+            error(WorkerErrorCategory::Engine)
+        );
+        joiner.handle.push_samples(&pcm_frame(0)).unwrap();
+        wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
+
+        assert!(started.elapsed() >= timeout);
+        let worker_error = joiner.handle.worker_error().unwrap();
+        assert_eq!(worker_error, error(WorkerErrorCategory::Engine));
+        for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
+            assert!(diagnostic.len() < 96);
+            assert!(!diagnostic.contains(&secret));
+            assert!(!diagnostic.contains("candidate"));
+            assert!(!diagnostic.contains("fingerprint"));
+        }
+        let events = joiner.handle.drain_events();
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            WorkerEvent::SecureReady { .. } | WorkerEvent::PeerMuted { .. }
+        )));
+        assert!(joiner.playout.as_ref().unwrap().is_empty());
+        assert_eq!(
+            joiner.handle.shutdown().unwrap_err(),
+            error(WorkerErrorCategory::Engine)
+        );
+    }
+
+    #[test]
     fn matching_capability_handles_reach_secure_ready_and_render_reference_opus() {
         let (minter_input, mut minter_playout) = direct_worker_input();
         let (minter, capability) = mint_loopback(minter_input).unwrap();
@@ -2946,6 +3049,7 @@ mod tests {
         Malformed,
         Unsupported,
         Valid,
+        Unavailable,
     }
 
     fn spawn_authenticated_answer_server(
@@ -2981,6 +3085,15 @@ mod tests {
                                 .unwrap()
                                 .replace("a=sendrecv", "a=sendonly"),
                             AnswerFixture::Valid => minter.handle.accept_offer(offer).unwrap(),
+                            AnswerFixture::Unavailable => {
+                                let answer = minter.handle.accept_offer(offer).unwrap();
+                                minter
+                                    .handle
+                                    .control()
+                                    .fail(error(WorkerErrorCategory::Engine));
+                                wait_for(|| minter.handle.connection() == ConnectionState::Failed);
+                                answer
+                            }
                         };
                         async move { Ok(answer) }
                     })
@@ -3202,6 +3315,7 @@ mod tests {
         else {
             panic!("answer expected")
         };
+        let (answer, _) = answer.into_parts();
 
         let (busy_input, _) = direct_worker_input();
         assert!(matches!(

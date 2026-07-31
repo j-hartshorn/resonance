@@ -409,6 +409,9 @@ impl Lifecycle {
                 WorkerEvent::Closed { attempt_id } if self.active_attempt == Some(attempt_id) => {
                     self.begin_peer_close(now, &mut log)
                 }
+                WorkerEvent::Closed { .. } if self.active_attempt.is_none() => {
+                    failure = Some(setup_failure())
+                }
                 WorkerEvent::Failed { error, .. } => failure = Some(error),
                 _ => {}
             }
@@ -421,6 +424,7 @@ impl Lifecycle {
             ConnectionState::Closed if self.active_attempt.is_some() => {
                 self.begin_peer_close(now, &mut log);
             }
+            ConnectionState::Closed => failure = Some(setup_failure()),
             ConnectionState::Waiting
                 if self
                     .active_attempt
@@ -509,6 +513,13 @@ impl Lifecycle {
     }
 }
 
+fn setup_failure() -> WorkerError {
+    WorkerError {
+        category: crate::net::direct::WorkerErrorCategory::Engine,
+        message: "direct secure engine failed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +597,25 @@ mod tests {
             lifecycle.pacing_elapsed(at(start, 20)),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn pre_ready_close_is_a_setup_failure_without_announcement_or_pacing() {
+        let start = Instant::now();
+        let mut lifecycle = Lifecycle::new(start);
+        let closed = lifecycle.observe(
+            at(start, 10),
+            &[],
+            ConnectionState::Closed,
+            0,
+            1,
+            false,
+            None,
+        );
+
+        assert_eq!(closed.failure, Some(worker_error()));
+        assert!(closed.log.is_empty());
+        assert_eq!(lifecycle.pacing_elapsed(at(start, 10)), None);
     }
 
     #[test]

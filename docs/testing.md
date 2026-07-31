@@ -18,7 +18,7 @@ Testability here is an architecture decision: three seams - each arriving when a
 
 ## Secure direct-link process E2E
 
-`tests/direct_link_e2e.rs` drives the public binary through link files. The success scenario preserves the established two-tone duration and spectral thresholds, verifies fixed role seats, the non-frame-aligned final source tail, bounded shutdown, mode-`0600` publication, and exact-owner cleanup.
+`tests/direct_link_e2e.rs` drives the public binary through link files. The release-only success scenario preserves the established two-tone duration and spectral thresholds, verifies fixed role seats, the non-frame-aligned final source tail, bounded shutdown, mode-`0600` publication, and exact-owner cleanup. It is ignored in debug builds because real-time libopus scheduling is not stable there; `cargo test --release --test direct_link_e2e -- --test-threads=1` is the audio gate.
 
 The failure scenario uses independent processes plus a minimal test-side RSB1 client:
 

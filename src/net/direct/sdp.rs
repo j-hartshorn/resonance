@@ -165,19 +165,36 @@ impl TextProfile {
         let session = &lines[..media_starts[0]];
         let audio = &lines[media_starts[0]..media_starts[1]];
         let application = &lines[media_starts[1]..];
+        validate_direction(session, audio, application)?;
         validate_rtcp_mux(audio)?;
         validate_setup(&lines, kind)?;
         validate_ice_options(&lines)?;
         validate_feedback(session, audio, application)?;
         validate_data_channel(&lines, application)?;
+        let candidate_count = validate_candidate_components(&lines)?;
 
-        Ok(Self {
-            candidate_count: lines
-                .iter()
-                .filter(|line| line.starts_with("a=candidate:"))
-                .count(),
-        })
+        Ok(Self { candidate_count })
     }
+}
+
+fn validate_direction(session: &[&str], audio: &[&str], application: &[&str]) -> Result<(), Error> {
+    let is_direction = |line: &&str| {
+        matches!(
+            *line,
+            "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+        )
+    };
+    if session.iter().chain(application).any(is_direction)
+        || audio
+            .iter()
+            .copied()
+            .filter(is_direction)
+            .collect::<Vec<_>>()
+            != ["a=sendrecv"]
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
 }
 
 fn validate_rtcp_mux(audio: &[&str]) -> Result<(), Error> {
@@ -284,6 +301,22 @@ fn validate_data_channel(lines: &[&str], application: &[&str]) -> Result<(), Err
         return Err(Error::Unsupported);
     }
     Ok(())
+}
+
+fn validate_candidate_components(lines: &[&str]) -> Result<usize, Error> {
+    let candidates = lines
+        .iter()
+        .filter(|line| line.starts_with("a=candidate:"))
+        .collect::<Vec<_>>();
+    if candidates.iter().any(|line| {
+        line.split_ascii_whitespace()
+            .nth(1)
+            .and_then(|component| component.parse::<u16>().ok())
+            != Some(1)
+    }) {
+        return Err(Error::Unsupported);
+    }
+    Ok(candidates.len())
 }
 
 fn validate_candidate_fields(candidate: &Candidate) -> Result<(), Error> {
@@ -844,6 +877,40 @@ mod tests {
     }
 
     #[test]
+    fn direction_outside_audio_is_rejected_before_application() {
+        assert_offer_and_answer_rejected(|sdp| {
+            rewrite(sdp, |lines| {
+                let first_media = lines
+                    .iter()
+                    .position(|line| line.starts_with("m="))
+                    .unwrap();
+                lines.insert(first_media, "a=sendrecv".to_owned());
+            })
+        });
+        assert_offer_and_answer_rejected(|sdp| {
+            rewrite(sdp, |lines| {
+                let application = lines
+                    .iter()
+                    .position(|line| line.starts_with("m=application "))
+                    .unwrap();
+                lines.insert(application + 1, "a=sendrecv".to_owned());
+            })
+        });
+    }
+
+    #[test]
+    fn duplicate_or_alternate_audio_direction_is_rejected_before_application() {
+        for direction in ["a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"] {
+            assert_offer_and_answer_rejected(|sdp| {
+                rewrite(sdp, |lines| {
+                    let sendrecv = lines.iter().position(|line| line == "a=sendrecv").unwrap();
+                    lines.insert(sendrecv + 1, direction.to_owned());
+                })
+            });
+        }
+    }
+
+    #[test]
     fn disallowed_feedback_is_rejected_before_application() {
         for feedback in ["nack", "nack pli", "ccm fir", "goog-remb"] {
             assert_offer_and_answer_rejected(|sdp| {
@@ -899,6 +966,16 @@ mod tests {
         assert_offer_and_answer_rejected(|sdp| {
             let candidate = candidate_line(sdp).to_owned();
             replace_unique_line(sdp, &candidate, "a=candidate:broken")
+        });
+    }
+
+    #[test]
+    fn non_rtp_candidate_component_is_rejected_before_application() {
+        assert_offer_and_answer_rejected(|sdp| {
+            let candidate = candidate_line(sdp).to_owned();
+            let mut fields = candidate.split_ascii_whitespace().collect::<Vec<_>>();
+            fields[1] = "2";
+            replace_unique_line(sdp, &candidate, &fields.join(" "))
         });
     }
 

@@ -10,7 +10,7 @@ use str0m::channel::{ChannelData, ChannelId};
 use str0m::crypto::dtls::ProtocolVersion;
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
-use str0m::{Candidate, Event, Input, Output, Rtc, RtcError};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
 
 use super::Role;
 use super::control::{self, Message};
@@ -418,6 +418,14 @@ impl Engine {
             }
             Event::ChannelClose(_) if self.closing => Ok(EventEffect::None),
             Event::ChannelClose(_) => Err(Error::Control),
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected)
+                if self.closing || self.receiving_close_notify =>
+            {
+                Ok(EventEffect::None)
+            }
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                Err(Error::Control)
+            }
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
             {
@@ -1431,6 +1439,49 @@ mod tests {
         }));
         assert!(peer_mutes(&fresh.left_events).is_empty());
         assert!(peer_mutes(&fresh.right_events).is_empty());
+    }
+
+    #[test]
+    fn unexpected_ice_disconnection_fails_before_and_after_readiness() {
+        let mut negotiating = Pair::negotiating().unwrap();
+        assert!(matches!(
+            negotiating
+                .left
+                .apply_event(Event::IceConnectionStateChange(
+                    str0m::IceConnectionState::Disconnected,
+                )),
+            Err(Error::Control)
+        ));
+
+        let mut ready = Pair::ready().unwrap();
+        assert!(matches!(
+            ready.right.apply_event(Event::IceConnectionStateChange(
+                str0m::IceConnectionState::Disconnected,
+            )),
+            Err(Error::Control)
+        ));
+    }
+
+    #[test]
+    fn ice_disconnection_during_orderly_close_is_not_a_failure() {
+        let mut pair = Pair::ready().unwrap();
+        pair.left.close().unwrap();
+        assert!(
+            pair.left
+                .apply_event(Event::IceConnectionStateChange(
+                    str0m::IceConnectionState::Disconnected,
+                ))
+                .is_ok()
+        );
+
+        pair.right.receiving_close_notify = true;
+        assert!(
+            pair.right
+                .apply_event(Event::IceConnectionStateChange(
+                    str0m::IceConnectionState::Disconnected,
+                ))
+                .is_ok()
+        );
     }
 
     #[test]
