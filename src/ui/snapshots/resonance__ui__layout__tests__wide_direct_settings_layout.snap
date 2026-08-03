@@ -1,13 +1,13 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_network_seats(Some(0), Some(2), Some(\"L60\\u{b0}\")).backend()"
+expression: "draw_direct(direct_view(DirectState::SecurelyConnected, false, false),\ntrue,).backend()"
 ---
-"┌ Spectrum ──────────────────────────────────────────────────────────────────────────────┐┌ Participants ──────────────┐┌ Controls ──────────────────┐"
-"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you #0                   ││ [m] mute                   │"
-"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ [,] settings               │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [q] quit                   │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ ○ 127.0.0.1:7002 #2 L60°   ││                            │"
-"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █  █       █ █ █ █ █  █    ▆  █ ││                            ││                            │"
+"┌ Spectrum ──────────────────────────────────────────────────────────────────────────────┐┌ Participants ──────────────┐┌ Settings ──────────────────┐"
+"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you #0                   ││ input: Test Microphone     │"
+"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ output: Test Speakers      │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [v] visual: spectrum       │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ Securely connected         ││ [e] aec: off               │"
+"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █  █       █ █ █ █ █  █    ▆  █ ││ ○ peer #1 0°               ││ [s] render: spatial        │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █  █    ▇  █ █ █ █ █  █    █▇ █ ││                            ││                            │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █  █    █  █ █ █▆█ █  █   ▂██ █ ││                            ││                            │"
 "│ ███ █ ▃  █  █▁ █ █ ███   █  █ ▃██▁█ █ ██    █  █ █ █▇█ █  █    █▇ █ █ ███ █  █ ▅ ███ █ ││                            ││                            │"

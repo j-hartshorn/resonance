@@ -1,12 +1,12 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with_network(150, 30, true, Connection::Connected, false,\nfalse).backend()"
+expression: "draw_direct(direct_view(DirectState::Listening, false, false),\nfalse,).backend()"
 ---
 "┌ Spectrum ──────────────────────────────────────────────────────────────────────────────┐┌ Participants ──────────────┐┌ Controls ──────────────────┐"
-"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you                      ││ [m] mute                   │"
-"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ [,] settings               │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [q] quit                   │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ ○ 127.0.0.1:7002           ││                            │"
+"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you                      ││ [l] link                   │"
+"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ [m] mute                   │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [,] settings               │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ Listening                  ││ [q] quit                   │"
 "│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █  █       █ █ █ █ █  █    ▆  █ ││                            ││                            │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █  █    ▇  █ █ █ █ █  █    █▇ █ ││                            ││                            │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █  █    █  █ █ █▆█ █  █   ▂██ █ ││                            ││                            │"

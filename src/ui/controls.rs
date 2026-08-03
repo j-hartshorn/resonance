@@ -2,13 +2,15 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Padding, Paragraph, Widget};
 
+use super::layout::{DirectState, DirectView};
+
 pub struct Controls {
-    muted: Option<bool>,
+    direct: Option<DirectView>,
 }
 
 impl Controls {
-    pub fn new(muted: Option<bool>) -> Self {
-        Self { muted }
+    pub fn new(direct: Option<DirectView>) -> Self {
+        Self { direct }
     }
 }
 
@@ -17,10 +19,18 @@ impl Widget for Controls {
         let block = Block::bordered()
             .title(" Controls ")
             .padding(Padding::horizontal(1));
-        let text = match self.muted {
-            Some(true) => "[m] unmute\n[,] settings\n[q] quit",
-            Some(false) => "[m] mute\n[,] settings\n[q] quit",
-            None => "[,] settings\n[q] quit",
+        let text = match self.direct {
+            Some(direct) if direct.state == DirectState::SecurelyConnected => {
+                let mute = if direct.self_muted { "unmute" } else { "mute" };
+                format!(
+                    "[l] link unavailable\nCalls support 2 people.\n[m] {mute}\n[,] settings\n[q] quit"
+                )
+            }
+            Some(direct) => {
+                let mute = if direct.self_muted { "unmute" } else { "mute" };
+                format!("[l] link\n[m] {mute}\n[,] settings\n[q] quit")
+            }
+            None => "[,] settings\n[q] quit".to_string(),
         };
         Paragraph::new(text).block(block).render(area, buf);
     }
@@ -28,7 +38,7 @@ impl Widget for Controls {
 
 #[cfg(test)]
 mod tests {
-    use super::Controls;
+    use super::{Controls, DirectState, DirectView};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::widgets::Widget;
@@ -42,34 +52,49 @@ mod tests {
             .to_string()
     }
 
-    fn render(muted: Option<bool>) -> Buffer {
-        let area = Rect::new(0, 0, 18, 6);
+    fn view(state: DirectState, self_muted: bool) -> DirectView {
+        DirectView {
+            state,
+            message: None,
+            peer_muted: false,
+            self_muted,
+            own_seat: None,
+            peer_seat: None,
+            direction: None,
+        }
+    }
+
+    fn render(direct: Option<DirectView>) -> Buffer {
+        let area = Rect::new(0, 0, 54, 9);
         let mut buf = Buffer::empty(area);
-        Controls::new(muted).render(area, &mut buf);
+        Controls::new(direct).render(area, &mut buf);
         buf
     }
 
     #[test]
-    fn shows_settings_and_quit_without_network() {
-        let buf = render(None);
-        assert_eq!(line(&buf, 1), "[,] settings");
-        assert_eq!(line(&buf, 2), "[q] quit");
-        assert_eq!(line(&buf, 3), "");
+    fn idle_and_listening_expose_link_mute_settings_and_quit() {
+        for state in [DirectState::Idle, DirectState::Listening] {
+            let buf = render(Some(view(state, false)));
+            assert_eq!(line(&buf, 1), "[l] link");
+            assert_eq!(line(&buf, 2), "[m] mute");
+            assert_eq!(line(&buf, 3), "[,] settings");
+            assert_eq!(line(&buf, 4), "[q] quit");
+        }
     }
 
     #[test]
-    fn network_unmuted_shows_mute_hint() {
-        let buf = render(Some(false));
-        assert_eq!(line(&buf, 1), "[m] mute");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn desired_mute_changes_the_control() {
+        let buf = render(Some(view(DirectState::Idle, true)));
+        assert_eq!(line(&buf, 2), "[m] unmute");
     }
 
     #[test]
-    fn network_muted_shows_unmute_hint() {
-        let buf = render(Some(true));
-        assert_eq!(line(&buf, 1), "[m] unmute");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn connected_link_is_unavailable_with_the_two_person_limit() {
+        let buf = render(Some(view(DirectState::SecurelyConnected, false)));
+        assert_eq!(line(&buf, 1), "[l] link unavailable");
+        assert_eq!(line(&buf, 2), "Calls support 2 people.");
+        assert_eq!(line(&buf, 3), "[m] mute");
+        assert_eq!(line(&buf, 4), "[,] settings");
+        assert_eq!(line(&buf, 5), "[q] quit");
     }
 }

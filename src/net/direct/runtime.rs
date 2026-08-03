@@ -563,11 +563,20 @@ impl Handle {
     }
 
     pub(super) fn set_muted(&self, muted: bool) -> Result<(), WorkerError> {
-        self.state.local_muted.store(muted, Ordering::Release);
-        self.send(Command::SetMuted {
+        let previous = self.state.local_muted.swap(muted, Ordering::AcqRel);
+        let result = self.send(Command::SetMuted {
             role_id: self.state.role_id(),
             muted,
-        })
+        });
+        if result.is_err() {
+            let _ = self.state.local_muted.compare_exchange(
+                muted,
+                previous,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        result
     }
 
     pub(super) fn finish(&mut self) -> Result<(), WorkerError> {
@@ -4770,6 +4779,36 @@ mod tests {
                 muted: true
             }
         ));
+    }
+
+    #[test]
+    fn failed_mute_enqueue_rolls_back_the_published_desire() {
+        let (capture, _captured) = HeapRb::<f32>::new(1).split();
+        let (_event_producer, events) = HeapRb::<WorkerEvent>::new(1).split();
+        let (commands, receiver) = unbounded_channel();
+        drop(receiver);
+        let state = Arc::new(PublishedState::new());
+        state.reset_role(3, 7, Some(Role::Joiner));
+        let handle = Handle {
+            capture,
+            commands,
+            events,
+            state,
+            one_session_occupancy: Arc::new(Mutex::new(None)),
+            outbound_overflows: Arc::new(AtomicU64::new(0)),
+            playout_overflows: Arc::new(AtomicU64::new(0)),
+            bind_addresses: vec![Ipv4Addr::LOCALHOST],
+            local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
+            capture_finished: false,
+            thread: None,
+        };
+
+        assert!(!handle.muted());
+        assert_eq!(
+            handle.set_muted(true),
+            Err(error(WorkerErrorCategory::Engine))
+        );
+        assert!(!handle.muted());
     }
 
     #[test]

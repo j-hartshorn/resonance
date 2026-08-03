@@ -142,7 +142,7 @@ fn input_file_without_render_to_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "--input-file requires --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        "--input-file requires --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -187,12 +187,12 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 }
 
 #[test]
-fn network_flags_conflict_with_input_file_before_audio_startup() {
+fn raw_tui_grammar_with_input_file_is_rejected_before_audio_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
         .args([
             "--port",
@@ -209,7 +209,22 @@ fn network_flags_conflict_with_input_file_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        "--port and --peer require --headless.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+    );
+}
+
+#[test]
+fn raw_interactive_tui_grammar_is_rejected_before_audio_startup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .args(["--port", "7001", "--peer", "127.0.0.1:7002"])
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "--port and --peer require --headless.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 }
 
@@ -224,7 +239,7 @@ fn headless_without_source_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 }
 

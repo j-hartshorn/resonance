@@ -80,6 +80,8 @@ enum WorkerStatus {
 
 trait WorkerPort {
     fn activate_minter(&mut self) -> Result<String, DirectError>;
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
+    fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
     fn status(&self) -> WorkerStatus;
     fn drain_events(&mut self);
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
@@ -90,6 +92,14 @@ struct RuntimeWorker(DirectHandle);
 impl WorkerPort for RuntimeWorker {
     fn activate_minter(&mut self) -> Result<String, DirectError> {
         self.0.activate_minter().map(|minted| minted.uri())
+    }
+
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+        self.0.push_samples(samples)
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError> {
+        self.0.set_muted(muted)
     }
 
     fn status(&self) -> WorkerStatus {
@@ -172,6 +182,20 @@ impl DirectSession {
         Ok(uri)
     }
 
+    pub(crate) fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+        self.worker
+            .as_mut()
+            .expect("session worker remains owned")
+            .push_samples(samples)
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError> {
+        self.worker
+            .as_mut()
+            .expect("session worker remains owned")
+            .set_muted(muted)
+    }
+
     pub(crate) fn status(&mut self) -> DirectStatus {
         let worker = self.worker.as_mut().expect("session worker remains owned");
         worker.drain_events();
@@ -237,6 +261,10 @@ mod tests {
         activation_results: VecDeque<Result<String, DirectError>>,
         worker_status: WorkerStatus,
         drains: usize,
+        pushed_samples: Vec<f32>,
+        mute_requests: Vec<bool>,
+        push_error: Option<WorkerError>,
+        mute_error: Option<WorkerError>,
         shutdowns: usize,
         shutdown_result: Result<(), WorkerError>,
     }
@@ -250,6 +278,10 @@ mod tests {
                     desired_muted: false,
                 },
                 drains: 0,
+                pushed_samples: Vec::new(),
+                mute_requests: Vec::new(),
+                push_error: None,
+                mute_error: None,
                 shutdowns: 0,
                 shutdown_result: Ok(()),
             }
@@ -272,6 +304,20 @@ mod tests {
             self.0.lock().unwrap().worker_status = status;
         }
 
+        fn pushed_samples(&self) -> Vec<f32> {
+            self.0.lock().unwrap().pushed_samples.clone()
+        }
+
+        fn mute_requests(&self) -> Vec<bool> {
+            self.0.lock().unwrap().mute_requests.clone()
+        }
+
+        fn fail_media(&self, error: WorkerError) {
+            let mut state = self.0.lock().unwrap();
+            state.push_error = Some(error);
+            state.mute_error = Some(error);
+        }
+
         fn shutdowns(&self) -> usize {
             self.0.lock().unwrap().shutdowns
         }
@@ -291,6 +337,37 @@ mod tests {
                 .activation_results
                 .pop_front()
                 .expect("fake activation result")
+        }
+
+        fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+            let mut state = self.0.lock().unwrap();
+            state.pushed_samples.extend_from_slice(samples);
+            state.push_error.map_or(Ok(()), Err)
+        }
+
+        fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError> {
+            let mut state = self.0.lock().unwrap();
+            state.mute_requests.push(muted);
+            if let Some(error) = state.mute_error {
+                return Err(error);
+            }
+            state.worker_status = match state.worker_status {
+                WorkerStatus::Disconnected { .. } => WorkerStatus::Disconnected {
+                    desired_muted: muted,
+                },
+                WorkerStatus::SecurelyConnected {
+                    peer_muted,
+                    local_seat,
+                    peer_seat,
+                    ..
+                } => WorkerStatus::SecurelyConnected {
+                    desired_muted: muted,
+                    peer_muted,
+                    local_seat,
+                    peer_seat,
+                },
+            };
+            Ok(())
         }
 
         fn status(&self) -> WorkerStatus {
@@ -425,6 +502,37 @@ mod tests {
         ] {
             assert!(!diagnostic.contains(FAKE_URI));
         }
+    }
+
+    #[test]
+    fn media_and_worker_lifetime_mute_are_forwarded_while_idle() {
+        let (mut session, fake) = fake_session([]);
+
+        session.push_samples(&[0.25, -0.5]).unwrap();
+        session.set_muted(true).unwrap();
+        session.set_muted(false).unwrap();
+
+        assert_eq!(fake.pushed_samples(), [0.25, -0.5]);
+        assert_eq!(fake.mute_requests(), [true, false]);
+        assert_eq!(
+            session.status(),
+            DirectStatus::Idle {
+                desired_muted: false,
+            }
+        );
+    }
+
+    #[test]
+    fn media_methods_preserve_worker_errors() {
+        let (mut session, fake) = fake_session([]);
+        let error = WorkerError {
+            category: super::super::runtime::WorkerErrorCategory::Protocol,
+            message: "private worker failure",
+        };
+        fake.fail_media(error);
+
+        assert_eq!(session.push_samples(&[0.5]), Err(error));
+        assert_eq!(session.set_muted(true), Err(error));
     }
 
     #[test]

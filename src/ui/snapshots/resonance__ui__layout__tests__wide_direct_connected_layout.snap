@@ -1,13 +1,13 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with_network(150, 30, true, Connection::Connected, false, true).backend()"
+expression: "draw_direct(direct_view(DirectState::SecurelyConnected, false, false),\nfalse,).backend()"
 ---
 "┌ Spectrum ──────────────────────────────────────────────────────────────────────────────┐┌ Participants ──────────────┐┌ Controls ──────────────────┐"
-"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you (muted)              ││ [m] unmute                 │"
-"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ [,] settings               │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [q] quit                   │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ ○ 127.0.0.1:7002           ││                            │"
-"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █  █       █ █ █ █ █  █    ▆  █ ││                            ││                            │"
+"│     ▆                          ▃      ▁                ▃  ▁             ▆    █         ││ ◉ you #0                   ││ [l] link unavailable       │"
+"│     █       ▅        ▇         █      █▂               █  █             █    █       ▇ ││ in 8 ms                    ││ Calls support 2 people.    │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █  █       █   █ █    █       █ ││ out 12 ms                  ││ [m] mute                   │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █  █       █ ▃ █ █ ▇  █       █ ││ Securely connected         ││ [,] settings               │"
+"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █  █       █ █ █ █ █  █    ▆  █ ││ ○ peer #1 0°               ││ [q] quit                   │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █  █    ▇  █ █ █ █ █  █    █▇ █ ││                            ││                            │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █  █    █  █ █ █▆█ █  █   ▂██ █ ││                            ││                            │"
 "│ ███ █ ▃  █  █▁ █ █ ███   █  █ ▃██▁█ █ ██    █  █ █ █▇█ █  █    █▇ █ █ ███ █  █ ▅ ███ █ ││                            ││                            │"

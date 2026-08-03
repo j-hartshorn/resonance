@@ -1,3 +1,6 @@
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -12,11 +15,11 @@ use crate::audio::aec::Session;
 use crate::audio::batch::{MetaConsumer, Pairing};
 use crate::audio::capture::{Capture, RingConsumer};
 use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState, RenderMode};
+use crate::clipboard::{Clipboard, CopyState};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
-use crate::net::session::Connection;
-use crate::net::thread::{NetworkHandle, PeerEvent, seat_conflict_message};
+use crate::net::direct::{DirectSession, DirectStatus, MintError, WorkerError};
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
 use crate::ui;
@@ -37,6 +40,36 @@ enum Outcome {
     Quit,
 }
 
+#[derive(PartialEq, Eq)]
+enum ClipboardAction {
+    Copy(String),
+    Cancel,
+}
+
+impl fmt::Debug for ClipboardAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Copy(_) => "Copy(<redacted capability>)",
+            Self::Cancel => "Cancel",
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct KeyResult {
+    outcome: Outcome,
+    clipboard: Option<ClipboardAction>,
+}
+
+impl KeyResult {
+    fn continue_without_action() -> Self {
+        Self {
+            outcome: Outcome::Continue,
+            clipboard: None,
+        }
+    }
+}
+
 struct Output {
     visualiser: Box<dyn Visualiser>,
     sample_rate: u32,
@@ -51,15 +84,40 @@ struct Aec {
     fed_by_playback: bool,
 }
 
-struct Net {
-    handle: NetworkHandle,
-    peer_label: String,
-    announced: bool,
-    connection: Connection,
-    peer_muted: bool,
-    own_seat: Option<u8>,
-    peer_seat: Option<u8>,
-    conflict: bool,
+trait DirectPort {
+    fn mint(&mut self) -> Result<String, MintError>;
+    fn status(&mut self) -> DirectStatus;
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
+    fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
+    fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
+}
+
+impl DirectPort for DirectSession {
+    fn mint(&mut self) -> Result<String, MintError> {
+        DirectSession::mint(self)
+    }
+
+    fn status(&mut self) -> DirectStatus {
+        DirectSession::status(self)
+    }
+
+    fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+        DirectSession::push_samples(self, samples)
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError> {
+        DirectSession::set_muted(self, muted)
+    }
+
+    fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
+        (*self).shutdown()
+    }
+}
+
+struct Direct {
+    port: Box<dyn DirectPort>,
+    status: DirectStatus,
+    message: Option<&'static str>,
 }
 
 struct App {
@@ -79,7 +137,8 @@ struct App {
     playback: Option<PlaybackHandle>,
     output: Option<Output>,
     aec: Option<Aec>,
-    network: Option<Net>,
+    direct: Option<Direct>,
+    link_modal: Option<String>,
 }
 
 impl App {
@@ -107,7 +166,8 @@ impl App {
             playback: None,
             output: None,
             aec: None,
-            network: None,
+            direct: None,
+            link_modal: None,
         }
     }
 
@@ -124,17 +184,12 @@ impl App {
         self.playback = Some(handle);
     }
 
-    fn attach_network(&mut self, handle: NetworkHandle) {
-        let peer_label = handle.peer_addr().to_string();
-        self.network = Some(Net {
-            handle,
-            peer_label,
-            announced: false,
-            connection: Connection::Waiting,
-            peer_muted: false,
-            own_seat: None,
-            peer_seat: None,
-            conflict: false,
+    fn attach_direct(&mut self, mut port: Box<dyn DirectPort>) {
+        let status = port.status();
+        self.direct = Some(Direct {
+            port,
+            status,
+            message: None,
         });
     }
 
@@ -165,26 +220,51 @@ impl App {
         }
     }
 
-    fn network_view(&self) -> Option<ui::NetworkView<'_>> {
-        self.network.as_ref().map(|net| ui::NetworkView {
-            peer: &net.peer_label,
-            announced: net.announced,
-            connection: net.connection,
-            peer_muted: net.peer_muted,
-            self_muted: net.handle.muted(),
-            own_seat: net.own_seat,
-            peer_seat: net.peer_seat,
-            direction: heard_direction(net.own_seat, net.peer_seat),
-            conflict: net.conflict,
+    fn direct_view(&self) -> Option<ui::DirectView> {
+        self.direct.as_ref().map(|direct| match direct.status {
+            DirectStatus::Idle { desired_muted } => ui::DirectView {
+                state: ui::DirectState::Idle,
+                message: direct.message,
+                peer_muted: false,
+                self_muted: desired_muted,
+                own_seat: None,
+                peer_seat: None,
+                direction: None,
+            },
+            DirectStatus::Listening { desired_muted } => ui::DirectView {
+                state: ui::DirectState::Listening,
+                message: direct.message,
+                peer_muted: false,
+                self_muted: desired_muted,
+                own_seat: None,
+                peer_seat: None,
+                direction: None,
+            },
+            DirectStatus::SecurelyConnected {
+                desired_muted,
+                peer_muted,
+                local_seat,
+                peer_seat,
+            } => {
+                let own_seat = local_seat.as_u8();
+                let peer_seat = peer_seat.as_u8();
+                ui::DirectView {
+                    state: ui::DirectState::SecurelyConnected,
+                    message: direct.message,
+                    peer_muted,
+                    self_muted: desired_muted,
+                    own_seat: Some(own_seat),
+                    peer_seat: Some(peer_seat),
+                    direction: heard_direction(Some(own_seat), Some(peer_seat)),
+                }
+            }
         })
     }
 
-    // The terminal seat-conflict verdict is a polled atomic, never carried by the event ring.
-    fn seat_conflict(&self) -> Option<String> {
-        self.network
-            .as_ref()
-            .and_then(|net| net.handle.seat_conflict())
-            .map(seat_conflict_message)
+    fn link_modal(&self, copy: CopyState) -> Option<ui::LinkModalView<'_>> {
+        self.link_modal
+            .as_deref()
+            .map(|link| ui::LinkModalView { link, copy })
     }
 
     fn error_observable(&self) -> bool {
@@ -213,22 +293,22 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, key: KeyEvent) -> Outcome {
+    fn on_key(&mut self, key: KeyEvent) -> KeyResult {
         if key.kind != KeyEventKind::Press {
-            return Outcome::Continue;
+            return KeyResult::continue_without_action();
         }
+        let mut result = KeyResult::continue_without_action();
         match key.code {
-            KeyCode::Char(',') => {
+            KeyCode::Char(',') if self.link_modal.is_none() => {
                 self.view = match self.view {
                     View::Controls => View::Settings,
                     View::Settings => View::Controls,
                 };
-                Outcome::Continue
             }
-            KeyCode::Esc => {
-                self.view = View::Controls;
-                Outcome::Continue
+            KeyCode::Esc if self.link_modal.take().is_some() => {
+                result.clipboard = Some(ClipboardAction::Cancel);
             }
+            KeyCode::Esc => self.view = View::Controls,
             KeyCode::Char('v') => {
                 if self.view == View::Settings && !self.error_observable() {
                     self.mode = match self.mode {
@@ -242,7 +322,6 @@ impl App {
                         output.levels = Vec::new();
                     }
                 }
-                Outcome::Continue
             }
             KeyCode::Char('e') => {
                 if self.view == View::Settings && !self.error_observable() {
@@ -251,7 +330,6 @@ impl App {
                         None => Some(self.aec_session()),
                     };
                 }
-                Outcome::Continue
             }
             KeyCode::Char('s') => {
                 if self.view == View::Settings && !self.error_observable() && self.output.is_some()
@@ -265,17 +343,52 @@ impl App {
                         handle.request_mode(self.render_mode);
                     }
                 }
-                Outcome::Continue
+            }
+            KeyCode::Char('l') => {
+                let Some(direct) = &mut self.direct else {
+                    return result;
+                };
+                if !direct.status.mint_enabled() {
+                    direct.message = Some(
+                        "A link is unavailable while securely connected. Calls support 2 people.",
+                    );
+                    return result;
+                }
+                match direct.port.mint() {
+                    Ok(link) => {
+                        direct.status = direct.port.status();
+                        direct.message = None;
+                        self.link_modal = Some(link.clone());
+                        result.clipboard = Some(ClipboardAction::Copy(link));
+                    }
+                    Err(MintError::Activation(_)) => {
+                        direct.status = direct.port.status();
+                        direct.message = Some("Could not start direct-link listening.");
+                    }
+                    Err(MintError::SecurelyConnected) => {
+                        direct.status = direct.port.status();
+                        direct.message = Some(
+                            "A link is unavailable while securely connected. Calls support 2 people.",
+                        );
+                    }
+                }
             }
             KeyCode::Char('m') => {
-                if let Some(net) = &self.network {
-                    net.handle.set_muted(!net.handle.muted());
+                if let Some(direct) = &mut self.direct {
+                    let muted = desired_muted(direct.status);
+                    match direct.port.set_muted(!muted) {
+                        Ok(()) => {
+                            direct.status = direct.port.status();
+                            direct.message = None;
+                        }
+                        Err(_) => direct.message = Some("Could not update microphone mute."),
+                    }
                 }
-                Outcome::Continue
             }
-            KeyCode::Char('q') => Outcome::Quit,
-            _ => Outcome::Continue,
+            KeyCode::Char('q') => result.outcome = Outcome::Quit,
+            _ => {}
         }
+        result
     }
 
     fn aec_session(&self) -> Aec {
@@ -298,7 +411,7 @@ impl App {
     fn frame(&mut self, bucket_width: usize) {
         self.frozen = self.frozen || self.error.get().is_some();
         self.latch_output();
-        self.drain_network();
+        self.refresh_direct();
         self.drain_reference();
         if self.frozen {
             self.input_latency = None;
@@ -309,21 +422,14 @@ impl App {
         self.drain_output_visual(bucket_width);
     }
 
-    fn drain_network(&mut self) {
-        let Some(net) = &mut self.network else {
-            return;
-        };
-        for event in net.handle.drain_events() {
-            if event == PeerEvent::Connected {
-                net.announced = true;
+    fn refresh_direct(&mut self) {
+        if let Some(direct) = &mut self.direct {
+            let status = direct.port.status();
+            if status != direct.status {
+                direct.message = None;
             }
+            direct.status = status;
         }
-        net.connection = net.handle.connection();
-        net.peer_muted = net.handle.peer_muted();
-        net.own_seat = net.handle.own_seat();
-        net.peer_seat = net.handle.peer_seat();
-        net.conflict = net.handle.peer_conflict();
-        net.announced |= net.connection != Connection::Waiting;
     }
 
     fn latch_output(&mut self) {
@@ -383,7 +489,7 @@ impl App {
 
     fn drain_mic(&mut self) {
         let visualiser = &mut self.visualiser;
-        let network = &mut self.network;
+        let direct = &mut self.direct;
         let outcome = match &mut self.aec {
             Some(aec) => {
                 let session = &mut aec.session;
@@ -394,8 +500,10 @@ impl App {
                             session.push_capture(chunk, attribution, &mut processed);
                         });
                 visualiser.push_samples(&processed);
-                if let Some(net) = network.as_mut() {
-                    net.handle.push_samples(&processed);
+                if let Some(direct) = direct.as_mut()
+                    && direct.port.push_samples(&processed).is_err()
+                {
+                    direct.message = Some("The direct media worker failed.");
                 }
                 outcome
             }
@@ -403,8 +511,10 @@ impl App {
                 .pairing
                 .drain(&mut self.meta, &mut self.consumer, |chunk, _| {
                     visualiser.push_samples(chunk);
-                    if let Some(net) = network.as_mut() {
-                        net.handle.push_samples(chunk);
+                    if let Some(direct) = direct.as_mut()
+                        && direct.port.push_samples(chunk).is_err()
+                    {
+                        direct.message = Some("The direct media worker failed.");
                     }
                 }),
         };
@@ -433,6 +543,14 @@ impl App {
     }
 }
 
+fn desired_muted(status: DirectStatus) -> bool {
+    match status {
+        DirectStatus::Idle { desired_muted }
+        | DirectStatus::Listening { desired_muted }
+        | DirectStatus::SecurelyConnected { desired_muted, .. } => desired_muted,
+    }
+}
+
 fn round_ms(latency: Duration) -> u64 {
     ((latency.as_micros() + 500) / 1000) as u64
 }
@@ -445,11 +563,53 @@ fn heard_direction(own: Option<u8>, peer: Option<u8>) -> Option<&'static str> {
     }
 }
 
+trait ClipboardPort {
+    fn copy(&mut self, link: String) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+}
+
+impl ClipboardPort for Clipboard {
+    fn copy(&mut self, link: String) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async move { self.copy(&link).await })
+    }
+
+    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async move { self.cancel().await })
+    }
+}
+
+async fn execute_clipboard(action: ClipboardAction, clipboard: &mut impl ClipboardPort) {
+    match action {
+        ClipboardAction::Copy(link) => clipboard.copy(link).await,
+        ClipboardAction::Cancel => clipboard.cancel().await,
+    }
+}
+
+async fn finish(
+    result: Result<()>,
+    app: &mut App,
+    clipboard: &mut impl ClipboardPort,
+) -> Result<()> {
+    clipboard.cancel().await;
+    let shutdown = app
+        .direct
+        .take()
+        .map(|direct| direct.port.shutdown())
+        .unwrap_or(Ok(()));
+    match (result, shutdown) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(error)) => Err(anyhow::anyhow!(
+            "Could not shut down the direct session: {error}."
+        )),
+    }
+}
+
 pub async fn run(
     mut terminal: DefaultTerminal,
     capture: Capture,
-    playback: Option<Playback>,
-    network: Option<NetworkHandle>,
+    playback: Playback,
+    direct: DirectSession,
 ) -> Result<()> {
     let Capture {
         stream: _stream,
@@ -459,22 +619,18 @@ pub async fn run(
         device_name,
         error,
     } = capture;
-    let (_playback_stream, playback_handle) = match playback {
-        Some(Playback { stream, handle }) => (Some(stream), Some(handle)),
-        None => (None, None),
-    };
+    let Playback {
+        stream: _playback_stream,
+        handle: playback_handle,
+    } = playback;
     let mut app = App::new(consumer, meta, sample_rate, error);
-    if let Some(handle) = playback_handle {
-        app.attach_playback(handle);
-    }
-    if let Some(handle) = network {
-        app.attach_network(handle);
-    }
+    app.attach_playback(playback_handle);
+    app.attach_direct(Box::new(direct));
+    let mut clipboard = Clipboard::new();
     let mut ticker = interval(FRAME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut events = EventStream::new();
 
-    // The inner block funnels every exit path, error or quit, past the network shutdown.
     let result = async {
         loop {
             tokio::select! {
@@ -483,15 +639,13 @@ pub async fn run(
                     let area = Rect::new(0, 0, size.width, size.height);
                     let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
                     app.frame(bucket_width);
-                    if let Some(message) = app.seat_conflict() {
-                        return Err(anyhow::anyhow!(message));
-                    }
                     let mic_error = app.mic_error();
                     let show_settings = app.show_settings();
                     let latency = app.latency_view();
                     let aec = app.aec.is_some();
                     let output = app.output_view();
-                    let network = app.network_view();
+                    let direct = app.direct_view();
+                    let link_modal = app.link_modal(clipboard.state());
                     terminal.draw(|frame| {
                         ui::render(
                             frame,
@@ -501,18 +655,22 @@ pub async fn run(
                             mic_error,
                             show_settings,
                             output,
-                            network,
+                            direct,
                             latency,
                             aec,
-                            None,
+                            link_modal,
                         )
                     })?;
                 }
                 Some(event) = events.next() => {
-                    if let Event::Key(key) = event?
-                        && app.on_key(key) == Outcome::Quit
-                    {
-                        return Ok(());
+                    if let Event::Key(key) = event? {
+                        let key_result = app.on_key(key);
+                        if let Some(action) = key_result.clipboard {
+                            execute_clipboard(action, &mut clipboard).await;
+                        }
+                        if key_result.outcome == Outcome::Quit {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -520,33 +678,29 @@ pub async fn run(
     }
     .await;
 
-    if let Some(net) = app.network.take() {
-        net.handle.shutdown();
-    }
-
-    result
+    finish(result, &mut app, &mut clipboard).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{App, Net, Outcome, View};
+    use super::{App, ClipboardAction, KeyResult, Outcome, View};
     use crate::audio::batch::{BatchMeta, Feed};
-    use crate::audio::brir::Brirs;
     use crate::audio::playback::{
-        PlaybackHandle, PlaybackState, RenderMode, Renderer, live_core, test_playback,
+        PlaybackHandle, PlaybackState, RenderMode, Renderer, test_playback,
         test_playback_with_modes,
     };
+    use crate::clipboard::CopyState;
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
-    use crate::net::protocol::encode_ping;
-    use crate::net::session::Connection;
-    use crate::net::thread::{PeerEvent, seat_conflict_message, start, test_handle};
+    use crate::net::direct::{
+        DirectError, DirectSeat, DirectStatus, MintError, WorkerError, WorkerErrorCategory,
+    };
     use crate::tuning::{DECAY_S, FPS, fft_length};
+    use crate::ui;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
-    use ringbuf::traits::{Consumer, Observer, Producer, Split};
+    use ringbuf::traits::{Observer, Producer, Split};
     use std::cell::RefCell;
-    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::rc::Rc;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
@@ -582,7 +736,7 @@ mod tests {
     fn transition(start: View, key: KeyEvent) -> (View, Outcome) {
         let (_mic, mut app) = mic_rig(WINDOW);
         app.view = start;
-        let outcome = app.on_key(key);
+        let outcome = app.on_key(key).outcome;
         (app.view, outcome)
     }
 
@@ -843,7 +997,7 @@ mod tests {
         app.on_key(press(KeyCode::Char('v')));
         app.view = View::Controls;
 
-        let outcome = app.on_key(press(KeyCode::Char('v')));
+        let outcome = app.on_key(press(KeyCode::Char('v'))).outcome;
         assert_eq!(outcome, Outcome::Continue);
         assert_eq!(app.view, View::Controls);
         assert_eq!(
@@ -862,7 +1016,7 @@ mod tests {
                 app.on_key(press(KeyCode::Char('v')));
                 app.view = start;
                 let key = KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::NONE, kind);
-                let outcome = app.on_key(key);
+                let outcome = app.on_key(key).outcome;
                 assert_eq!(outcome, Outcome::Continue);
                 assert_eq!(
                     app.view, start,
@@ -1122,11 +1276,7 @@ mod tests {
 
     #[test]
     fn s_in_a_call_cycles_render_mode_and_requests_on_the_handle() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, _rig) = test_handle(4);
-        app.attach_network(handle);
-        let core = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
-        app.attach_playback(core.handle);
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
 
         assert_eq!(app.render_mode, RenderMode::Spatial);
@@ -1147,11 +1297,7 @@ mod tests {
 
     #[test]
     fn s_in_a_call_is_inert_in_controls() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, _rig) = test_handle(4);
-        app.attach_network(handle);
-        let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
-        app.attach_playback(playback);
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Controls;
         app.on_key(press(KeyCode::Char('s')));
         assert_eq!(app.render_mode, RenderMode::Spatial);
@@ -1162,8 +1308,6 @@ mod tests {
     fn s_in_a_call_is_inert_under_observable_error() {
         let error = Arc::new(OnceLock::new());
         let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error.clone());
-        let (handle, _rig) = test_handle(4);
-        app.attach_network(handle);
         let (playback, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4]);
         app.attach_playback(playback);
         app.view = View::Settings;
@@ -2255,374 +2399,495 @@ mod tests {
         );
     }
 
-    fn drain_ring(ring: &mut ringbuf::HeapCons<f32>) -> Vec<f32> {
-        let mut out = Vec::new();
-        while let Some(sample) = ring.try_pop() {
-            out.push(sample);
+    struct FakeDirectState {
+        mint_result: Option<Result<String, MintError>>,
+        cached_link: Option<String>,
+        activations: usize,
+        status: DirectStatus,
+        pushed: Vec<f32>,
+        mute_requests: Vec<bool>,
+        push_error: Option<WorkerError>,
+        mute_error: Option<WorkerError>,
+        shutdown_error: Option<WorkerError>,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Clone)]
+    struct FakeDirectControl(Arc<std::sync::Mutex<FakeDirectState>>);
+
+    impl FakeDirectControl {
+        fn activations(&self) -> usize {
+            self.0.lock().unwrap().activations
         }
-        out
+
+        fn pushed(&self) -> Vec<f32> {
+            self.0.lock().unwrap().pushed.clone()
+        }
+
+        fn mute_requests(&self) -> Vec<bool> {
+            self.0.lock().unwrap().mute_requests.clone()
+        }
+
+        fn fail_push(&self, error: WorkerError) {
+            self.0.lock().unwrap().push_error = Some(error);
+        }
+
+        fn fail_mute(&self, error: WorkerError) {
+            self.0.lock().unwrap().mute_error = Some(error);
+        }
+
+        fn fail_shutdown(&self, error: WorkerError) {
+            self.0.lock().unwrap().shutdown_error = Some(error);
+        }
     }
 
-    fn self_muted(app: &App) -> bool {
-        app.network.as_ref().unwrap().handle.muted()
+    struct FakeDirect(Arc<std::sync::Mutex<FakeDirectState>>);
+
+    impl super::DirectPort for FakeDirect {
+        fn mint(&mut self) -> Result<String, MintError> {
+            let mut state = self.0.lock().unwrap();
+            if let Some(link) = &state.cached_link {
+                return Ok(link.clone());
+            }
+            state.activations += 1;
+            let result = state.mint_result.take().expect("fake mint result");
+            if let Ok(link) = &result {
+                state.cached_link = Some(link.clone());
+                state.status = DirectStatus::Listening {
+                    desired_muted: super::desired_muted(state.status),
+                };
+            }
+            result
+        }
+
+        fn status(&mut self) -> DirectStatus {
+            self.0.lock().unwrap().status
+        }
+
+        fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+            let mut state = self.0.lock().unwrap();
+            state.pushed.extend_from_slice(samples);
+            state.push_error.map_or(Ok(()), Err)
+        }
+
+        fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError> {
+            let mut state = self.0.lock().unwrap();
+            state.mute_requests.push(muted);
+            let previous = state.status;
+            state.status = match state.status {
+                DirectStatus::Idle { .. } => DirectStatus::Idle {
+                    desired_muted: muted,
+                },
+                DirectStatus::Listening { .. } => DirectStatus::Listening {
+                    desired_muted: muted,
+                },
+                DirectStatus::SecurelyConnected {
+                    peer_muted,
+                    local_seat,
+                    peer_seat,
+                    ..
+                } => DirectStatus::SecurelyConnected {
+                    desired_muted: muted,
+                    peer_muted,
+                    local_seat,
+                    peer_seat,
+                },
+            };
+            if let Some(error) = state.mute_error {
+                state.status = previous;
+                return Err(error);
+            }
+            Ok(())
+        }
+
+        fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
+            let state = self.0.lock().unwrap();
+            state.order.lock().unwrap().push("direct shutdown");
+            state.shutdown_error.map_or(Ok(()), Err)
+        }
     }
 
-    fn net(app: &App) -> &Net {
-        app.network.as_ref().unwrap()
+    fn fake_direct(
+        status: DirectStatus,
+        mint_result: Option<Result<String, MintError>>,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) -> (Box<dyn super::DirectPort>, FakeDirectControl) {
+        let state = Arc::new(std::sync::Mutex::new(FakeDirectState {
+            mint_result,
+            cached_link: None,
+            activations: 0,
+            status,
+            pushed: Vec::new(),
+            mute_requests: Vec::new(),
+            push_error: None,
+            mute_error: None,
+            shutdown_error: None,
+            order,
+        }));
+        (
+            Box::new(FakeDirect(state.clone())),
+            FakeDirectControl(state),
+        )
+    }
+
+    fn app_with_direct(
+        status: DirectStatus,
+        mint_result: Option<Result<String, MintError>>,
+    ) -> (App, FakeDirectControl) {
+        let (_mic, mut app) = mic_rig(4 * WINDOW);
+        let (direct, control) = fake_direct(
+            status,
+            mint_result,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        app.attach_direct(direct);
+        (app, control)
     }
 
     #[test]
-    fn frame_forwards_mic_samples_to_the_outbound_ring() {
-        let (mut mic, mut app) = mic_rig(4 * WINDOW);
-        let (handle, mut rig) = test_handle(4 * WINDOW);
-        app.attach_network(handle);
+    fn clipboard_action_and_key_result_debug_redact_the_capability() {
+        let sentinel = "resonance://join/SENTINEL-PRIVATE-CAPABILITY";
+        let action = ClipboardAction::Copy(sentinel.to_string());
+        let result = KeyResult {
+            outcome: Outcome::Continue,
+            clipboard: Some(ClipboardAction::Copy(sentinel.to_string())),
+        };
 
+        let action_debug = format!("{action:?}");
+        assert_eq!(action_debug, "Copy(<redacted capability>)");
+        assert!(!action_debug.contains(sentinel));
+
+        let result_debug = format!("{result:?}");
+        assert_eq!(
+            result_debug,
+            "KeyResult { outcome: Continue, clipboard: Some(Copy(<redacted capability>)) }"
+        );
+        assert!(!result_debug.contains(sentinel));
+    }
+
+    #[test]
+    fn idle_l_mints_once_and_returns_the_full_link_modal_and_copy_action() {
+        let link = "resonance://join/full-private-test-link";
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(link.to_string())),
+        );
+
+        let first = app.on_key(press(KeyCode::Char('l')));
+        let repeated = app.on_key(press(KeyCode::Char('l')));
+
+        assert_eq!(
+            first.clipboard,
+            Some(ClipboardAction::Copy(link.to_string()))
+        );
+        assert_eq!(repeated.clipboard, first.clipboard);
+        assert_eq!(app.link_modal.as_deref(), Some(link));
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(app.direct_view().unwrap().state, ui::DirectState::Listening);
+    }
+
+    #[test]
+    fn activation_failure_remains_idle_and_visible() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Err(MintError::Activation(DirectError::Configuration))),
+        );
+
+        let result = app.on_key(press(KeyCode::Char('l')));
+
+        assert_eq!(result.clipboard, None);
+        assert!(app.link_modal.is_none());
+        let view = app.direct_view().unwrap();
+        assert_eq!(view.state, ui::DirectState::Idle);
+        assert_eq!(view.message, Some("Could not start direct-link listening."));
+    }
+
+    #[test]
+    fn escape_dismisses_the_modal_and_requests_clipboard_cancellation() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/link".to_string())),
+        );
+        app.on_key(press(KeyCode::Char('l')));
+
+        let result = app.on_key(press(KeyCode::Esc));
+
+        assert!(app.link_modal.is_none());
+        assert_eq!(result.clipboard, Some(ClipboardAction::Cancel));
+    }
+
+    #[test]
+    fn modal_uses_the_live_asynchronous_clipboard_state() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/link".to_string())),
+        );
+        app.on_key(press(KeyCode::Char('l')));
+
+        assert_eq!(
+            app.link_modal(CopyState::Copying).unwrap().copy,
+            CopyState::Copying
+        );
+        assert_eq!(
+            app.link_modal(CopyState::Copied).unwrap().copy,
+            CopyState::Copied
+        );
+    }
+
+    #[test]
+    fn connected_l_is_disabled_with_the_two_person_limit() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::SecurelyConnected {
+                desired_muted: false,
+                peer_muted: false,
+                local_seat: DirectSeat::Zero,
+                peer_seat: DirectSeat::One,
+            },
+            None,
+        );
+
+        let result = app.on_key(press(KeyCode::Char('l')));
+
+        assert_eq!(result.clipboard, None);
+        assert_eq!(fake.activations(), 0);
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("A link is unavailable while securely connected. Calls support 2 people.")
+        );
+    }
+
+    #[test]
+    fn secure_participant_view_exposes_mute_seats_and_direction_without_an_address() {
+        let (app, _fake) = app_with_direct(
+            DirectStatus::SecurelyConnected {
+                desired_muted: true,
+                peer_muted: true,
+                local_seat: DirectSeat::Zero,
+                peer_seat: DirectSeat::One,
+            },
+            None,
+        );
+
+        assert_eq!(
+            app.direct_view().unwrap(),
+            ui::DirectView {
+                state: ui::DirectState::SecurelyConnected,
+                message: None,
+                peer_muted: true,
+                self_muted: true,
+                own_seat: Some(0),
+                peer_seat: Some(1),
+                direction: Some("0°"),
+            }
+        );
+    }
+
+    #[test]
+    fn mute_toggles_worker_lifetime_desired_state_while_idle() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+
+        app.on_key(press(KeyCode::Char('m')));
+        app.on_key(press(KeyCode::Char('m')));
+
+        assert_eq!(fake.mute_requests(), [true, false]);
+        assert!(!app.direct_view().unwrap().self_muted);
+    }
+
+    fn worker_error() -> WorkerError {
+        WorkerError {
+            category: WorkerErrorCategory::Protocol,
+            message: "private worker detail",
+        }
+    }
+
+    #[test]
+    fn media_and_mute_errors_are_visible_and_secret_free() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        fake.fail_push(worker_error());
+        app.attach_direct(direct);
+
+        push_mic(&mut mic, &[0.25]);
+        app.frame(WIDTH);
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("The direct media worker failed.")
+        );
+
+        fake.fail_mute(worker_error());
+        app.on_key(press(KeyCode::Char('m')));
+        app.frame(WIDTH);
+        let view = app.direct_view().unwrap();
+        assert_eq!(view.message, Some("Could not update microphone mute."));
+        assert!(!view.self_muted, "a failed mute request must roll back");
+        assert!(!format!("{view:?}").contains("private worker detail"));
+    }
+
+    #[test]
+    fn frame_forwards_raw_capture_through_direct() {
+        let (mut mic, mut app) = mic_rig(4 * WINDOW);
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        app.attach_direct(direct);
         let samples = bin_sine(21, WINDOW);
+
         push_mic(&mut mic, &samples);
         app.frame(WIDTH);
 
-        assert_eq!(
-            drain_ring(&mut rig.outbound),
-            samples,
-            "the raw capture is forwarded verbatim"
-        );
+        assert_eq!(fake.pushed(), samples);
     }
 
     #[test]
-    fn aec_forwards_processed_capture_not_the_raw_ring() {
+    fn aec_forwards_processed_capture_through_direct() {
         let (mut mic, mut app) = mic_rig(4 * WINDOW);
-        let (handle, mut rig) = test_handle(4 * WINDOW);
-        app.attach_network(handle);
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        app.attach_direct(direct);
         enable_aec(&mut app);
         let tap = tap_visualiser(&mut app);
-
         let raw = bin_sine(21, 480);
+
         push_mic(&mut mic, &raw);
         app.frame(WIDTH);
 
-        let forwarded = drain_ring(&mut rig.outbound);
-        assert!(!forwarded.is_empty(), "a full 10 ms frame forwards");
-        assert_eq!(
-            forwarded,
-            tap.borrow().clone(),
-            "the outbound ring carries exactly the AEC-processed output"
-        );
-        assert_ne!(
-            forwarded, raw,
-            "the forwarded samples are processed, not the raw ring contents"
-        );
+        assert_eq!(fake.pushed(), tap.borrow().clone());
+        assert_ne!(fake.pushed(), raw);
     }
 
-    #[test]
-    fn full_outbound_ring_drops_newest_and_counts() {
-        let (mut mic, mut app) = mic_rig(4 * WINDOW);
-        let (handle, mut rig) = test_handle(4);
-        app.attach_network(handle);
-
-        push_mic(&mut mic, &[0.5f32; 10]);
-        app.frame(WIDTH);
-
-        assert_eq!(
-            drain_ring(&mut rig.outbound).len(),
-            4,
-            "only ring-capacity samples are kept"
-        );
-        assert_eq!(
-            net(&app).handle.outbound_overflows(),
-            6,
-            "the six newest samples are dropped and counted"
-        );
+    struct FakeClipboard {
+        active: bool,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
-    #[test]
-    fn without_network_no_forwarding_and_m_is_inert() {
-        let (mut mic, mut app) = mic_rig(4 * WINDOW);
-        assert!(app.network.is_none());
-        push_mic(&mut mic, &bin_sine(21, WINDOW));
-        app.frame(WIDTH);
-
-        for view in [View::Controls, View::Settings] {
-            app.view = view;
-            assert_eq!(app.on_key(press(KeyCode::Char('m'))), Outcome::Continue);
-            assert_eq!(app.view, view, "m must not change the view");
+    impl super::ClipboardPort for FakeClipboard {
+        fn copy(
+            &mut self,
+            _link: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+            Box::pin(async move {
+                if self.active {
+                    self.order.lock().unwrap().push("clipboard cancel/reap");
+                }
+                self.order.lock().unwrap().push("clipboard copy");
+                self.active = true;
+            })
         }
-        assert!(app.network.is_none());
-    }
 
-    #[test]
-    fn m_toggles_the_shared_mute_flag_from_both_views() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, _rig) = test_handle(4);
-        app.attach_network(handle);
-        assert!(!self_muted(&app));
-
-        app.on_key(press(KeyCode::Char('m')));
-        assert!(self_muted(&app), "m mutes from controls");
-        app.on_key(press(KeyCode::Char('m')));
-        assert!(!self_muted(&app), "m unmutes again");
-
-        app.view = View::Settings;
-        app.on_key(press(KeyCode::Char('m')));
-        assert!(self_muted(&app), "m also toggles from settings");
-    }
-
-    #[test]
-    fn m_repeat_and_release_are_inert() {
-        for start in [View::Controls, View::Settings] {
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                let (_mic, mut app) = mic_rig(WINDOW);
-                let (handle, _rig) = test_handle(4);
-                app.attach_network(handle);
-                app.view = start;
-                let key = KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, kind);
-                app.on_key(key);
-                assert!(
-                    !self_muted(&app),
-                    "{kind:?} from {start:?} must not toggle mute"
-                );
-            }
+        fn cancel(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+            Box::pin(async move {
+                self.order.lock().unwrap().push("clipboard cancel/reap");
+                self.active = false;
+            })
         }
     }
 
-    #[test]
-    fn frame_surfaces_peer_transitions_and_mute() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, mut rig) = test_handle(4);
-        app.attach_network(handle);
-
-        app.frame(WIDTH);
-        assert!(!net(&app).announced);
-        assert_eq!(net(&app).connection, Connection::Waiting);
-
-        rig.events.try_push(PeerEvent::Connected).unwrap();
-        rig.set_connection(Connection::Connected);
-        app.frame(WIDTH);
-        assert!(net(&app).announced);
-        assert_eq!(net(&app).connection, Connection::Connected);
-
-        rig.events.try_push(PeerEvent::Muted(true)).unwrap();
-        rig.set_peer_muted(true);
-        app.frame(WIDTH);
-        assert!(net(&app).peer_muted);
-
-        rig.events.try_push(PeerEvent::Gone).unwrap();
-        rig.set_connection(Connection::Gone);
-        app.frame(WIDTH);
-        assert!(net(&app).announced, "announced persists across gone");
-        assert_eq!(net(&app).connection, Connection::Gone);
-
-        rig.events.try_push(PeerEvent::Connected).unwrap();
-        rig.set_connection(Connection::Connected);
-        rig.set_peer_muted(false);
-        rig.events.try_push(PeerEvent::Muted(false)).unwrap();
-        app.frame(WIDTH);
-        assert_eq!(net(&app).connection, Connection::Connected);
-        assert!(!net(&app).peer_muted);
-    }
-
-    #[test]
-    fn seat_conflict_polls_through_a_saturated_event_ring() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, mut rig) = test_handle(4);
-        app.attach_network(handle);
-
-        // Saturate the event ring so any further edge is dropped on the floor.
-        while rig.events.try_push(PeerEvent::Connected).is_ok() {}
-        // The terminal verdict is a polled atomic, so the exit survives the dropped events.
-        rig.set_seat_conflict(3);
-
-        app.frame(WIDTH);
-        assert_eq!(
-            app.seat_conflict(),
-            Some(seat_conflict_message(3)),
-            "a dropped event must not lose the polled exit verdict"
-        );
-    }
-
-    #[test]
-    fn drain_network_surfaces_seats_and_conflict() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, rig) = test_handle(4);
-        app.attach_network(handle);
-        rig.set_own_seat(2);
-        rig.set_peer_seat(3);
-        rig.set_peer_conflict(true);
-
-        app.frame(WIDTH);
-
-        let view = app.network_view().unwrap();
-        assert_eq!(view.own_seat, Some(2));
-        assert_eq!(view.peer_seat, Some(3));
-        assert!(view.conflict);
-    }
-
-    #[test]
-    fn network_view_computes_the_heard_direction_for_a_resolved_pair() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, rig) = test_handle(4);
-        app.attach_network(handle);
-        rig.set_own_seat(0);
-        rig.set_peer_seat(2);
-
-        app.frame(WIDTH);
-
-        assert_eq!(
-            app.network_view().unwrap().direction,
-            Some("L60\u{b0}"),
-            "seat 0 hears seat 2 at L60\u{b0}"
-        );
-    }
-
-    #[test]
-    fn network_view_yields_no_direction_for_equal_seats() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, rig) = test_handle(4);
-        app.attach_network(handle);
-        rig.set_own_seat(1);
-        rig.set_peer_seat(1);
-
-        app.frame(WIDTH);
-
-        assert_eq!(
-            app.network_view().unwrap().direction,
+    #[tokio::test]
+    async fn shutdown_error_is_reported_only_without_a_prior_app_error() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
             None,
-            "equal seats never call relative_azimuth"
+            order.clone(),
         );
-    }
+        fake.fail_shutdown(worker_error());
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        let mut clipboard = FakeClipboard {
+            active: false,
+            order: order.clone(),
+        };
 
-    fn bind_loopback() -> UdpSocket {
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
-    }
+        let error = super::finish(Ok(()), &mut app, &mut clipboard)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not shut down the direct session")
+        );
 
-    fn attach_real_handle(app: &mut App, peer: SocketAddr) {
-        let core = live_core(48_000, 1, 1 << 16, 1 << 16, 1 << 16);
-        let handle = start(
-            0,
-            peer,
-            48_000,
-            48_000,
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
             None,
-            Brirs::prepare(48_000).unwrap(),
-            core.playout,
-            core.reset,
-            core.underruns,
-        )
-        .unwrap();
-        app.attach_network(handle);
-    }
-
-    fn handle_dest(app: &App) -> SocketAddr {
-        let port = net(app).handle.local_addr().port();
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
-    }
-
-    fn poll_until(app: &mut App, cap: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
-        let start = Instant::now();
-        loop {
-            app.frame(WIDTH);
-            if done(app) {
-                return true;
-            }
-            if start.elapsed() >= cap {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn shutdown_network(app: &mut App) {
-        if let Some(net) = app.network.take() {
-            net.handle.shutdown();
-        }
-    }
-
-    #[test]
-    fn restart_recovers_a_muted_peer_in_the_view() {
+            order.clone(),
+        );
+        fake.fail_shutdown(worker_error());
         let (_mic, mut app) = mic_rig(WINDOW);
-        let peer = bind_loopback();
-        attach_real_handle(&mut app, peer.local_addr().unwrap());
-        let dest = handle_dest(&app);
-        let cap = Duration::from_secs(10);
-
-        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
-            .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).connection
-                == Connection::Connected
-                && net(a).peer_muted),
-            "the muted peer connects and shows muted"
-        );
-
-        peer.send_to(&encode_ping(2_000, 0, false, None), dest)
-            .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).connection
-                == Connection::Connected
-                && !net(a).peer_muted),
-            "a higher-epoch restart lands connected and unmuted"
-        );
-        assert!(net(&app).announced);
-
-        shutdown_network(&mut app);
+        app.attach_direct(direct);
+        let prior = anyhow::anyhow!("prior app error");
+        let error = super::finish(Err(prior), &mut app, &mut clipboard)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "prior app error");
     }
 
-    #[test]
-    fn gone_adoption_recovers_a_muted_peer_in_the_view() {
+    #[tokio::test]
+    async fn repeated_copy_reaps_first_and_exit_cancels_before_direct_shutdown() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (direct, _fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/link".to_string())),
+            order.clone(),
+        );
         let (_mic, mut app) = mic_rig(WINDOW);
-        let peer = bind_loopback();
-        attach_real_handle(&mut app, peer.local_addr().unwrap());
-        let dest = handle_dest(&app);
-        let cap = Duration::from_secs(10);
+        app.attach_direct(direct);
+        let mut clipboard = FakeClipboard {
+            active: false,
+            order: order.clone(),
+        };
 
-        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
+        let first = app.on_key(press(KeyCode::Char('l'))).clipboard.unwrap();
+        super::execute_clipboard(first, &mut clipboard).await;
+        let repeated = app.on_key(press(KeyCode::Char('l'))).clipboard.unwrap();
+        super::execute_clipboard(repeated, &mut clipboard).await;
+        super::finish(Ok(()), &mut app, &mut clipboard)
+            .await
             .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).peer_muted),
-            "the muted peer surfaces as peer-muted"
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                "clipboard copy",
+                "clipboard cancel/reap",
+                "clipboard copy",
+                "clipboard cancel/reap",
+                "direct shutdown",
+            ]
         );
-
-        // Stop sending; only the real ~3 s liveness timeout can mark the peer gone.
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).connection == Connection::Gone),
-            "the peer goes gone after the liveness timeout"
-        );
-
-        peer.send_to(&encode_ping(1_000, 9, false, None), dest)
-            .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).connection
-                == Connection::Connected
-                && !net(a).peer_muted),
-            "gone-adoption lands connected and unmuted"
-        );
-        assert!(net(&app).announced);
-
-        shutdown_network(&mut app);
-    }
-
-    #[test]
-    fn peer_mute_propagates_through_the_frame() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let peer = bind_loopback();
-        attach_real_handle(&mut app, peer.local_addr().unwrap());
-        let dest = handle_dest(&app);
-        let cap = Duration::from_secs(10);
-
-        peer.send_to(&encode_ping(1_000, 0, true, None), dest)
-            .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| net(a).peer_muted),
-            "a flagged ping surfaces as peer-muted"
-        );
-
-        peer.send_to(&encode_ping(1_000, 1, false, None), dest)
-            .unwrap();
-        assert!(
-            poll_until(&mut app, cap, |a| !net(a).peer_muted
-                && net(a).connection == Connection::Connected),
-            "an unflagged successor clears peer-muted"
-        );
-
-        shutdown_network(&mut app);
     }
 }

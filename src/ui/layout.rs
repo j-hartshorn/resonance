@@ -9,7 +9,6 @@ use super::settings::Settings;
 use super::visual::Visual;
 use crate::audio::playback::RenderMode;
 use crate::dsp::VisualMode;
-use crate::net::session::Connection;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
@@ -28,17 +27,22 @@ pub struct LatencyView {
     pub output: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub struct NetworkView<'a> {
-    pub peer: &'a str,
-    pub announced: bool,
-    pub connection: Connection,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectState {
+    Idle,
+    Listening,
+    SecurelyConnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectView {
+    pub state: DirectState,
+    pub message: Option<&'static str>,
     pub peer_muted: bool,
     pub self_muted: bool,
     pub own_seat: Option<u8>,
     pub peer_seat: Option<u8>,
     pub direction: Option<&'static str>,
-    pub conflict: bool,
 }
 
 pub struct Panels {
@@ -127,7 +131,7 @@ pub fn render(
     mic_error: bool,
     show_settings: bool,
     output: Option<OutputView>,
-    network: Option<NetworkView>,
+    direct: Option<DirectView>,
     latency: LatencyView,
     aec: bool,
     link_modal: Option<LinkModalView<'_>>,
@@ -147,11 +151,11 @@ pub fn render(
         ),
         p.visual,
     );
-    frame.render_widget(Participants::new(latency, network), p.participants);
+    frame.render_widget(Participants::new(latency, direct), p.participants);
     if show_settings {
         frame.render_widget(Settings::new(device, mode, output, aec), p.right);
     } else {
-        frame.render_widget(Controls::new(network.map(|view| view.self_muted)), p.right);
+        frame.render_widget(Controls::new(direct), p.right);
     }
     if let Some(link_modal) = link_modal {
         frame.render_widget(link_modal, area);
@@ -161,11 +165,10 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::{
-        LatencyView, LinkModalView, NetworkView, OutputView, RenderMode, VisualMode, is_wide,
-        panels, render, visual_content,
+        DirectState, DirectView, LatencyView, LinkModalView, OutputView, RenderMode, VisualMode,
+        is_wide, panels, render, visual_content,
     };
     use crate::clipboard::CopyState;
-    use crate::net::session::Connection;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -258,100 +261,31 @@ mod tests {
         terminal
     }
 
-    fn draw_with_network(
-        width: u16,
-        height: u16,
-        announced: bool,
-        connection: Connection,
-        peer_muted: bool,
-        self_muted: bool,
-    ) -> Terminal<TestBackend> {
-        draw_network_view(
-            width, height, announced, connection, peer_muted, self_muted, false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_network_view(
-        width: u16,
-        height: u16,
-        announced: bool,
-        connection: Connection,
-        peer_muted: bool,
-        self_muted: bool,
-        show_settings: bool,
-    ) -> Terminal<TestBackend> {
-        let levels = input_levels();
-        let output = output_levels();
-        let latency = LatencyView {
-            input: Some(8),
-            output: Some(12),
-        };
-        let view = OutputView {
-            output_device: "Test Speakers",
-            levels: &output,
-            mode: RenderMode::Spatial,
-            error: false,
-        };
-        let network = NetworkView {
-            peer: "127.0.0.1:7002",
-            announced,
-            connection,
+    fn direct_view(state: DirectState, self_muted: bool, peer_muted: bool) -> DirectView {
+        let connected = state == DirectState::SecurelyConnected;
+        DirectView {
+            state,
+            message: None,
             peer_muted,
             self_muted,
-            own_seat: None,
-            peer_seat: None,
-            direction: None,
-            conflict: false,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                render(
-                    frame,
-                    &levels,
-                    VisualMode::Spectrum,
-                    "Test Microphone",
-                    false,
-                    show_settings,
-                    Some(view),
-                    Some(network),
-                    latency,
-                    false,
-                    None,
-                )
-            })
-            .unwrap();
-        terminal
+            own_seat: connected.then_some(0),
+            peer_seat: connected.then_some(1),
+            direction: connected.then_some("0°"),
+        }
     }
 
-    fn draw_network_seats(
-        own_seat: Option<u8>,
-        peer_seat: Option<u8>,
-        direction: Option<&'static str>,
-    ) -> Terminal<TestBackend> {
+    fn draw_direct(direct: DirectView, show_settings: bool) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
             input: Some(8),
             output: Some(12),
         };
-        let view = OutputView {
+        let output = OutputView {
             output_device: "Test Speakers",
             levels: &output,
             mode: RenderMode::Spatial,
             error: false,
-        };
-        let network = NetworkView {
-            peer: "127.0.0.1:7002",
-            announced: true,
-            connection: Connection::Connected,
-            peer_muted: false,
-            self_muted: false,
-            own_seat,
-            peer_seat,
-            direction,
-            conflict: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
         terminal
@@ -362,9 +296,9 @@ mod tests {
                     VisualMode::Spectrum,
                     "Test Microphone",
                     false,
-                    false,
-                    Some(view),
-                    Some(network),
+                    show_settings,
+                    Some(output),
+                    Some(direct),
                     latency,
                     false,
                     None,
@@ -584,50 +518,61 @@ mod tests {
     }
 
     #[test]
-    fn wide_network_waiting_layout() {
+    fn wide_direct_idle_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, false, Connection::Waiting, false, false).backend()
+            draw_direct(direct_view(DirectState::Idle, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_announced_layout() {
+    fn wide_direct_listening_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, false, false).backend()
+            draw_direct(direct_view(DirectState::Listening, false, false), false,).backend()
         );
     }
 
     #[test]
-    fn wide_network_self_muted_layout() {
+    fn wide_direct_connected_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, false, true).backend()
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, false),
+                false,
+            )
+            .backend()
         );
     }
 
     #[test]
-    fn wide_network_peer_muted_layout() {
+    fn wide_direct_self_muted_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, true, false).backend()
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, true, false),
+                false,
+            )
+            .backend()
         );
     }
 
     #[test]
-    fn wide_network_settings_layout() {
+    fn wide_direct_peer_muted_layout() {
         insta::assert_snapshot!(
-            draw_network_view(150, 30, true, Connection::Connected, false, false, true).backend()
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, true),
+                false,
+            )
+            .backend()
         );
     }
 
     #[test]
-    fn wide_network_gone_layout() {
+    fn wide_direct_settings_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Gone, false, false).backend()
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, false),
+                true,
+            )
+            .backend()
         );
-    }
-
-    #[test]
-    fn wide_network_seats_layout() {
-        insta::assert_snapshot!(draw_network_seats(Some(0), Some(2), Some("L60\u{b0}")).backend());
     }
 
     #[test]

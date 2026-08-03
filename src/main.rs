@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod call;
 mod cli;
 #[allow(dead_code)]
 mod clipboard;
@@ -18,8 +19,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use audio::brir::Brirs;
-use audio::capture::Capture;
-use audio::playback::{LiveCore, LivePlayback, Playback, PlaybackError, live_core};
+use audio::playback::{LiveCore, PlaybackError, live_core};
 use cli::{DirectMode, Launch};
 use headless::events::EventWriter;
 use headless::sink::Sink;
@@ -36,8 +36,8 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(err.code());
         }
     };
-    let playback = match &launch {
-        Launch::MicOnly | Launch::Network { .. } => None,
+    match &launch {
+        Launch::Call => {}
         Launch::DirectHeadless {
             source,
             sink,
@@ -151,61 +151,17 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         },
-    };
-    let capture = match Capture::start() {
-        Ok(capture) => capture,
-        Err(err) => {
-            eprintln!("{}", err.message());
+    }
+    let call = match call::start() {
+        Ok(call) => call,
+        Err(error) => {
+            eprintln!("{}", error.message());
             std::process::exit(1);
         }
     };
-    let (playback, network) = match launch {
-        Launch::Network { port, peer, seat } => {
-            let live = match Playback::start_live() {
-                Ok(live) => live,
-                Err(err) => {
-                    eprintln!("{}", err.message());
-                    std::process::exit(1);
-                }
-            };
-            let LivePlayback {
-                playback,
-                playout,
-                reset,
-                underruns,
-            } = live;
-            let output_rate = playback.handle.output_rate();
-            let brirs = match Brirs::prepare(output_rate) {
-                Ok(brirs) => brirs,
-                Err(err) => {
-                    eprintln!("{}", PlaybackError::Brir(err).message());
-                    std::process::exit(1);
-                }
-            };
-            let network = match net::thread::start(
-                port,
-                peer,
-                capture.sample_rate,
-                output_rate,
-                seat,
-                brirs,
-                playout,
-                reset,
-                underruns,
-            ) {
-                Ok(network) => network,
-                Err(err) => {
-                    eprintln!("{}", err.message());
-                    std::process::exit(1);
-                }
-            };
-            (Some(playback), Some(network))
-        }
-        Launch::DirectHeadless { .. } => unreachable!("direct headless returned before capture"),
-        _ => (playback, None),
-    };
+    let (capture, playback, direct) = call.into_parts();
     let terminal = ratatui::init();
-    let result = app::run(terminal, capture, playback, network).await;
+    let result = app::run(terminal, capture, playback, direct).await;
     ratatui::restore();
     if let Err(err) = result {
         eprintln!("{err}");

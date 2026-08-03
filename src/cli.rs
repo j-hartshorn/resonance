@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -214,13 +214,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     if seat.is_some() && (port.is_none() || peer.is_none()) {
         return Err(CliError::new("--seat requires --port and --peer."));
     }
+    if !headless && (port.is_some() || peer.is_some()) {
+        return Err(CliError::new("--port and --peer require --headless."));
+    }
     match (port, peer) {
         (Some(port), Some(peer)) => {
             if file_present {
                 Err(CliError::new(
                     "Network mode cannot be combined with --input-file or --render-to.",
                 ))
-            } else if headless {
+            } else {
                 match source {
                     Some(source) => Ok(Launch::Headless {
                         port,
@@ -232,15 +235,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                     }),
                     None => Err(CliError::new("--headless requires --source.")),
                 }
-            } else {
-                Ok(Launch::Network { port, peer, seat })
             }
         }
         (Some(_), None) => Err(CliError::new("--port requires --peer.")),
         (None, Some(_)) => Err(CliError::new("--peer requires --port.")),
         (None, None) if headless => Err(CliError::new("--headless requires --port and --peer.")),
         (None, None) => match (input_files.is_empty(), render_to) {
-            (true, None) => Ok(Launch::MicOnly),
+            (true, None) => Ok(Launch::Call),
             (false, None) => Err(CliError::new("--input-file requires --render-to.")),
             (false, Some(output)) => Ok(Launch::Render {
                 input_files,
@@ -261,15 +262,10 @@ pub enum DirectMode {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
-    MicOnly,
+    Call,
     Render {
         input_files: Vec<PathBuf>,
         output: PathBuf,
-    },
-    Network {
-        port: u16,
-        peer: SocketAddr,
-        seat: Option<u8>,
     },
     Headless {
         port: u16,
@@ -314,7 +310,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -325,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_selects_mic_only() {
-        assert_eq!(parse(args(&[])), Ok(Launch::MicOnly));
+    fn no_arguments_selects_call() {
+        assert_eq!(parse(args(&[])), Ok(Launch::Call));
     }
 
     #[test]
@@ -609,40 +605,32 @@ mod tests {
     }
 
     #[test]
-    fn port_and_peer_select_network_over_ipv4() {
+    fn raw_interactive_tui_grammar_is_rejected() {
+        let error = err(&["--port", "7001", "--peer", "127.0.0.1:7002"]);
         assert_eq!(
-            parse(args(&["--port", "7001", "--peer", "127.0.0.1:7002"])),
-            Ok(Launch::Network {
-                port: 7001,
-                peer: "127.0.0.1:7002".parse().unwrap(),
-                seat: None,
-            })
+            error.report(),
+            format!("--port and --peer require --headless.\n{USAGE}")
         );
-    }
-
-    #[test]
-    fn port_and_peer_select_network_over_ipv6() {
-        assert_eq!(
-            parse(args(&["--port", "7001", "--peer", "[::1]:7002"])),
-            Ok(Launch::Network {
-                port: 7001,
-                peer: "[::1]:7002".parse().unwrap(),
-                seat: None,
-            })
-        );
+        assert_eq!(error.code(), 2);
     }
 
     #[test]
     fn port_without_peer_is_a_usage_error() {
         let error = err(&["--port", "7001"]);
-        assert_eq!(error.report(), format!("--port requires --peer.\n{USAGE}"));
+        assert_eq!(
+            error.report(),
+            format!("--port and --peer require --headless.\n{USAGE}")
+        );
         assert_eq!(error.code(), 2);
     }
 
     #[test]
     fn peer_without_port_is_a_usage_error() {
         let error = err(&["--peer", "127.0.0.1:7002"]);
-        assert_eq!(error.report(), format!("--peer requires --port.\n{USAGE}"));
+        assert_eq!(
+            error.report(),
+            format!("--port and --peer require --headless.\n{USAGE}")
+        );
         assert_eq!(error.code(), 2);
     }
 
@@ -747,8 +735,8 @@ mod tests {
     }
 
     #[test]
-    fn network_flags_conflict_with_input_file_in_either_order() {
-        let reason = "Network mode cannot be combined with --input-file or --render-to.";
+    fn raw_tui_flags_are_rejected_with_input_file_in_either_order() {
+        let reason = "--port and --peer require --headless.";
         let network_first = err(&[
             "--port",
             "7001",
@@ -770,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn network_flags_conflict_with_render_to() {
+    fn raw_tui_flags_are_rejected_with_render_to() {
         let error = err(&[
             "--render-to",
             "out.wav",
@@ -781,7 +769,7 @@ mod tests {
         ]);
         assert_eq!(
             error.report(),
-            format!("Network mode cannot be combined with --input-file or --render-to.\n{USAGE}")
+            format!("--port and --peer require --headless.\n{USAGE}")
         );
     }
 
@@ -1098,37 +1086,6 @@ mod tests {
         assert_eq!(
             error.report(),
             format!("Only one --events argument is allowed.\n{USAGE}")
-        );
-    }
-
-    #[test]
-    fn seat_selects_network_with_the_claim() {
-        assert_eq!(
-            parse(args(&[
-                "--port",
-                "7001",
-                "--peer",
-                "127.0.0.1:7002",
-                "--seat",
-                "2",
-            ])),
-            Ok(Launch::Network {
-                port: 7001,
-                peer: "127.0.0.1:7002".parse().unwrap(),
-                seat: Some(2),
-            })
-        );
-    }
-
-    #[test]
-    fn seat_is_optional_in_network_mode() {
-        assert_eq!(
-            parse(args(&["--port", "7001", "--peer", "127.0.0.1:7002"])),
-            Ok(Launch::Network {
-                port: 7001,
-                peer: "127.0.0.1:7002".parse().unwrap(),
-                seat: None,
-            })
         );
     }
 

@@ -6,7 +6,9 @@ mod settings;
 mod theme;
 mod visual;
 
-pub use layout::{LatencyView, NetworkView, OutputView, panels, render, visual_content};
+pub use layout::{
+    DirectState, DirectView, LatencyView, OutputView, panels, render, visual_content,
+};
 pub use link_modal::LinkModalView;
 
 pub(crate) fn single_line(value: &str) -> String {

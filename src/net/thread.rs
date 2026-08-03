@@ -117,13 +117,13 @@ fn connection_from_u8(value: u8) -> Connection {
 
 pub(crate) struct NetworkHandle {
     outbound: HeapProd<f32>,
+    #[cfg(test)]
     muted: Arc<AtomicBool>,
     counters: Arc<Counters>,
     underruns: Arc<AtomicU64>,
     events: HeapCons<PeerEvent>,
     state: Arc<PublishedState>,
-    peer_addr: SocketAddr,
-    #[allow(dead_code)]
+    #[cfg(test)]
     local_addr: SocketAddr,
     send_stopped: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -141,6 +141,7 @@ impl NetworkHandle {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
     }
@@ -150,6 +151,7 @@ impl NetworkHandle {
         self.send_stopped.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub(crate) fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
@@ -166,20 +168,18 @@ impl NetworkHandle {
         self.state.ever_gone.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn own_seat(&self) -> Option<u8> {
         seat_from_u8(self.state.own_seat.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)]
     pub(crate) fn peer_seat(&self) -> Option<u8> {
         seat_from_u8(self.state.peer_seat.load(Ordering::Relaxed))
     }
 
     pub(crate) fn seat_conflict(&self) -> Option<u8> {
         seat_from_u8(self.state.conflict_seat.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn peer_conflict(&self) -> bool {
-        self.state.peer_conflict.load(Ordering::Relaxed)
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<PeerEvent> {
@@ -210,11 +210,7 @@ impl NetworkHandle {
         self.underruns.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -296,12 +292,13 @@ pub(crate) fn start(
 
     Ok(NetworkHandle {
         outbound: outbound_prod,
+        #[cfg(test)]
         muted,
         counters,
         underruns,
         events: events_cons,
         state,
-        peer_addr: peer,
+        #[cfg(test)]
         local_addr,
         send_stopped,
         stop,
@@ -628,73 +625,6 @@ impl Ingress {
             let _ = self.events.try_push(PeerEvent::Muted(muted));
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) struct TestHandleRig {
-    pub(crate) outbound: HeapCons<f32>,
-    pub(crate) events: HeapProd<PeerEvent>,
-    state: Arc<PublishedState>,
-}
-
-#[cfg(test)]
-impl TestHandleRig {
-    pub(crate) fn set_connection(&self, connection: Connection) {
-        self.state
-            .connection
-            .store(connection_to_u8(connection), Ordering::Relaxed);
-        if connection == Connection::Gone {
-            self.state.ever_gone.store(true, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn set_peer_muted(&self, muted: bool) {
-        self.state.peer_muted.store(muted, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_seat_conflict(&self, seat: u8) {
-        self.state.conflict_seat.store(seat, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_own_seat(&self, seat: u8) {
-        self.state.own_seat.store(seat, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_peer_seat(&self, seat: u8) {
-        self.state.peer_seat.store(seat, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_peer_conflict(&self, conflict: bool) {
-        self.state.peer_conflict.store(conflict, Ordering::Relaxed);
-    }
-}
-
-// A handle with no live thread draining its rings, so app-loop tests can inspect the
-// outbound ring, feed the event ring, and set the published atomics directly.
-#[cfg(test)]
-pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandleRig) {
-    let (outbound_prod, outbound_cons) = HeapRb::<f32>::new(outbound_capacity).split();
-    let (events_prod, events_cons) = HeapRb::<PeerEvent>::new(EVENT_RING_CAPACITY).split();
-    let state = Arc::new(PublishedState::default());
-    let handle = NetworkHandle {
-        outbound: outbound_prod,
-        muted: Arc::new(AtomicBool::new(false)),
-        counters: Arc::new(Counters::default()),
-        underruns: Arc::new(AtomicU64::new(0)),
-        events: events_cons,
-        state: state.clone(),
-        peer_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        send_stopped: Arc::new(AtomicBool::new(false)),
-        stop: Arc::new(AtomicBool::new(false)),
-        thread: None,
-    };
-    let rig = TestHandleRig {
-        outbound: outbound_cons,
-        events: events_prod,
-        state,
-    };
-    (handle, rig)
 }
 
 #[cfg(test)]
