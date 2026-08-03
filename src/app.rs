@@ -153,16 +153,13 @@ impl App {
         self.output.as_ref().is_some_and(|o| o.frozen)
     }
 
-    fn playback_view(&self) -> Option<ui::PlaybackView<'_>> {
+    fn output_view(&self) -> Option<ui::OutputView<'_>> {
         match (self.playback.as_ref(), self.output.as_ref()) {
-            (Some(handle), Some(output)) => Some(ui::PlaybackView {
-                state: output.state,
+            (Some(handle), Some(output)) => Some(ui::OutputView {
                 output_device: handle.output_device(),
-                file_name: handle.file_name(),
-                output_levels: &output.levels,
-                voices: handle.voices(),
+                levels: &output.levels,
                 mode: self.render_mode,
-                seat_labels: handle.seat_labels(),
+                error: output.frozen,
             }),
             _ => None,
         }
@@ -257,13 +254,7 @@ impl App {
                 Outcome::Continue
             }
             KeyCode::Char('s') => {
-                let voice_mix = self
-                    .playback
-                    .as_ref()
-                    .is_some_and(|p| !p.voices().is_empty());
-                if self.view == View::Settings
-                    && !self.error_observable()
-                    && (voice_mix || self.network.is_some())
+                if self.view == View::Settings && !self.error_observable() && self.output.is_some()
                 {
                     self.render_mode = match self.render_mode {
                         RenderMode::Spatial => RenderMode::Centred,
@@ -273,12 +264,6 @@ impl App {
                     if let Some(handle) = &self.playback {
                         handle.request_mode(self.render_mode);
                     }
-                }
-                Outcome::Continue
-            }
-            KeyCode::Char('p') => {
-                if let Some(playback) = &self.playback {
-                    playback.request_play();
                 }
                 Outcome::Continue
             }
@@ -505,7 +490,7 @@ pub async fn run(
                     let show_settings = app.show_settings();
                     let latency = app.latency_view();
                     let aec = app.aec.is_some();
-                    let playback = app.playback_view();
+                    let output = app.output_view();
                     let network = app.network_view();
                     terminal.draw(|frame| {
                         ui::render(
@@ -515,7 +500,7 @@ pub async fn run(
                             &device_name,
                             mic_error,
                             show_settings,
-                            playback,
+                            output,
                             network,
                             latency,
                             aec,
@@ -548,7 +533,7 @@ mod tests {
     use crate::audio::brir::Brirs;
     use crate::audio::playback::{
         PlaybackHandle, PlaybackState, RenderMode, Renderer, live_core, test_playback,
-        test_playback_with_modes, test_playback_with_voices,
+        test_playback_with_modes,
     };
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
@@ -977,7 +962,7 @@ mod tests {
     }
 
     fn playback_handle(samples: Vec<f32>) -> (PlaybackHandle, Renderer) {
-        test_playback(samples, 1, 1, 48_000, 4096, 4096, "Speakers", "song.wav")
+        test_playback(samples, 1, 1, 48_000, 4096, 4096, "Speakers")
     }
 
     fn app_with_playback(samples: Vec<f32>) -> (App, Renderer) {
@@ -988,125 +973,26 @@ mod tests {
     }
 
     #[test]
-    fn view_carries_the_handle_voices_in_order() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, _renderer) = test_playback_with_voices(
-            vec![0.1, 0.2],
-            1,
-            1,
-            48_000,
-            4096,
-            4096,
-            "Speakers",
-            "alice.wav",
-            vec!["alice".to_string(), "bob".to_string()],
-            vec!["R30\u{b0}", "L30\u{b0}"],
-        );
-        app.attach_playback(handle);
-        let view = app.playback_view().unwrap();
-        assert_eq!(view.voices, ["alice", "bob"]);
-        assert_eq!(view.seat_labels, ["R30\u{b0}", "L30\u{b0}"]);
+    fn output_view_carries_only_output_presentation() {
+        let (app, _renderer) = app_with_playback(vec![0.1, 0.2]);
+        let view = app.output_view().unwrap();
+        assert_eq!(view.output_device, "Speakers");
+        assert!(view.levels.is_empty());
+        assert_eq!(view.mode, RenderMode::Spatial);
+        assert!(!view.error);
     }
 
     fn state(app: &App) -> PlaybackState {
         app.playback.as_ref().unwrap().state()
     }
 
-    #[test]
-    fn p_from_controls_requests_playback() {
-        let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
-        app.view = View::Controls;
-        assert_eq!(state(&app), PlaybackState::Ready);
-
-        assert_eq!(app.on_key(press(KeyCode::Char('p'))), Outcome::Continue);
-        let mut out = [0.0f32; 3];
-        renderer.render(&mut out);
-        assert_eq!(state(&app), PlaybackState::Playing);
+    fn start_output(app: &App) {
+        app.playback.as_ref().unwrap().request_play();
     }
 
-    #[test]
-    fn p_from_settings_requests_playback() {
-        let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
-        app.view = View::Settings;
-
-        app.on_key(press(KeyCode::Char('p')));
-        let mut out = [0.0f32; 3];
-        renderer.render(&mut out);
-        assert_eq!(state(&app), PlaybackState::Playing);
-    }
-
-    #[test]
-    fn p_without_a_file_is_inert() {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        assert_eq!(app.on_key(press(KeyCode::Char('p'))), Outcome::Continue);
-        assert!(app.playback.is_none());
-    }
-
-    #[test]
-    fn p_while_already_playing_does_not_restart() {
-        let samples = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
-        let (mut app, mut renderer) = app_with_playback(samples.clone());
-
-        app.on_key(press(KeyCode::Char('p')));
-        let mut first = [0.0f32; 3];
-        renderer.render(&mut first);
-        assert_eq!(state(&app), PlaybackState::Playing);
-
-        app.on_key(press(KeyCode::Char('p')));
-        let mut second = [0.0f32; 3];
-        renderer.render(&mut second);
-        assert_eq!(second.to_vec(), samples[3..6].to_vec());
-        assert_eq!(state(&app), PlaybackState::Playing);
-    }
-
-    #[test]
-    fn p_repeat_and_release_do_not_request_playback() {
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            let (mut app, mut renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
-            let key = KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::NONE, kind);
-            assert_eq!(app.on_key(key), Outcome::Continue);
-            let mut out = [0.0f32; 3];
-            renderer.render(&mut out);
-            assert_eq!(
-                state(&app),
-                PlaybackState::Ready,
-                "{kind:?} must not request playback"
-            );
-        }
-    }
-
-    fn app_with_voices(voices: Vec<String>) -> (App, Renderer) {
-        let (_mic, mut app) = mic_rig(WINDOW);
-        let (handle, renderer) = test_playback_with_voices(
-            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-            1,
-            1,
-            48_000,
-            4096,
-            4096,
-            "Speakers",
-            "alice.wav",
-            voices,
-            Vec::new(),
-        );
-        app.attach_playback(handle);
-        (app, renderer)
-    }
-
-    fn app_voices_with_error(error: Arc<OnceLock<String>>, voices: Vec<String>) -> App {
+    fn app_with_error(error: Arc<OnceLock<String>>) -> App {
         let (_mic, mut app) = mic_rig_with(WINDOW, META_CAP, error);
-        let (handle, _renderer) = test_playback_with_voices(
-            vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-            1,
-            1,
-            48_000,
-            4096,
-            4096,
-            "Speakers",
-            "alice.wav",
-            voices,
-            Vec::new(),
-        );
+        let (handle, _renderer) = playback_handle(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
         app.attach_playback(handle);
         app
     }
@@ -1128,17 +1014,14 @@ mod tests {
             8192,
             8192,
             "Speakers",
-            "alice.wav",
-            vec!["alice".to_string(), "bob".to_string()],
-            vec!["R30\u{b0}", "L30\u{b0}"],
         );
         app.attach_playback(handle);
         app.view = View::Settings;
 
-        app.on_key(press(KeyCode::Char('p')));
+        start_output(&app);
         let mut out = [9.0f32; 2];
         renderer.render(&mut out);
-        assert_eq!(out, [0.2, 0.2], "playback starts in spatial");
+        assert_eq!(out, [0.2, 0.2], "output starts in spatial");
 
         app.on_key(press(KeyCode::Char('s')));
         let fade = 480;
@@ -1158,7 +1041,7 @@ mod tests {
 
     #[test]
     fn settings_s_cycles_render_mode_and_wraps() {
-        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string(), "bob".to_string()]);
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
         assert_eq!(app.render_mode, RenderMode::Spatial);
         assert_eq!(requested_mode(&app), RenderMode::Spatial);
@@ -1178,7 +1061,7 @@ mod tests {
 
     #[test]
     fn s_in_controls_is_inert() {
-        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('s')));
         assert_eq!(app.render_mode, RenderMode::Centred);
@@ -1195,7 +1078,7 @@ mod tests {
     #[test]
     fn s_inert_when_mic_error_observed_before_frame() {
         let error = Arc::new(OnceLock::new());
-        let mut app = app_voices_with_error(error.clone(), vec!["alice".to_string()]);
+        let mut app = app_with_error(error.clone());
         app.view = View::Settings;
         error.set("mic died".to_string()).unwrap();
         assert!(!app.mic_error(), "no frame has latched the error yet");
@@ -1207,7 +1090,7 @@ mod tests {
     #[test]
     fn s_inert_after_a_latched_mic_error() {
         let error = Arc::new(OnceLock::new());
-        let mut app = app_voices_with_error(error.clone(), vec!["alice".to_string()]);
+        let mut app = app_with_error(error.clone());
         app.view = View::Settings;
         error.set("mic died".to_string()).unwrap();
         app.frame(WIDTH);
@@ -1218,8 +1101,8 @@ mod tests {
     }
 
     #[test]
-    fn s_inert_under_a_playback_error() {
-        let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+    fn s_inert_under_an_output_error() {
+        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
         app.view = View::Settings;
         app.playback.as_ref().unwrap().fail();
         app.on_key(press(KeyCode::Char('s')));
@@ -1237,28 +1120,13 @@ mod tests {
     }
 
     #[test]
-    fn s_on_a_lone_stereo_handle_is_inert() {
-        let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
-        app.view = View::Settings;
-        assert!(app.playback.as_ref().unwrap().voices().is_empty());
-        app.on_key(press(KeyCode::Char('s')));
-        assert_eq!(app.render_mode, RenderMode::Spatial);
-        assert_eq!(requested_mode(&app), RenderMode::Spatial);
-    }
-
-    #[test]
     fn s_in_a_call_cycles_render_mode_and_requests_on_the_handle() {
         let (_mic, mut app) = mic_rig(WINDOW);
         let (handle, _rig) = test_handle(4);
         app.attach_network(handle);
-        // A live core's handle, as a real call carries - not a file-playback rig.
         let core = live_core(48_000, 1, 1 << 14, 1 << 14, 1 << 14);
         app.attach_playback(core.handle);
         app.view = View::Settings;
-        assert!(
-            app.playback.as_ref().unwrap().voices().is_empty(),
-            "a call carries a live handle with no voices"
-        );
 
         assert_eq!(app.render_mode, RenderMode::Spatial);
         assert_eq!(requested_mode(&app), RenderMode::Spatial);
@@ -1308,7 +1176,7 @@ mod tests {
     fn s_repeat_and_release_are_inert() {
         for start in [View::Controls, View::Settings] {
             for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                let (mut app, _renderer) = app_with_voices(vec!["alice".to_string()]);
+                let (mut app, _renderer) = app_with_playback(vec![0.1, 0.2, 0.3, 0.4]);
                 app.view = View::Settings;
                 app.on_key(press(KeyCode::Char('s')));
                 assert_eq!(app.render_mode, RenderMode::Centred);
@@ -1323,27 +1191,6 @@ mod tests {
                 assert_eq!(requested_mode(&app), RenderMode::Centred);
             }
         }
-    }
-
-    #[test]
-    fn accepted_mode_survives_play_and_end() {
-        let (mut app, mut renderer) = app_with_voices(vec!["alice".to_string()]);
-        app.view = View::Settings;
-        app.on_key(press(KeyCode::Char('s')));
-        assert_eq!(app.render_mode, RenderMode::Centred, "cycled while Ready");
-        assert_eq!(requested_mode(&app), RenderMode::Centred);
-
-        app.on_key(press(KeyCode::Char('p')));
-        let mut out = [0.0f32; 6];
-        renderer.render(&mut out);
-        assert_eq!(state(&app), PlaybackState::Ended);
-
-        assert_eq!(
-            app.render_mode,
-            RenderMode::Centred,
-            "the accepted mode survives play then Ended"
-        );
-        assert_eq!(requested_mode(&app), RenderMode::Centred);
     }
 
     fn app_with_sources(
@@ -1361,18 +1208,14 @@ mod tests {
             visual_capacity,
             visual_capacity,
             "Speakers",
-            "song.wav",
         );
+        handle.request_play();
         app.attach_playback(handle);
         (app, feed, renderer, error)
     }
 
     fn output_levels(app: &App) -> Vec<f32> {
         app.output.as_ref().unwrap().levels.clone()
-    }
-
-    fn view_state(app: &App) -> PlaybackState {
-        app.playback_view().unwrap().state
     }
 
     fn drain_output(app: &mut App) -> usize {
@@ -1399,7 +1242,6 @@ mod tests {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, 4 * WINDOW), 8 * WINDOW);
         push_mic(&mut mic, &bin_sine(21, 2 * WINDOW));
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; 3 * WINDOW];
         renderer.render(&mut out);
 
@@ -1420,7 +1262,6 @@ mod tests {
     fn output_spectrum_returns_to_zero_after_silence() {
         let (mut app, _mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, WINDOW), 8 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -1448,7 +1289,6 @@ mod tests {
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('v')));
         assert_eq!(app.mode, VisualMode::Amplitude);
-        app.on_key(press(KeyCode::Char('p')));
 
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1476,7 +1316,6 @@ mod tests {
         let signal = tone(23);
         let (mut app, _mic, mut renderer, _error) =
             app_with_sources(OUTPUT_RATE, signal.clone(), 8 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
@@ -1509,7 +1348,6 @@ mod tests {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, vec![0.3f32; WINDOW], 8 * WINDOW);
         app.view = View::Settings;
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1536,7 +1374,6 @@ mod tests {
     fn mic_failure_freezes_input_and_leaves_output_live() {
         let (mut app, mut mic, mut renderer, error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1571,7 +1408,6 @@ mod tests {
     fn output_failure_freezes_output_and_leaves_mic_live() {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1610,7 +1446,6 @@ mod tests {
     fn both_sources_latch_independently() {
         let (mut app, mut mic, mut renderer, error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(50, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1669,7 +1504,6 @@ mod tests {
         let (mut app, mut mic, mut renderer, error) =
             app_with_sources(RATE, vec![0.3f32; 8 * WINDOW], 16 * WINDOW);
         app.view = View::Settings;
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1713,7 +1547,6 @@ mod tests {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, vec![0.3f32; 8 * WINDOW], 16 * WINDOW);
         app.view = View::Settings;
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(21, WINDOW));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
@@ -1752,28 +1585,21 @@ mod tests {
     }
 
     #[test]
-    fn output_failure_after_a_frame_defers_to_the_next_frame() {
+    fn output_error_view_defers_to_the_next_frame() {
         let (mut app, _mic, mut renderer, _error) =
             app_with_sources(RATE, bin_sine(21, 8 * WINDOW), 16 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; WINDOW];
         renderer.render(&mut out);
         app.frame(WIDTH);
-        assert_eq!(view_state(&app), PlaybackState::Playing);
-        assert!(!app.output_error());
+        assert!(!app.output_view().unwrap().error);
         let prior_levels = output_levels(&app);
         assert!(prior_levels.iter().any(|&l| l > 0.0));
 
         app.playback.as_ref().unwrap().fail();
         assert_eq!(state(&app), PlaybackState::Error, "live state has failed");
-        assert_eq!(
-            view_state(&app),
-            PlaybackState::Playing,
-            "the rendered state must hold the per-frame snapshot until the next frame"
-        );
         assert!(
-            !app.output_error(),
-            "output must not freeze until the next frame observes the failure"
+            !app.output_view().unwrap().error,
+            "the rendered error must hold its per-frame snapshot"
         );
         assert_eq!(
             output_levels(&app),
@@ -1782,7 +1608,7 @@ mod tests {
         );
 
         app.frame(WIDTH);
-        assert_eq!(view_state(&app), PlaybackState::Error);
+        assert!(app.output_view().unwrap().error);
         assert!(app.output_error());
     }
 
@@ -2056,7 +1882,6 @@ mod tests {
         let (mut app, mut mic, mut renderer, _error) = app_with_sources(RATE, noise, 8 * WINDOW);
         enable_aec(&mut app);
         let tap = tap_visualiser(&mut app);
-        app.on_key(press(KeyCode::Char('p')));
 
         let mut echo_energy = 0.0f64;
         let mut delay_line = vec![0.0f32; ECHO_DELAY];
@@ -2205,7 +2030,6 @@ mod tests {
         assert!(app.aec.as_ref().unwrap().fed_by_playback);
         let tap = tap_visualiser(&mut app);
 
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; 1024];
         renderer.render(&mut out);
         assert!(
@@ -2272,15 +2096,14 @@ mod tests {
     }
 
     #[test]
-    fn e_toggles_during_live_playback() {
+    fn e_toggles_during_live_output() {
         let (mut app, mut mic, mut renderer, _error) =
             app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 16 * WINDOW);
         let tap = tap_visualiser(&mut app);
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = [0.0f32; 512];
         renderer.render(&mut out);
         app.frame(WIDTH);
-        assert_eq!(view_state(&app), PlaybackState::Playing);
+        assert_eq!(state(&app), PlaybackState::Playing);
 
         app.view = View::Settings;
         app.on_key(press(KeyCode::Char('e')));
@@ -2322,7 +2145,6 @@ mod tests {
             app_with_sources(RATE, bin_sine(21, 4 * WINDOW), 16 * WINDOW);
         enable_aec(&mut app);
         assert!(app.aec.as_ref().unwrap().fed_by_playback);
-        app.on_key(press(KeyCode::Char('p')));
         push_mic(&mut mic, &bin_sine(50, 480));
         let mut out = [0.0f32; 512];
         renderer.render(&mut out);
@@ -2394,7 +2216,6 @@ mod tests {
         let (mut app, _mic, mut renderer, error) =
             app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 8 * WINDOW);
         enable_aec(&mut app);
-        app.on_key(press(KeyCode::Char('p')));
 
         error.set("mic died".to_string()).unwrap();
         for _ in 0..13 {
@@ -2421,7 +2242,6 @@ mod tests {
         let (mut app, _mic, mut renderer, _error) =
             app_with_sources(RATE, vec![0.3f32; 4 * WINDOW], 8 * WINDOW);
         assert!(app.aec.is_none());
-        app.on_key(press(KeyCode::Char('p')));
         let mut out = vec![0.0f32; 1024];
         renderer.render(&mut out);
         assert!(app.playback.as_ref().unwrap().reference.occupied_len() > 0);
@@ -2432,29 +2252,6 @@ mod tests {
             app.playback.as_ref().unwrap().reference_meta.occupied_len(),
             0
         );
-    }
-
-    #[test]
-    fn output_state_snapshot_tracks_playing_then_ended() {
-        let (mut app, _mic, mut renderer, _error) =
-            app_with_sources(RATE, bin_sine(21, WINDOW), 8 * WINDOW);
-        app.on_key(press(KeyCode::Char('p')));
-        let mut playing = vec![0.0f32; WINDOW / 2];
-        renderer.render(&mut playing);
-        app.frame(WIDTH);
-        assert_eq!(view_state(&app), PlaybackState::Playing);
-
-        let mut rest = vec![0.0f32; WINDOW];
-        renderer.render(&mut rest);
-        assert_eq!(state(&app), PlaybackState::Ended, "live state has ended");
-        assert_eq!(
-            view_state(&app),
-            PlaybackState::Playing,
-            "the snapshot holds Playing until the next frame observes the end"
-        );
-
-        app.frame(WIDTH);
-        assert_eq!(view_state(&app), PlaybackState::Ended);
     }
 
     fn drain_ring(ring: &mut ringbuf::HeapCons<f32>) -> Vec<f32> {

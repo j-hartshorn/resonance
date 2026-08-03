@@ -6,7 +6,7 @@ use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
-use crate::audio::playback::{PlaybackState, RenderMode};
+use crate::audio::playback::RenderMode;
 use crate::dsp::VisualMode;
 use crate::net::session::Connection;
 use crate::tuning::VISUAL_CONTENT_CAP;
@@ -14,14 +14,11 @@ use crate::tuning::VISUAL_CONTENT_CAP;
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
 
 #[derive(Clone, Copy)]
-pub struct PlaybackView<'a> {
-    pub state: PlaybackState,
+pub struct OutputView<'a> {
     pub output_device: &'a str,
-    pub file_name: &'a str,
-    pub output_levels: &'a [f32],
-    pub voices: &'a [String],
+    pub levels: &'a [f32],
     pub mode: RenderMode,
-    pub seat_labels: &'a [&'static str],
+    pub error: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -128,7 +125,7 @@ pub fn render(
     device: &str,
     mic_error: bool,
     show_settings: bool,
-    playback: Option<PlaybackView>,
+    output: Option<OutputView>,
     network: Option<NetworkView>,
     latency: LatencyView,
     aec: bool,
@@ -138,38 +135,30 @@ pub fn render(
         return;
     }
     let p = panels(area);
-    let output = playback.map(|v| v.output_levels);
-    let output_error = playback.is_some_and(|v| v.state == PlaybackState::Error);
     frame.render_widget(
-        Visual::new(levels, output, mode, mic_error, output_error),
+        Visual::new(
+            levels,
+            output.map(|view| view.levels),
+            mode,
+            mic_error,
+            output.is_some_and(|view| view.error),
+        ),
         p.visual,
     );
-    let voices = playback.map(|v| v.voices).unwrap_or(&[]);
-    let seat_labels = playback.map(|v| v.seat_labels).unwrap_or(&[]);
-    frame.render_widget(
-        Participants::new(latency, voices, seat_labels, network),
-        p.participants,
-    );
+    frame.render_widget(Participants::new(latency, network), p.participants);
     if show_settings {
-        frame.render_widget(
-            Settings::new(device, mode, playback, aec, network.is_some()),
-            p.right,
-        );
+        frame.render_widget(Settings::new(device, mode, output, aec), p.right);
     } else {
-        frame.render_widget(
-            Controls::new(playback.map(|v| v.state), network.map(|v| v.self_muted)),
-            p.right,
-        );
+        frame.render_widget(Controls::new(network.map(|view| view.self_muted)), p.right);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LatencyView, NetworkView, PlaybackView, RenderMode, VisualMode, is_wide, panels, render,
+        LatencyView, NetworkView, OutputView, RenderMode, VisualMode, is_wide, panels, render,
         visual_content,
     };
-    use crate::audio::playback::PlaybackState;
     use crate::net::session::Connection;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -204,45 +193,19 @@ mod tests {
         mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
-        playback: Option<PlaybackState>,
-    ) -> Terminal<TestBackend> {
-        draw_with_voices(
-            width,
-            height,
-            mode,
-            mic_error,
-            show_settings,
-            playback,
-            &[],
-            &[],
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_with_voices(
-        width: u16,
-        height: u16,
-        mode: VisualMode,
-        mic_error: bool,
-        show_settings: bool,
-        playback: Option<PlaybackState>,
-        voices: &[String],
-        seat_labels: &[&'static str],
+        output_error: Option<bool>,
     ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
             input: Some(8),
-            output: playback.map(|_| 12),
+            output: output_error.map(|_| 12),
         };
-        let view = playback.map(|state| PlaybackView {
-            state,
+        let view = output_error.map(|error| OutputView {
             output_device: "Test Speakers",
-            file_name: "song.wav",
-            output_levels: &output,
-            voices,
+            levels: &output,
             mode: RenderMode::Spatial,
-            seat_labels,
+            error,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -293,14 +256,11 @@ mod tests {
             input: Some(8),
             output: Some(12),
         };
-        let view = PlaybackView {
-            state: PlaybackState::Ready,
+        let view = OutputView {
             output_device: "Test Speakers",
-            file_name: "",
-            output_levels: &output,
-            voices: &[],
+            levels: &output,
             mode: RenderMode::Spatial,
-            seat_labels: &[],
+            error: false,
         };
         let network = NetworkView {
             peer: "127.0.0.1:7002",
@@ -344,14 +304,11 @@ mod tests {
             input: Some(8),
             output: Some(12),
         };
-        let view = PlaybackView {
-            state: PlaybackState::Ready,
+        let view = OutputView {
             output_device: "Test Speakers",
-            file_name: "",
-            output_levels: &output,
-            voices: &[],
+            levels: &output,
             mode: RenderMode::Spatial,
-            seat_labels: &[],
+            error: false,
         };
         let network = NetworkView {
             peer: "127.0.0.1:7002",
@@ -472,215 +429,80 @@ mod tests {
     }
 
     #[test]
-    fn wide_playback_controls_layout() {
+    fn wide_output_controls_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_settings_layout() {
-        let voices = ["alice".to_string(), "bob".to_string()];
+    fn wide_output_settings_layout() {
         insta::assert_snapshot!(
-            draw_with_voices(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                true,
-                Some(PlaybackState::Ready),
-                &voices,
-                &["R30\u{b0}", "L30\u{b0}"]
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, true, Some(false)).backend()
         );
     }
 
     #[test]
-    fn render_lists_voices_and_files_count_across_panels() {
-        let voices = ["alice".to_string(), "bob".to_string()];
-        let terminal = draw_with_voices(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            true,
-            Some(PlaybackState::Ready),
-            &voices,
-            &["R30\u{b0}", "L30\u{b0}"],
-        );
+    fn output_settings_omit_file_presentation() {
+        let terminal = draw_with(125, 30, VisualMode::Spectrum, false, true, Some(false));
         let rendered = format!("{}", terminal.backend());
-        let lines: Vec<&str> = rendered.lines().collect();
-        let alice = lines
-            .iter()
-            .position(|l| l.contains("\u{25cb} alice"))
-            .expect("alice stem in the participants panel");
-        let bob = lines
-            .iter()
-            .position(|l| l.contains("\u{25cb} bob"))
-            .expect("bob stem in the participants panel");
-        assert!(alice < bob, "voices appear in CLI order");
-        assert!(
-            rendered.contains("files: 2"),
-            "settings shows the voice count"
-        );
-        assert!(
-            !rendered.contains("file: "),
-            "no singular file: line with multiple voices"
-        );
+        assert!(!rendered.contains("file:"));
+        assert!(!rendered.contains("files:"));
+        assert!(rendered.contains("[s] render: spatial"));
     }
 
     #[test]
-    fn wide_voiceful_settings_shows_labels_and_full_render_line() {
-        let voices = ["alice".to_string(), "bob".to_string()];
-        let terminal = draw_with_voices(
-            125,
-            30,
-            VisualMode::Spectrum,
-            false,
-            true,
-            Some(PlaybackState::Ready),
-            &voices,
-            &["R30\u{b0}", "L30\u{b0}"],
-        );
-        let rendered = format!("{}", terminal.backend());
-        assert!(
-            rendered.contains("\u{25cb} alice R30\u{b0}"),
-            "alice carries her seat label"
-        );
-        assert!(
-            rendered.contains("\u{25cb} bob L30\u{b0}"),
-            "bob carries his seat label"
-        );
-        assert!(
-            rendered.contains("[s] render: spatial"),
-            "the full render line fits at 125 columns"
-        );
-    }
-
-    #[test]
-    fn wide_playback_mic_error_layout() {
+    fn wide_output_mic_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                true,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, true, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_output_error_layout() {
+    fn wide_output_output_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_both_errors_layout() {
+    fn wide_output_both_errors_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                true,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, true, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_layout() {
+    fn stacked_output_amplitude_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                false,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, false, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_mic_error_layout() {
+    fn stacked_output_amplitude_mic_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                true,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, true, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_output_error_layout() {
+    fn stacked_output_amplitude_output_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                false,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, false, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_both_errors_layout() {
+    fn stacked_output_amplitude_both_errors_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                true,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, true, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn error_state_drives_both_title_and_controls() {
-        let terminal = draw_with(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Error),
-        );
+    fn output_error_drives_the_visual_title_only() {
+        let terminal = draw_with(100, 30, VisualMode::Spectrum, false, false, Some(true));
         let rendered = format!("{}", terminal.backend());
         let lines: Vec<&str> = rendered.lines().collect();
         assert!(
@@ -688,21 +510,14 @@ mod tests {
             "title must carry the output-error suffix"
         );
         assert!(
-            lines[1..].iter().any(|l| l.contains("output error")),
-            "controls must read `output error` from the same state, not `[p] play`"
+            lines[1..].iter().all(|line| !line.contains("output error")),
+            "controls must not expose playback lifecycle state"
         );
     }
 
     #[test]
     fn latency_lines_render_complete_in_the_wide_layout() {
-        let terminal = draw_with(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Ready),
-        );
+        let terminal = draw_with(100, 30, VisualMode::Spectrum, false, false, Some(false));
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("in 8 ms"), "in line must not truncate");
         assert!(rendered.contains("out 12 ms"), "out line must not truncate");
@@ -710,14 +525,7 @@ mod tests {
 
     #[test]
     fn latency_lines_render_complete_in_the_stacked_layout() {
-        let terminal = draw_with(
-            81,
-            54,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Ready),
-        );
+        let terminal = draw_with(81, 54, VisualMode::Spectrum, false, false, Some(false));
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("in 8 ms"), "in line must not truncate");
         assert!(rendered.contains("out 12 ms"), "out line must not truncate");

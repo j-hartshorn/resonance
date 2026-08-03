@@ -1,13 +1,13 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with(100, 30, VisualMode::Spectrum, true, false,\nSome(PlaybackState::Ready)).backend()"
+expression: "draw_with(100, 30, VisualMode::Spectrum, false, true, Some(false)).backend()"
 ---
-"┌ Spectrum (mic error) ────────────────────────────────────┐┌ Participants ────┐┌ Controls ────────┐"
-"│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ [p] play         │"
-"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ [,] settings     │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ [q] quit         │"
-"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││                  │"
-"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││                  │"
+"┌ Spectrum ────────────────────────────────────────────────┐┌ Participants ────┐┌ Settings ────────┐"
+"│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ input: Test Micr │"
+"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ output: Test Spe │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ [v] visual: spec │"
+"│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││ [e] aec: off     │"
+"│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││ [s] render: spat │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"
 "│ ███ █    █  █  ▆ █ ███   ▂  █  ██ █ █ ██    █  █ █ █ █ █ ││                  ││                  │"
 "│ ███ █ ▃  █  █▁ █ █ ███   █  █ ▃██▁█ █ ██    █  █ █ █▇█ █ ││                  ││                  │"

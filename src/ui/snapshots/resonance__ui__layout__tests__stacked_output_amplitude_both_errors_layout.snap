@@ -1,8 +1,8 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with(81, 54, VisualMode::Amplitude, false, false,\nSome(PlaybackState::Error)).backend()"
+expression: "draw_with(81, 54, VisualMode::Amplitude, true, false, Some(true)).backend()"
 ---
-"┌ Amplitude (output error) ─────────────────────────────────────────────────────┐"
+"┌ Amplitude (mic error, output error) ──────────────────────────────────────────┐"
 "│     ▅                          ▂                       ▂                ▅    █│"
 "│     █       ▁        ▄         █      ▇                █  ▇             █    █│"
 "│     █       █        █         █      █▇             ▁ █  █       ▄   ▄ █    █│"
@@ -41,9 +41,9 @@ expression: "draw_with(81, 54, VisualMode::Amplitude, false, false,\nSome(Playba
 "│████████████████████████▃██████████████████████████████████████████████████████│"
 "└ input / output ───────────────────────────────────────────────────────────────┘"
 "┌ Participants ─────────────────────────┐┌ Controls ────────────────────────────┐"
-"│ ◉ you                                 ││ output error                         │"
-"│ in 8 ms                               ││ [,] settings                         │"
-"│ out 12 ms                             ││ [q] quit                             │"
+"│ ◉ you                                 ││ [,] settings                         │"
+"│ in 8 ms                               ││ [q] quit                             │"
+"│ out 12 ms                             ││                                      │"
 "│                                       ││                                      │"
 "│                                       ││                                      │"
 "│                                       ││                                      │"

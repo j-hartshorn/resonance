@@ -14,19 +14,25 @@ const IRS: [(&[u8], &str); 5] = [
 const CENTRE: usize = 4;
 
 pub(crate) struct Seat {
+    #[cfg(test)]
     label: &'static str,
     ir: Vec<f32>,
 }
 
 impl Seat {
-    fn prepare((bytes, label): (&[u8], &'static str), target_rate: u32) -> Result<Seat, ClipError> {
+    fn prepare(
+        (bytes, _label): (&[u8], &'static str),
+        target_rate: u32,
+    ) -> Result<Seat, ClipError> {
         let clip = PreparedClip::from_reader(Cursor::new(bytes), target_rate)?;
         Ok(Seat {
-            label,
+            #[cfg(test)]
+            label: _label,
             ir: normalise(clip.into_samples()),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn label(&self) -> &'static str {
         self.label
     }

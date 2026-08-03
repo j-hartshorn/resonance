@@ -1,11 +1,11 @@
 ---
 source: src/ui/layout.rs
-expression: "draw_with(100, 30, VisualMode::Spectrum, true, false,\nSome(PlaybackState::Error)).backend()"
+expression: "draw_with(100, 30, VisualMode::Spectrum, false, false, Some(true)).backend()"
 ---
-"┌ Spectrum (mic error, output error) ──────────────────────┐┌ Participants ────┐┌ Controls ────────┐"
-"│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ output error     │"
-"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ [,] settings     │"
-"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││ [q] quit         │"
+"┌ Spectrum (output error) ─────────────────────────────────┐┌ Participants ────┐┌ Controls ────────┐"
+"│     ▆                          ▃      ▁                ▃ ││ ◉ you            ││ [,] settings     │"
+"│     █       ▅        ▇         █      █▂               █ ││ in 8 ms          ││ [q] quit         │"
+"│     █       █      ▁▄█         █    ▄ ██       ▁     ▆ █ ││ out 12 ms        ││                  │"
 "│  ▅▇ █       █      ███      ▃  █    █ ██       █     █ █ ││                  ││                  │"
 "│ ▂██ █    ▄  █    ▄ ███      █  █  ▆ █ ██       █   █ █ █ ││                  ││                  │"
 "│ ███ █    █  █    █ ███      █  █  █ █ ██       █ ▃ █ █ █ ││                  ││                  │"
