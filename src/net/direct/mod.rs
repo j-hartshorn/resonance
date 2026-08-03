@@ -8,6 +8,8 @@ mod control;
 mod engine;
 #[allow(dead_code)]
 mod runtime;
+#[allow(dead_code)]
+mod session;
 
 #[allow(unused_imports)]
 pub(crate) use bootstrap::RejectReason;
@@ -20,6 +22,8 @@ pub(crate) use runtime::{
     join_file, join_loopback, join_loopback_file, mint_loopback, prepare_mint,
     prepare_mint_loopback, start_idle,
 };
+#[allow(unused_imports)]
+pub(crate) use session::{DirectSeat, DirectSession, DirectStatus, MintError};
 #[allow(dead_code)]
 mod sdp;
 

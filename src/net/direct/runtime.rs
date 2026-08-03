@@ -634,7 +634,7 @@ impl Handle {
     }
 
     pub(super) fn drain_events(&mut self) -> Vec<WorkerEvent> {
-        std::iter::from_fn(|| self.events.try_pop()).collect()
+        collect_event_batch(std::iter::from_fn(|| self.events.try_pop()))
     }
 
     fn arm_one_session(&self) -> Result<OneSessionControl, WorkerError> {
@@ -804,6 +804,10 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let _ = self.shutdown_inner();
     }
+}
+
+fn collect_event_batch(events: impl Iterator<Item = WorkerEvent>) -> Vec<WorkerEvent> {
+    events.take(EVENT_RING_CAPACITY).collect()
 }
 
 #[derive(Clone)]
@@ -4702,6 +4706,37 @@ mod tests {
             Command::Finish { .. }
         ));
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn one_event_drain_stops_at_the_ring_capacity_when_each_pop_is_refilled() {
+        let (mut event_producer, mut event_consumer) =
+            HeapRb::<WorkerEvent>::new(EVENT_RING_CAPACITY).split();
+        for attempt_id in 0..EVENT_RING_CAPACITY {
+            event_producer
+                .try_push(WorkerEvent::Waiting {
+                    attempt_id: attempt_id as u64,
+                })
+                .unwrap();
+        }
+        let mut refills = 0;
+
+        let events = collect_event_batch(std::iter::from_fn(|| {
+            let event = event_consumer.try_pop()?;
+            if refills < EVENT_RING_CAPACITY {
+                event_producer
+                    .try_push(WorkerEvent::Waiting {
+                        attempt_id: (EVENT_RING_CAPACITY + refills) as u64,
+                    })
+                    .unwrap();
+                refills += 1;
+            }
+            Some(event)
+        }));
+
+        assert_eq!(events.len(), EVENT_RING_CAPACITY);
+        assert_eq!(refills, EVENT_RING_CAPACITY);
+        assert_eq!(event_consumer.occupied_len(), EVENT_RING_CAPACITY);
     }
 
     #[test]
