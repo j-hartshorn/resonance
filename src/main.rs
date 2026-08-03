@@ -1,6 +1,8 @@
 mod app;
 mod audio;
 mod cli;
+#[allow(dead_code)]
+mod clipboard;
 mod dsp;
 mod headless;
 mod net;

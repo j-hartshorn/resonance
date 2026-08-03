@@ -2,6 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::Block;
 
+use super::LinkModalView;
 use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
@@ -129,6 +130,7 @@ pub fn render(
     network: Option<NetworkView>,
     latency: LatencyView,
     aec: bool,
+    link_modal: Option<LinkModalView<'_>>,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -151,19 +153,26 @@ pub fn render(
     } else {
         frame.render_widget(Controls::new(network.map(|view| view.self_muted)), p.right);
     }
+    if let Some(link_modal) = link_modal {
+        frame.render_widget(link_modal, area);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LatencyView, NetworkView, OutputView, RenderMode, VisualMode, is_wide, panels, render,
-        visual_content,
+        LatencyView, LinkModalView, NetworkView, OutputView, RenderMode, VisualMode, is_wide,
+        panels, render, visual_content,
     };
+    use crate::clipboard::CopyState;
     use crate::net::session::Connection;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::widgets::Block;
+
+    const LINK: &str =
+        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
 
     fn input_levels() -> Vec<f32> {
         (0..900)
@@ -195,6 +204,27 @@ mod tests {
         show_settings: bool,
         output_error: Option<bool>,
     ) -> Terminal<TestBackend> {
+        draw_with_modal(
+            width,
+            height,
+            mode,
+            mic_error,
+            show_settings,
+            output_error,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_modal(
+        width: u16,
+        height: u16,
+        mode: VisualMode,
+        mic_error: bool,
+        show_settings: bool,
+        output_error: Option<bool>,
+        link_modal: Option<LinkModalView<'_>>,
+    ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
@@ -221,6 +251,7 @@ mod tests {
                     None,
                     latency,
                     false,
+                    link_modal,
                 )
             })
             .unwrap();
@@ -287,6 +318,7 @@ mod tests {
                     Some(network),
                     latency,
                     false,
+                    None,
                 )
             })
             .unwrap();
@@ -335,6 +367,7 @@ mod tests {
                     Some(network),
                     latency,
                     false,
+                    None,
                 )
             })
             .unwrap();
@@ -401,6 +434,25 @@ mod tests {
     #[test]
     fn stacked_controls_layout() {
         insta::assert_snapshot!(draw(81, 54, VisualMode::Spectrum, false, false).backend());
+    }
+
+    #[test]
+    fn wide_link_modal_layout() {
+        insta::assert_snapshot!(
+            draw_with_modal(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                None,
+                Some(LinkModalView {
+                    link: LINK,
+                    copy: CopyState::Copying,
+                }),
+            )
+            .backend()
+        );
     }
 
     #[test]

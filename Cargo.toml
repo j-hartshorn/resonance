@@ -25,7 +25,7 @@ sha2 = "0.11.0"
 sofar = { version = "0.3.0", default-features = false, features = ["dsp"] }
 sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274", version = "0.1.0" }
 str0m = { version = "0.21.0", default-features = false, features = ["aws-lc-rs"] }
-tokio = { version = "1.52.3", features = ["rt", "macros", "time", "net", "io-util", "sync"] }
+tokio = { version = "1.52.3", features = ["rt", "macros", "time", "net", "io-util", "sync", "process"] }
 
 [dev-dependencies]
 insta = "1.48.0"

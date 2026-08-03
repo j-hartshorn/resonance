@@ -1,0 +1,8 @@
+---
+source: src/ui/link_modal.rs
+assertion_line: 115
+expression: "draw(5, 3, CopyState::Copying).backend()"
+---
+"┌ Li┐"
+"│ r │"
+"└───┘"
