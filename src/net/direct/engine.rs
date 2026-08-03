@@ -257,6 +257,11 @@ impl Engine {
         self.now = self.now.max(now);
     }
 
+    #[cfg(test)]
+    pub(super) fn invalidate_audio_sender(&mut self) {
+        self.audio_mid = None;
+    }
+
     pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
         if self.ready && !self.local_muted {
             self.outbound.push(samples);
