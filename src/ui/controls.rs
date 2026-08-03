@@ -1,6 +1,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::widgets::{Block, Padding, Paragraph, Widget};
+use ratatui::widgets::{Block, Padding, Paragraph, Widget, Wrap};
 
 use super::layout::{DirectState, DirectView};
 
@@ -32,7 +32,10 @@ impl Widget for Controls {
             }
             None => "[,] settings\n[q] quit".to_string(),
         };
-        Paragraph::new(text).block(block).render(area, buf);
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .render(area, buf);
     }
 }
 
@@ -60,20 +63,43 @@ mod tests {
             self_muted,
             own_seat: None,
             peer_seat: None,
+            peer_address: None,
             direction: None,
         }
     }
 
-    fn render(direct: Option<DirectView>) -> Buffer {
-        let area = Rect::new(0, 0, 54, 9);
+    fn render_at_size(direct: Option<DirectView>, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
         Controls::new(direct).render(area, &mut buf);
         buf
     }
 
+    fn render(direct: Option<DirectView>) -> Buffer {
+        render_at_size(direct, 54, 9)
+    }
+
+    fn compact_content(buf: &Buffer) -> String {
+        (1..buf.area.height - 1)
+            .flat_map(|y| (2..buf.area.width - 2).map(move |x| buf[(x, y)].symbol()))
+            .flat_map(str::chars)
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    }
+
     #[test]
-    fn idle_and_listening_expose_link_join_mute_settings_and_quit() {
-        for state in [DirectState::Idle, DirectState::Listening] {
+    fn every_disconnected_state_exposes_link_join_mute_settings_and_quit() {
+        for state in [
+            DirectState::Idle,
+            DirectState::Listening,
+            DirectState::Connecting,
+            DirectState::Relistening,
+            DirectState::Redialling,
+            DirectState::Unreachable,
+            DirectState::Rejected,
+            DirectState::TimedOut,
+            DirectState::RoomFull,
+        ] {
             let buf = render(Some(view(state, false)));
             assert_eq!(line(&buf, 1), "[l] link");
             assert_eq!(line(&buf, 2), "[j] join");
@@ -87,6 +113,16 @@ mod tests {
     fn desired_mute_changes_the_control() {
         let buf = render(Some(view(DirectState::Idle, true)));
         assert_eq!(line(&buf, 3), "[m] unmute");
+    }
+
+    #[test]
+    fn narrow_connected_controls_wrap_the_complete_two_person_explanation() {
+        let buf = render_at_size(Some(view(DirectState::SecurelyConnected, false)), 16, 14);
+
+        assert_eq!(
+            compact_content(&buf),
+            "[l]linkunavailable[j]joinunavailableCallssupport2people.[m]mute[,]settings[q]quit"
+        );
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::Block;
@@ -31,7 +33,14 @@ pub struct LatencyView {
 pub enum DirectState {
     Idle,
     Listening,
+    Connecting,
     SecurelyConnected,
+    Relistening,
+    Redialling,
+    Unreachable,
+    Rejected,
+    TimedOut,
+    RoomFull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +51,7 @@ pub struct DirectView {
     pub self_muted: bool,
     pub own_seat: Option<u8>,
     pub peer_seat: Option<u8>,
+    pub peer_address: Option<SocketAddr>,
     pub direction: Option<&'static str>,
 }
 
@@ -270,6 +280,7 @@ mod tests {
             self_muted,
             own_seat: connected.then_some(0),
             peer_seat: connected.then_some(1),
+            peer_address: connected.then(|| "127.0.0.1:7000".parse().unwrap()),
             direction: connected.then_some("0°"),
         }
     }
@@ -548,6 +559,48 @@ mod tests {
     fn wide_direct_listening_layout() {
         insta::assert_snapshot!(
             draw_direct(direct_view(DirectState::Listening, false, false), false,).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_relistening_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::Relistening, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_redialling_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::Redialling, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_unreachable_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::Unreachable, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_rejected_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::Rejected, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_timed_out_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::TimedOut, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_room_full_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::RoomFull, false, false), false).backend()
         );
     }
 

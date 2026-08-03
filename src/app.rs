@@ -313,29 +313,21 @@ impl App {
 
     fn direct_view(&self) -> Option<ui::DirectView> {
         self.direct.as_ref().map(|direct| match direct.status {
-            DirectStatus::Idle { desired_muted } => ui::DirectView {
-                state: ui::DirectState::Idle,
-                message: direct.message,
-                peer_muted: false,
-                self_muted: desired_muted,
-                own_seat: None,
-                peer_seat: None,
-                direction: None,
-            },
-            DirectStatus::Listening { desired_muted } => ui::DirectView {
-                state: ui::DirectState::Listening,
-                message: direct.message,
-                peer_muted: false,
-                self_muted: desired_muted,
-                own_seat: None,
-                peer_seat: None,
-                direction: None,
-            },
+            DirectStatus::Idle { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::Idle, direct.message, desired_muted)
+            }
+            DirectStatus::Listening { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::Listening, direct.message, desired_muted)
+            }
+            DirectStatus::Connecting { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::Connecting, direct.message, desired_muted)
+            }
             DirectStatus::SecurelyConnected {
                 desired_muted,
                 peer_muted,
                 local_seat,
                 peer_seat,
+                peer_address,
             } => {
                 let own_seat = local_seat.as_u8();
                 let peer_seat = peer_seat.as_u8();
@@ -346,8 +338,31 @@ impl App {
                     self_muted: desired_muted,
                     own_seat: Some(own_seat),
                     peer_seat: Some(peer_seat),
+                    peer_address: Some(peer_address),
                     direction: heard_direction(Some(own_seat), Some(peer_seat)),
                 }
+            }
+            DirectStatus::Relistening { desired_muted } => disconnected_direct_view(
+                ui::DirectState::Relistening,
+                direct.message,
+                desired_muted,
+            ),
+            DirectStatus::Redialling { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::Redialling, direct.message, desired_muted)
+            }
+            DirectStatus::Unreachable { desired_muted } => disconnected_direct_view(
+                ui::DirectState::Unreachable,
+                direct.message,
+                desired_muted,
+            ),
+            DirectStatus::Rejected { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::Rejected, direct.message, desired_muted)
+            }
+            DirectStatus::TimedOut { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::TimedOut, direct.message, desired_muted)
+            }
+            DirectStatus::RoomFull { desired_muted } => {
+                disconnected_direct_view(ui::DirectState::RoomFull, direct.message, desired_muted)
             }
         })
     }
@@ -750,11 +765,35 @@ impl App {
     }
 }
 
+fn disconnected_direct_view(
+    state: ui::DirectState,
+    message: Option<&'static str>,
+    self_muted: bool,
+) -> ui::DirectView {
+    ui::DirectView {
+        state,
+        message,
+        peer_muted: false,
+        self_muted,
+        own_seat: None,
+        peer_seat: None,
+        peer_address: None,
+        direction: None,
+    }
+}
+
 fn desired_muted(status: DirectStatus) -> bool {
     match status {
         DirectStatus::Idle { desired_muted }
         | DirectStatus::Listening { desired_muted }
-        | DirectStatus::SecurelyConnected { desired_muted, .. } => desired_muted,
+        | DirectStatus::Connecting { desired_muted }
+        | DirectStatus::SecurelyConnected { desired_muted, .. }
+        | DirectStatus::Relistening { desired_muted }
+        | DirectStatus::Redialling { desired_muted }
+        | DirectStatus::Unreachable { desired_muted }
+        | DirectStatus::Rejected { desired_muted }
+        | DirectStatus::TimedOut { desired_muted }
+        | DirectStatus::RoomFull { desired_muted } => desired_muted,
     }
 }
 
@@ -958,6 +997,9 @@ mod tests {
     const META_CAP: usize = 64;
     const VALID_URI: &str =
         "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
+    const PEER_ADDRESS: std::net::SocketAddr = std::net::SocketAddr::V4(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7000),
+    );
 
     fn mic_rig_with(
         sample_cap: usize,
@@ -2756,10 +2798,17 @@ mod tests {
             state.cached_link = None;
             state.join_targets.push(uri.to_owned());
             let muted = super::desired_muted(state.status);
-            state.status = DirectStatus::Idle {
-                desired_muted: muted,
+            let result = state.join_results.pop_front().unwrap_or(Ok(()));
+            state.status = if result.is_ok() {
+                DirectStatus::Connecting {
+                    desired_muted: muted,
+                }
+            } else {
+                DirectStatus::Idle {
+                    desired_muted: muted,
+                }
             };
-            state.join_results.pop_front().unwrap_or(Ok(()))
+            result
         }
 
         fn status(&mut self) -> DirectStatus {
@@ -2783,16 +2832,39 @@ mod tests {
                 DirectStatus::Listening { .. } => DirectStatus::Listening {
                     desired_muted: muted,
                 },
+                DirectStatus::Connecting { .. } => DirectStatus::Connecting {
+                    desired_muted: muted,
+                },
                 DirectStatus::SecurelyConnected {
                     peer_muted,
                     local_seat,
                     peer_seat,
+                    peer_address,
                     ..
                 } => DirectStatus::SecurelyConnected {
                     desired_muted: muted,
                     peer_muted,
                     local_seat,
                     peer_seat,
+                    peer_address,
+                },
+                DirectStatus::Relistening { .. } => DirectStatus::Relistening {
+                    desired_muted: muted,
+                },
+                DirectStatus::Redialling { .. } => DirectStatus::Redialling {
+                    desired_muted: muted,
+                },
+                DirectStatus::Unreachable { .. } => DirectStatus::Unreachable {
+                    desired_muted: muted,
+                },
+                DirectStatus::Rejected { .. } => DirectStatus::Rejected {
+                    desired_muted: muted,
+                },
+                DirectStatus::TimedOut { .. } => DirectStatus::TimedOut {
+                    desired_muted: muted,
+                },
+                DirectStatus::RoomFull { .. } => DirectStatus::RoomFull {
+                    desired_muted: muted,
                 },
             };
             if let Some(error) = state.mute_error {
@@ -3169,6 +3241,7 @@ mod tests {
                 peer_muted: false,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
+                peer_address: PEER_ADDRESS,
             },
             None,
         );
@@ -3253,6 +3326,7 @@ mod tests {
                 peer_muted: false,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
+                peer_address: PEER_ADDRESS,
             },
             None,
         );
@@ -3268,13 +3342,14 @@ mod tests {
     }
 
     #[test]
-    fn secure_participant_view_exposes_mute_seats_and_direction_without_an_address() {
+    fn secure_participant_view_exposes_authenticated_address_mute_seats_and_direction() {
         let (app, _fake) = app_with_direct(
             DirectStatus::SecurelyConnected {
                 desired_muted: true,
                 peer_muted: true,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
+                peer_address: PEER_ADDRESS,
             },
             None,
         );
@@ -3288,9 +3363,71 @@ mod tests {
                 self_muted: true,
                 own_seat: Some(0),
                 peer_seat: Some(1),
+                peer_address: Some(PEER_ADDRESS),
                 direction: Some("0°"),
             }
         );
+    }
+
+    #[test]
+    fn every_recovery_status_maps_without_leaking_a_peer_address() {
+        for (status, expected) in [
+            (
+                DirectStatus::Listening {
+                    desired_muted: false,
+                },
+                ui::DirectState::Listening,
+            ),
+            (
+                DirectStatus::Connecting {
+                    desired_muted: false,
+                },
+                ui::DirectState::Connecting,
+            ),
+            (
+                DirectStatus::Relistening {
+                    desired_muted: false,
+                },
+                ui::DirectState::Relistening,
+            ),
+            (
+                DirectStatus::Redialling {
+                    desired_muted: false,
+                },
+                ui::DirectState::Redialling,
+            ),
+            (
+                DirectStatus::Unreachable {
+                    desired_muted: false,
+                },
+                ui::DirectState::Unreachable,
+            ),
+            (
+                DirectStatus::Rejected {
+                    desired_muted: false,
+                },
+                ui::DirectState::Rejected,
+            ),
+            (
+                DirectStatus::TimedOut {
+                    desired_muted: false,
+                },
+                ui::DirectState::TimedOut,
+            ),
+            (
+                DirectStatus::RoomFull {
+                    desired_muted: false,
+                },
+                ui::DirectState::RoomFull,
+            ),
+        ] {
+            let (app, _fake) = app_with_direct(status, None);
+            let view = app.direct_view().unwrap();
+            assert_eq!(view.state, expected);
+            assert_eq!(view.peer_address, None);
+            assert_eq!(view.own_seat, None);
+            assert_eq!(view.peer_seat, None);
+        }
     }
 
     #[test]
@@ -3452,7 +3589,10 @@ mod tests {
         );
         assert_eq!(fake.join_targets(), [VALID_URI]);
         assert!(app.link_modal.is_none());
-        assert_eq!(app.direct_view().unwrap().state, ui::DirectState::Idle);
+        assert_eq!(
+            app.direct_view().unwrap().state,
+            ui::DirectState::Connecting
+        );
     }
 
     #[tokio::test]
@@ -3511,7 +3651,7 @@ mod tests {
             Some(Ok("resonance://join/old-minter-authority".to_owned())),
             order.clone(),
         );
-        fake.set_join_results([Err(SessionJoinError::Activation(JoinError::Busy))]);
+        fake.set_join_results([Err(SessionJoinError::Activation(JoinError::Setup))]);
         let (_mic, mut app) = mic_rig(WINDOW);
         app.attach_direct(direct);
         app.on_key(press(KeyCode::Char('l')));
@@ -3557,6 +3697,7 @@ mod tests {
                     peer_muted: false,
                     local_seat: DirectSeat::Zero,
                     peer_seat: DirectSeat::One,
+                    peer_address: PEER_ADDRESS,
                 });
                 Ok(())
             })
@@ -3690,6 +3831,50 @@ mod tests {
             *order.lock().unwrap(),
             ["clipboard cancel/reap", "direct shutdown"]
         );
+    }
+
+    #[tokio::test]
+    async fn relistening_l_recopies_cached_link_after_cancelling_and_reaping_prior_copy() {
+        let link = "resonance://join/stable-private-link";
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(link.to_owned())),
+            order.clone(),
+        );
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        let mut clipboard = FakeClipboard {
+            active: false,
+            cancel_result: Ok(()),
+            order: order.clone(),
+        };
+        let first = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
+        super::execute_action(first, &mut app, &mut clipboard).await;
+        fake.set_status(DirectStatus::SecurelyConnected {
+            desired_muted: false,
+            peer_muted: false,
+            local_seat: DirectSeat::Zero,
+            peer_seat: DirectSeat::One,
+            peer_address: PEER_ADDRESS,
+        });
+        app.refresh_direct();
+        fake.set_status(DirectStatus::Relistening {
+            desired_muted: false,
+        });
+        app.refresh_direct();
+
+        let repeated = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
+        assert_eq!(repeated, AppAction::Copy(link.to_owned()));
+        super::execute_action(repeated, &mut app, &mut clipboard).await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["clipboard copy", "clipboard cancel/reap", "clipboard copy"]
+        );
+        assert_eq!(fake.activations(), 1);
     }
 
     #[tokio::test]

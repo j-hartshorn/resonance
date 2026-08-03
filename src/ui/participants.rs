@@ -2,7 +2,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Padding, Paragraph, Widget};
+use ratatui::widgets::{Block, Padding, Paragraph, Widget, Wrap};
 
 use super::layout::{DirectState, DirectView, LatencyView};
 
@@ -33,10 +33,14 @@ impl Widget for Participants {
                 lines.push(Line::raw(message));
             }
             if direct.state == DirectState::SecurelyConnected {
-                lines.push(Line::raw(peer_row(direct)));
+                lines.push(Line::raw(peer_identity_row(direct)));
+                lines.push(Line::raw(peer_details_row(direct)));
             }
         }
-        Paragraph::new(lines).block(block).render(area, buf);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .render(area, buf);
     }
 }
 
@@ -44,7 +48,14 @@ fn state_label(state: DirectState) -> &'static str {
     match state {
         DirectState::Idle => "Idle",
         DirectState::Listening => "Listening",
+        DirectState::Connecting => "Connecting",
         DirectState::SecurelyConnected => "Securely connected",
+        DirectState::Relistening => "Relistening",
+        DirectState::Redialling => "Redialling",
+        DirectState::Unreachable => "Unreachable",
+        DirectState::Rejected => "Rejected",
+        DirectState::TimedOut => "Timed out",
+        DirectState::RoomFull => "Room is full (2/2)",
     }
 }
 
@@ -61,9 +72,16 @@ fn you_row(direct: Option<DirectView>) -> String {
     format!("◉ you{seat}{muted}")
 }
 
-fn peer_row(direct: DirectView) -> String {
+fn peer_identity_row(direct: DirectView) -> String {
+    match direct.peer_address {
+        Some(address) => format!("○ {address}"),
+        None => "○ peer".to_owned(),
+    }
+}
+
+fn peer_details_row(direct: DirectView) -> String {
     let seat = match direct.peer_seat {
-        Some(seat) => format!(" #{seat}"),
+        Some(seat) => format!("#{seat}"),
         None => String::new(),
     };
     let direction = match direct.direction {
@@ -71,7 +89,7 @@ fn peer_row(direct: DirectView) -> String {
         None => String::new(),
     };
     let muted = if direct.peer_muted { " (muted)" } else { "" };
-    format!("○ peer{seat}{direction}{muted}")
+    format!("  {seat}{direction}{muted}")
 }
 
 fn latency_line(label: &str, value: Option<u64>) -> Line<'static> {
@@ -98,12 +116,13 @@ mod tests {
             self_muted: false,
             own_seat: None,
             peer_seat: None,
+            peer_address: None,
             direction: None,
         }
     }
 
-    fn render_at_width(direct: Option<DirectView>, width: u16) -> Buffer {
-        let area = Rect::new(0, 0, width, 9);
+    fn render_at_size(direct: Option<DirectView>, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
         Participants::new(
             LatencyView {
@@ -114,6 +133,10 @@ mod tests {
         )
         .render(area, &mut buf);
         buf
+    }
+
+    fn render_at_width(direct: Option<DirectView>, width: u16) -> Buffer {
+        render_at_size(direct, width, 9)
     }
 
     fn render(direct: Option<DirectView>) -> Buffer {
@@ -129,6 +152,14 @@ mod tests {
             .to_string()
     }
 
+    fn compact_content(buf: &Buffer, start_y: u16) -> String {
+        (start_y..buf.area.height - 1)
+            .flat_map(|y| (2..buf.area.width - 2).map(move |x| buf[(x, y)].symbol()))
+            .flat_map(str::chars)
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    }
+
     #[test]
     fn renders_name_and_both_latency_lines() {
         let buf = render(None);
@@ -140,10 +171,17 @@ mod tests {
     }
 
     #[test]
-    fn renders_exact_idle_and_listening_states_without_a_peer() {
+    fn renders_every_exact_direct_status_without_a_peer() {
         for (state, label) in [
             (DirectState::Idle, "Idle"),
             (DirectState::Listening, "Listening"),
+            (DirectState::Connecting, "Connecting"),
+            (DirectState::Relistening, "Relistening"),
+            (DirectState::Redialling, "Redialling"),
+            (DirectState::Unreachable, "Unreachable"),
+            (DirectState::Rejected, "Rejected"),
+            (DirectState::TimedOut, "Timed out"),
+            (DirectState::RoomFull, "Room is full (2/2)"),
         ] {
             let buf = render(Some(direct(state)));
             assert_eq!(content(&buf, 4), label);
@@ -157,12 +195,14 @@ mod tests {
             state: DirectState::SecurelyConnected,
             own_seat: Some(0),
             peer_seat: Some(1),
+            peer_address: Some("127.0.0.1:7000".parse().unwrap()),
             direction: Some("0°"),
             ..direct(DirectState::SecurelyConnected)
         }));
         assert_eq!(content(&buf, 1), "◉ you #0");
         assert_eq!(content(&buf, 4), "Securely connected");
-        assert_eq!(content(&buf, 5), "○ peer #1 0°");
+        assert_eq!(content(&buf, 5), "○ 127.0.0.1:7000");
+        assert_eq!(content(&buf, 6), "#1 0°");
     }
 
     #[test]
@@ -171,10 +211,12 @@ mod tests {
             state: DirectState::SecurelyConnected,
             self_muted: true,
             peer_muted: true,
+            peer_address: Some("127.0.0.1:7000".parse().unwrap()),
             ..direct(DirectState::SecurelyConnected)
         }));
         assert_eq!(content(&buf, 1), "◉ you (muted)");
-        assert_eq!(content(&buf, 5), "○ peer (muted)");
+        assert_eq!(content(&buf, 5), "○ 127.0.0.1:7000");
+        assert_eq!(content(&buf, 6), "(muted)");
     }
 
     #[test]
@@ -184,13 +226,51 @@ mod tests {
                 state: DirectState::SecurelyConnected,
                 peer_muted: true,
                 peer_seat: Some(1),
+                peer_address: Some("127.0.0.1:7000".parse().unwrap()),
                 direction: Some("0°"),
                 ..direct(DirectState::SecurelyConnected)
             }),
             30,
         );
 
-        assert_eq!(content(&buf, 5), "○ peer #1 0° (muted)");
+        assert_eq!(content(&buf, 5), "○ 127.0.0.1:7000");
+        assert_eq!(content(&buf, 6), "#1 0° (muted)");
+    }
+
+    #[test]
+    fn narrow_panel_wraps_complete_connected_and_room_full_details() {
+        let connected = render_at_size(
+            Some(DirectView {
+                state: DirectState::SecurelyConnected,
+                peer_muted: true,
+                peer_seat: Some(1),
+                peer_address: Some("255.255.255.255:65535".parse().unwrap()),
+                direction: Some("0°"),
+                ..direct(DirectState::SecurelyConnected)
+            }),
+            16,
+            16,
+        );
+        assert_eq!(
+            compact_content(&connected, 4),
+            "Securelyconnected○255.255.255.255:65535#10°(muted)"
+        );
+
+        let room_full = render_at_size(Some(direct(DirectState::RoomFull)), 16, 16);
+        assert_eq!(compact_content(&room_full, 4), "Roomisfull(2/2)");
+    }
+
+    #[test]
+    fn peer_identity_is_gated_by_secure_state() {
+        let buf = render(Some(DirectView {
+            state: DirectState::Redialling,
+            peer_address: Some("127.0.0.1:7000".parse().unwrap()),
+            ..direct(DirectState::Redialling)
+        }));
+
+        assert_eq!(content(&buf, 4), "Redialling");
+        assert_eq!(content(&buf, 5), "");
+        assert_eq!(content(&buf, 6), "");
     }
 
     #[test]

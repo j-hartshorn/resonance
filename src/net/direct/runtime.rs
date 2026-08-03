@@ -34,8 +34,9 @@ use super::Role;
 #[cfg(test)]
 use super::bootstrap::test_reservation;
 use super::bootstrap::{
-    Accepted, Admission, BootstrapServer, ConnectionLimit, JoinOutcome, Joiner as BootstrapJoiner,
-    MinterOutcome, Occupancy, RejectReason, Reservation, ReservationLease,
+    Accepted, Admission, BootstrapServer, ConnectionLimit, Error as BootstrapError, JoinOutcome,
+    Joiner as BootstrapJoiner, MinterOutcome, Occupancy, RejectReason, Reservation,
+    ReservationLease,
 };
 use super::capability::{Capability, Cleanup, FileError, MAX_URI_LEN};
 use super::engine::{DatagramErrorClass, Engine, EngineEvent};
@@ -72,6 +73,7 @@ pub(crate) enum WorkerErrorCategory {
     Engine = 5,
     Io = 6,
     Panic = 7,
+    Timeout = 8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +152,7 @@ struct PublishedState {
     attempt_id: AtomicU64,
     role_id: AtomicU64,
     capture_admission: AtomicU64,
+    secure_attempt: AtomicU64,
     connection: AtomicU8,
     local_muted: AtomicBool,
     peer_muted: AtomicBool,
@@ -157,6 +160,7 @@ struct PublishedState {
     error: AtomicU8,
     local_seat: AtomicU8,
     peer_seat: AtomicU8,
+    peer_address: Mutex<Option<SocketAddr>>,
 }
 
 impl PublishedState {
@@ -165,6 +169,7 @@ impl PublishedState {
             attempt_id: AtomicU64::new(u64::MAX),
             role_id: AtomicU64::new(u64::MAX),
             capture_admission: AtomicU64::new(CAPTURE_DROPPED),
+            secure_attempt: AtomicU64::new(CAPTURE_DROPPED),
             connection: AtomicU8::new(ConnectionState::Idle as u8),
             local_muted: AtomicBool::new(false),
             peer_muted: AtomicBool::new(false),
@@ -172,6 +177,7 @@ impl PublishedState {
             error: AtomicU8::new(0),
             local_seat: AtomicU8::new(NO_SEAT),
             peer_seat: AtomicU8::new(NO_SEAT),
+            peer_address: Mutex::new(None),
         }
     }
 
@@ -208,8 +214,13 @@ impl PublishedState {
         self.capture_admission.store(attempt_id, Ordering::Release);
     }
 
+    fn attempt_reached_secure(&self, attempt_id: AttemptId) -> bool {
+        self.secure_attempt.load(Ordering::Acquire) == attempt_id
+    }
+
     fn reset_role(&self, attempt_id: AttemptId, role_id: RoleId, role: Option<Role>) {
         self.invalidate_capture();
+        self.clear_peer_address();
         self.peer_muted.store(false, Ordering::Release);
         self.gaps.store(0, Ordering::Release);
         self.error.store(0, Ordering::Release);
@@ -229,6 +240,7 @@ impl PublishedState {
 
     fn fail(&self, error: WorkerError) {
         self.invalidate_capture();
+        self.clear_peer_address();
         self.error.store(error.category as u8, Ordering::Release);
         self.connection
             .store(ConnectionState::Failed as u8, Ordering::Release);
@@ -243,9 +255,31 @@ impl PublishedState {
             5 => WorkerErrorCategory::Engine,
             6 => WorkerErrorCategory::Io,
             7 => WorkerErrorCategory::Panic,
+            8 => WorkerErrorCategory::Timeout,
             _ => return None,
         };
         Some(error(category))
+    }
+
+    fn peer_address(&self) -> Option<SocketAddr> {
+        *self
+            .peer_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn publish_peer_address(&self, address: SocketAddr) {
+        *self
+            .peer_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(address);
+    }
+
+    fn clear_peer_address(&self) {
+        *self
+            .peer_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -312,6 +346,8 @@ pub(crate) enum JoinError {
     Busy,
     Full,
     Rejected(RejectReason),
+    Unreachable,
+    TimedOut,
     Setup,
 }
 
@@ -323,6 +359,8 @@ impl fmt::Display for JoinError {
             Self::Busy => "direct-link seat is provisionally reserved",
             Self::Full => "direct-link room is full",
             Self::Rejected(_) => "direct-link offer was rejected",
+            Self::Unreachable => "direct-link endpoint is unreachable",
+            Self::TimedOut => "direct-link setup timed out",
             Self::Setup => "direct-link setup failed",
         })
     }
@@ -363,6 +401,12 @@ impl DirectHandle {
         self.worker.as_ref().map_or(0, Handle::attempt_id)
     }
 
+    pub(crate) fn attempt_reached_secure(&self, attempt_id: AttemptId) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.attempt_reached_secure(attempt_id))
+    }
+
     pub(crate) fn local_seat(&self) -> u8 {
         self.worker.as_ref().map_or(0, Handle::local_seat)
     }
@@ -377,6 +421,10 @@ impl DirectHandle {
 
     pub(crate) fn peer_muted(&self) -> bool {
         self.worker.as_ref().is_some_and(Handle::peer_muted)
+    }
+
+    pub(crate) fn peer_address(&self) -> Option<SocketAddr> {
+        self.worker.as_ref().and_then(Handle::peer_address)
     }
 
     pub(crate) fn gaps(&self) -> u64 {
@@ -630,6 +678,10 @@ impl Handle {
         self.state.attempt_id()
     }
 
+    pub(super) fn attempt_reached_secure(&self, attempt_id: AttemptId) -> bool {
+        self.state.attempt_reached_secure(attempt_id)
+    }
+
     pub(super) fn local_seat(&self) -> u8 {
         self.state.local_seat.load(Ordering::Acquire)
     }
@@ -644,6 +696,12 @@ impl Handle {
 
     pub(super) fn peer_muted(&self) -> bool {
         self.state.peer_muted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn peer_address(&self) -> Option<SocketAddr> {
+        (self.connection() == ConnectionState::SecureReady)
+            .then(|| self.state.peer_address())
+            .flatten()
     }
 
     pub(super) fn gaps(&self) -> u64 {
@@ -970,6 +1028,7 @@ struct ReadyPayload {
     local_seat: u8,
     peer_seat: u8,
     peer_muted: bool,
+    peer_address: SocketAddr,
 }
 
 enum Command {
@@ -1342,7 +1401,7 @@ fn bootstrap_and_apply_answer_with(
                 .build()
                 .map_err(|_| JoinError::Setup)?
                 .block_on(bootstrap.offer(offer))
-                .map_err(|_| JoinError::Setup)
+                .map_err(map_bootstrap_error)
         })
         .map_err(|_| JoinError::Setup)?;
     let outcome = join.join().map_err(|_| JoinError::Setup)??;
@@ -1356,7 +1415,18 @@ fn bootstrap_and_apply_answer_with(
     ValidatedAnswer::parse(&answer).map_err(|error| JoinError::Rejected(reject_sdp(error)))?;
     worker
         .accept_answer_before(answer, Some(readiness_deadline))
-        .map_err(|_| JoinError::Setup)
+        .map_err(|error| match error.category {
+            WorkerErrorCategory::Timeout => JoinError::TimedOut,
+            _ => JoinError::Setup,
+        })
+}
+
+fn map_bootstrap_error(error: BootstrapError) -> JoinError {
+    match error {
+        BootstrapError::Connect => JoinError::Unreachable,
+        BootstrapError::Timeout => JoinError::TimedOut,
+        _ => JoinError::Setup,
+    }
 }
 
 struct SignallingThread {
@@ -1952,7 +2022,7 @@ impl Core {
         if self.role == Some(Role::Minter) {
             self.retire_to_dormant().await
         } else {
-            Err(error(WorkerErrorCategory::Engine))
+            Err(error(WorkerErrorCategory::Timeout))
         }
     }
 
@@ -2135,7 +2205,7 @@ impl Core {
                 }
                 let mut result =
                     if readiness_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-                        Err(error(WorkerErrorCategory::Engine))
+                        Err(error(WorkerErrorCategory::Timeout))
                     } else {
                         ValidatedAnswer::parse(&answer)
                             .map_err(|_| error(WorkerErrorCategory::Signalling))
@@ -2620,6 +2690,7 @@ impl Core {
                     local_seat,
                     peer_seat,
                     peer_muted,
+                    peer_address,
                 } => {
                     if local_seat != self.state.local_seat.load(Ordering::Acquire)
                         || peer_seat != self.state.peer_seat.load(Ordering::Acquire)
@@ -2630,6 +2701,7 @@ impl Core {
                         local_seat,
                         peer_seat,
                         peer_muted,
+                        peer_address,
                     })
                     .await?;
                 }
@@ -2815,6 +2887,10 @@ impl Core {
         self.state
             .peer_muted
             .store(ready.peer_muted, Ordering::Release);
+        self.state.publish_peer_address(ready.peer_address);
+        self.state
+            .secure_attempt
+            .store(self.attempt_id, Ordering::Release);
         self.state
             .connection
             .store(ConnectionState::SecureReady as u8, Ordering::Release);
@@ -2946,6 +3022,7 @@ impl Core {
 
     fn publish_closed(&mut self) {
         self.state.invalidate_capture();
+        self.state.clear_peer_address();
         if self.state.connection() != ConnectionState::Failed {
             self.state
                 .connection
@@ -3162,6 +3239,7 @@ fn error(category: WorkerErrorCategory) -> WorkerError {
         WorkerErrorCategory::Engine => "direct secure engine failed",
         WorkerErrorCategory::Io => "direct datagram I/O failed",
         WorkerErrorCategory::Panic => "direct worker panicked",
+        WorkerErrorCategory::Timeout => "direct secure readiness timed out",
     };
     WorkerError { category, message }
 }
@@ -3761,7 +3839,7 @@ mod tests {
         let (input, _) = direct_worker_input();
         let mut worker = start_idle(input).unwrap();
 
-        assert_eq!(worker.activate_joiner(&uri), Err(JoinError::Setup));
+        assert_eq!(worker.activate_joiner(&uri), Err(JoinError::Unreachable));
         assert_eq!(worker.connection(), ConnectionState::Idle);
         assert_eq!(
             (worker.local_seat(), worker.peer_seat()),
@@ -4045,7 +4123,7 @@ mod tests {
 
         assert!(started.elapsed() >= timeout);
         let worker_error = joiner.handle.worker_error().unwrap();
-        assert_eq!(worker_error, error(WorkerErrorCategory::Engine));
+        assert_eq!(worker_error, error(WorkerErrorCategory::Timeout));
         for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
             assert!(diagnostic.len() < 96);
             assert!(!diagnostic.contains(&secret));
@@ -4060,7 +4138,7 @@ mod tests {
         assert!(joiner.playout.as_ref().unwrap().is_empty());
         assert_eq!(
             joiner.handle.shutdown().unwrap_err(),
-            error(WorkerErrorCategory::Engine)
+            error(WorkerErrorCategory::Timeout)
         );
     }
 
@@ -4656,8 +4734,13 @@ mod tests {
         ));
         minter.drain_events();
 
+        let secure_attempt = minter.attempt_id();
         first.handle.shutdown().unwrap();
         wait_for(|| minter.connection() == ConnectionState::Waiting);
+        assert!(minter.attempt_id() > secure_attempt);
+        assert!(minter.attempt_reached_secure(secure_attempt));
+        assert!(!minter.attempt_reached_secure(minter.attempt_id()));
+        assert_eq!(minter.peer_address(), None);
         assert_eq!(
             minter.drain_events(),
             [
@@ -5075,7 +5158,7 @@ mod tests {
         let (stale_input, _) = direct_worker_input();
         assert!(matches!(
             join_loopback(stale_input, &capability.uri()),
-            Err(JoinError::Setup)
+            Err(JoinError::Unreachable)
         ));
 
         let (input, _) = direct_worker_input();
@@ -5242,6 +5325,8 @@ mod tests {
         let mut joiner = spawn_worker(Role::Joiner);
         let mut minter = spawn_worker(Role::Minter);
 
+        assert_eq!(joiner.handle.peer_address(), None);
+        assert_eq!(minter.handle.peer_address(), None);
         negotiate(&joiner.handle, &minter.handle);
         wait_ready(&joiner.handle, &minter.handle);
 
@@ -5253,6 +5338,16 @@ mod tests {
             (minter.handle.local_seat(), minter.handle.peer_seat()),
             (0, 1)
         );
+        assert_eq!(
+            joiner.handle.peer_address(),
+            Some(minter.handle.local_address())
+        );
+        assert_eq!(
+            minter.handle.peer_address(),
+            Some(joiner.handle.local_address())
+        );
+        assert!(joiner.handle.attempt_reached_secure(0));
+        assert!(minter.handle.attempt_reached_secure(0));
         assert!(
             joiner
                 .handle
