@@ -47,8 +47,6 @@ pub const CROSSFADE_S: f32 = 0.010;
 pub const DRY_LANE_SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Partitioned-convolution block size for the ingress BRIR convolver; the ingress accumulator emits blocks in multiples of this.
 pub const CONVOLVE_PARTITION_LEN: usize = 64;
-/// Marks the peer gone after this long with no accepted packet of either type.
-pub const PEER_TIMEOUT_MS: u64 = 3_000;
 /// Playout prebuffer target; audio stays silent until this many frames are queued and refills after an underrun.
 pub const PREBUFFER_MS: u64 = 30;
 /// Playout ring capacity; absorbs delivery jitter and resampler bursts comfortably above the prebuffer.
@@ -59,5 +57,3 @@ pub const AUDIO_FRAME_MS: u64 = 10;
 pub const OPUS_BITRATE_BPS: u32 = 40_000;
 /// Encoder effort 0-10.
 pub const OPUS_COMPLEXITY: u8 = 10;
-/// Ping cadence; liveness/mute pings are sent this often and immediately on a mute change.
-pub const PING_INTERVAL_MS: u64 = 200;

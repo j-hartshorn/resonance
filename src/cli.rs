@@ -489,36 +489,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_port_is_an_unexpected_argument() {
-        let error = err(&["--port"]);
-        assert_eq!(
-            error.report(),
-            "Unexpected argument '--port'.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)"
-        );
-        assert_eq!(error.code(), 2);
-    }
-
-    #[test]
-    fn retired_peer_is_an_unexpected_argument() {
-        let error = err(&["--peer"]);
-        assert_eq!(
-            error.report(),
-            "Unexpected argument '--peer'.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)"
-        );
-        assert_eq!(error.code(), 2);
-    }
-
-    #[test]
-    fn retired_seat_is_an_unexpected_argument() {
-        let error = err(&["--seat"]);
-        assert_eq!(
-            error.report(),
-            "Unexpected argument '--seat'.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)"
-        );
-        assert_eq!(error.code(), 2);
-    }
-
-    #[test]
     fn positional_argument_reports_reason_and_usage_with_code_two() {
         let error = err(&["song.wav"]);
         assert_eq!(

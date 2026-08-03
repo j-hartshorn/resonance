@@ -193,34 +193,6 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     );
 }
 
-fn assert_retired_flag_is_unexpected(flag: &str) {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
-        .arg(flag)
-        .output()
-        .expect("failed to run resonance");
-
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!("Unexpected argument '{flag}'.\n{USAGE}\n")
-    );
-}
-
-#[test]
-fn retired_port_is_an_unexpected_argument_before_startup() {
-    assert_retired_flag_is_unexpected("--port");
-}
-
-#[test]
-fn retired_peer_is_an_unexpected_argument_before_startup() {
-    assert_retired_flag_is_unexpected("--peer");
-}
-
-#[test]
-fn retired_seat_is_an_unexpected_argument_before_startup() {
-    assert_retired_flag_is_unexpected("--seat");
-}
-
 #[test]
 fn headless_without_secure_mode_is_a_usage_error_before_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))

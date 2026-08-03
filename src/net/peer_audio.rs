@@ -164,12 +164,6 @@ impl InboundRenderer {
         self.accum.drain(..block_len);
     }
 
-    pub(crate) fn reset(&mut self, direction: Option<Direction>) {
-        self.decoder.reset().expect("Opus decoder resets");
-        self.reset_render_state();
-        self.set_direction(direction);
-    }
-
     pub(crate) fn reset_for_attempt(&mut self, direction: Option<Direction>) {
         self.decoder = codec::Decoder::new().expect("Opus decoder initialises");
         self.reset_render_state();
@@ -202,16 +196,6 @@ impl InboundRenderer {
     #[cfg(test)]
     pub(crate) fn reset_generation(&self) -> u64 {
         self.reset.generation()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fade_position(&self) -> Option<usize> {
-        self.fade
-    }
-
-    #[cfg(test)]
-    pub(crate) fn spatial_engaged(&self) -> bool {
-        self.spatial.is_some()
     }
 }
 
