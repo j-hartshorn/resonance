@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
+
 fn temp_dir(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("resonance_cli_{test}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -142,7 +144,7 @@ fn input_file_without_render_to_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "--input-file requires --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        format!("--input-file requires --render-to.\n{USAGE}\n")
     );
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -187,59 +189,63 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        format!("At most five --input-file arguments are allowed.\n{USAGE}\n")
     );
 }
 
-#[test]
-fn raw_tui_grammar_with_input_file_is_rejected_before_audio_startup() {
+fn assert_retired_flag_is_unexpected(flag: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
-        .args([
-            "--port",
-            "7001",
-            "--peer",
-            "127.0.0.1:7002",
-            "--input-file",
-            "a.wav",
-        ])
+        .arg(flag)
         .output()
         .expect("failed to run resonance");
 
     assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        stderr,
-        "--port and --peer require --headless.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        String::from_utf8_lossy(&output.stderr),
+        format!("Unexpected argument '{flag}'.\n{USAGE}\n")
     );
 }
 
 #[test]
-fn raw_interactive_tui_grammar_is_rejected_before_audio_startup() {
+fn retired_port_is_an_unexpected_argument_before_startup() {
+    assert_retired_flag_is_unexpected("--port");
+}
+
+#[test]
+fn retired_peer_is_an_unexpected_argument_before_startup() {
+    assert_retired_flag_is_unexpected("--peer");
+}
+
+#[test]
+fn retired_seat_is_an_unexpected_argument_before_startup() {
+    assert_retired_flag_is_unexpected("--seat");
+}
+
+#[test]
+fn headless_without_secure_mode_is_a_usage_error_before_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
-        .args(["--port", "7001", "--peer", "127.0.0.1:7002"])
+        .args(["--headless", "--source", "in.wav"])
         .output()
         .expect("failed to run resonance");
 
     assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        stderr,
-        "--port and --peer require --headless.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        String::from_utf8_lossy(&output.stderr),
+        format!("--headless requires --mint-link or --join-link.\n{USAGE}\n")
     );
 }
 
 #[test]
 fn headless_without_source_is_a_usage_error_before_audio_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
-        .args(["--port", "7001", "--peer", "127.0.0.1:7002", "--headless"])
+        .args(["--headless", "--mint-link", "link"])
         .output()
         .expect("failed to run resonance");
 
     assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        stderr,
-        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+        String::from_utf8_lossy(&output.stderr),
+        format!("--headless requires --source.\n{USAGE}\n")
     );
 }
 
@@ -294,17 +300,15 @@ fn direct_join_missing_link_exits_one_without_audio_hardware() {
 }
 
 #[test]
-fn headless_missing_source_file_exits_one_naming_the_file_without_device_or_socket() {
+fn secure_headless_missing_source_file_exits_one_before_network_setup() {
     let missing = "/nonexistent/resonance-headless-source.wav";
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
         .args([
-            "--port",
-            "7001",
-            "--peer",
-            "127.0.0.1:7002",
             "--headless",
             "--source",
             missing,
+            "--mint-link",
+            "/nonexistent/resonance-headless-link",
         ])
         .output()
         .expect("failed to run resonance");
