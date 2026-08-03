@@ -225,35 +225,6 @@ pub(crate) struct LiveCore {
 }
 
 impl Playback {
-    pub(crate) fn start(paths: &[PathBuf]) -> Result<Playback, PlaybackError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(PlaybackError::NoDefaultDevice)?;
-        let output_device = device
-            .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        let supported = device
-            .default_output_config()
-            .map_err(PlaybackError::DefaultOutputConfig)?;
-
-        let format = supported.sample_format();
-        ensure_supported_format(format)?;
-        let device_rate = supported.sample_rate();
-        let device_channels = supported.channels().max(1) as usize;
-        let config = supported.config();
-
-        let source = load_source(paths, device_rate)?;
-        let (renderer, handle) =
-            prepare_playback(source, device_rate, device_channels, output_device)?;
-
-        let stream = build_stream(&device, config, format, renderer, handle.shared.clone())?;
-        stream.play().map_err(PlaybackError::PlayStream)?;
-
-        Ok(Playback { stream, handle })
-    }
-
     pub(crate) fn start_live() -> Result<LivePlayback, PlaybackError> {
         let host = cpal::default_host();
         let device = host

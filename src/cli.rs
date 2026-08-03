@@ -241,7 +241,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
         (None, None) if headless => Err(CliError::new("--headless requires --port and --peer.")),
         (None, None) => match (input_files.is_empty(), render_to) {
             (true, None) => Ok(Launch::MicOnly),
-            (false, None) => Ok(Launch::Playback(input_files)),
+            (false, None) => Err(CliError::new("--input-file requires --render-to.")),
             (false, Some(output)) => Ok(Launch::Render {
                 input_files,
                 output,
@@ -262,7 +262,6 @@ pub enum DirectMode {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
     MicOnly,
-    Playback(Vec<PathBuf>),
     Render {
         input_files: Vec<PathBuf>,
         output: PathBuf,
@@ -331,11 +330,13 @@ mod tests {
     }
 
     #[test]
-    fn input_file_selects_playback_with_native_path() {
+    fn input_file_without_render_to_is_a_usage_error() {
+        let error = err(&["--input-file", "clips/song.wav"]);
         assert_eq!(
-            parse(args(&["--input-file", "clips/song.wav"])),
-            Ok(Launch::Playback(vec![PathBuf::from("clips/song.wav")]))
+            error.report(),
+            format!("--input-file requires --render-to.\n{USAGE}")
         );
+        assert_eq!(error.code(), 2);
     }
 
     #[test]
@@ -345,12 +346,14 @@ mod tests {
                 "--input-file",
                 "alice.wav",
                 "--input-file",
-                "bob.wav"
+                "bob.wav",
+                "--render-to",
+                "out.wav",
             ])),
-            Ok(Launch::Playback(vec![
-                PathBuf::from("alice.wav"),
-                PathBuf::from("bob.wav"),
-            ]))
+            Ok(Launch::Render {
+                input_files: vec![PathBuf::from("alice.wav"), PathBuf::from("bob.wav")],
+                output: PathBuf::from("out.wav"),
+            })
         );
     }
 
@@ -368,14 +371,19 @@ mod tests {
                 "d.wav",
                 "--input-file",
                 "e.wav",
+                "--render-to",
+                "out.wav",
             ])),
-            Ok(Launch::Playback(vec![
-                PathBuf::from("a.wav"),
-                PathBuf::from("b.wav"),
-                PathBuf::from("c.wav"),
-                PathBuf::from("d.wav"),
-                PathBuf::from("e.wav"),
-            ]))
+            Ok(Launch::Render {
+                input_files: vec![
+                    PathBuf::from("a.wav"),
+                    PathBuf::from("b.wav"),
+                    PathBuf::from("c.wav"),
+                    PathBuf::from("d.wav"),
+                    PathBuf::from("e.wav"),
+                ],
+                output: PathBuf::from("out.wav"),
+            })
         );
     }
 
@@ -461,11 +469,18 @@ mod tests {
     #[test]
     fn repeated_identical_paths_are_allowed() {
         assert_eq!(
-            parse(args(&["--input-file", "a.wav", "--input-file", "a.wav"])),
-            Ok(Launch::Playback(vec![
-                PathBuf::from("a.wav"),
-                PathBuf::from("a.wav"),
-            ]))
+            parse(args(&[
+                "--input-file",
+                "a.wav",
+                "--input-file",
+                "a.wav",
+                "--render-to",
+                "out.wav",
+            ])),
+            Ok(Launch::Render {
+                input_files: vec![PathBuf::from("a.wav"), PathBuf::from("a.wav")],
+                output: PathBuf::from("out.wav"),
+            })
         );
     }
 
@@ -550,8 +565,16 @@ mod tests {
     #[test]
     fn dash_prefixed_value_is_preserved_as_a_path() {
         assert_eq!(
-            parse(args(&["--input-file", "-weird.wav"])),
-            Ok(Launch::Playback(vec![PathBuf::from("-weird.wav")]))
+            parse(args(&[
+                "--input-file",
+                "-weird.wav",
+                "--render-to",
+                "out.wav",
+            ])),
+            Ok(Launch::Render {
+                input_files: vec![PathBuf::from("-weird.wav")],
+                output: PathBuf::from("out.wav"),
+            })
         );
     }
 
@@ -762,13 +785,15 @@ mod tests {
         );
     }
 
-    fn playback_path(items: &[OsString]) -> PathBuf {
+    fn render_input_path(items: &[OsString]) -> PathBuf {
         match parse(items.to_vec()).unwrap() {
-            Launch::Playback(mut paths) => {
-                assert_eq!(paths.len(), 1, "expected a single playback path");
-                paths.remove(0)
+            Launch::Render {
+                mut input_files, ..
+            } => {
+                assert_eq!(input_files.len(), 1, "expected a single input path");
+                input_files.remove(0)
             }
-            other => panic!("expected playback launch, got {other:?}"),
+            other => panic!("expected render launch, got {other:?}"),
         }
     }
 
@@ -779,7 +804,12 @@ mod tests {
 
         let raw = b"reson\xffance.wav";
         let arg = OsString::from_vec(raw.to_vec());
-        let parsed = playback_path(&[OsString::from("--input-file"), arg]);
+        let parsed = render_input_path(&[
+            OsString::from("--input-file"),
+            arg,
+            OsString::from("--render-to"),
+            OsString::from("out.wav"),
+        ]);
         assert_eq!(
             parsed.as_os_str().as_bytes(),
             raw,
@@ -798,7 +828,12 @@ mod tests {
         let path = dir.join("clip.wav");
         std::fs::write(&path, b"payload").unwrap();
 
-        let parsed = playback_path(&[OsString::from("--input-file"), path.clone().into()]);
+        let parsed = render_input_path(&[
+            OsString::from("--input-file"),
+            path.clone().into(),
+            OsString::from("--render-to"),
+            OsString::from("out.wav"),
+        ]);
         assert_eq!(parsed, path, "the opener receives the path verbatim");
         assert_eq!(std::fs::read(&parsed).unwrap(), b"payload");
 

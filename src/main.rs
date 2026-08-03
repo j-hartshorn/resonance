@@ -139,13 +139,6 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
         }
-        Launch::Playback(paths) => match Playback::start(paths) {
-            Ok(playback) => Some(playback),
-            Err(err) => {
-                eprintln!("{}", err.message());
-                std::process::exit(1);
-            }
-        },
         Launch::Render {
             input_files,
             output,

@@ -129,6 +129,26 @@ fn render_to_reports_a_missing_input_file_with_exit_one() {
 }
 
 #[test]
+fn input_file_without_render_to_is_a_usage_error_before_audio_startup() {
+    let dir = temp_dir("input_requires_render");
+    let missing = dir.join("missing.wav");
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .arg("--input-file")
+        .arg(&missing)
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "--input-file requires --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn adjacent_input_file_flag_is_a_usage_error_before_audio_startup() {
     let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
         .args(["--input-file", "--input-file"])
