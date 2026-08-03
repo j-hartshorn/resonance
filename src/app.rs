@@ -1,11 +1,16 @@
 use std::fmt;
 use std::future::Future;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::ExecutableCommand;
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+    KeyEventKind,
+};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
@@ -15,17 +20,18 @@ use crate::audio::aec::Session;
 use crate::audio::batch::{MetaConsumer, Pairing};
 use crate::audio::capture::{Capture, RingConsumer};
 use crate::audio::playback::{Playback, PlaybackHandle, PlaybackState, RenderMode};
-use crate::clipboard::{Clipboard, CopyState};
+use crate::clipboard::{Clipboard, CopyFailure, CopyState};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
-use crate::net::direct::{DirectSession, DirectStatus, MintError, WorkerError};
+use crate::net::direct::{DirectSession, DirectStatus, MintError, SessionJoinError, WorkerError};
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
 use crate::ui;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const DRAIN_BUF: usize = 1024;
+const JOIN_INPUT_MAX_BYTES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum View {
@@ -41,16 +47,18 @@ enum Outcome {
 }
 
 #[derive(PartialEq, Eq)]
-enum ClipboardAction {
+enum AppAction {
     Copy(String),
-    Cancel,
+    CancelClipboard,
+    Join(String),
 }
 
-impl fmt::Debug for ClipboardAction {
+impl fmt::Debug for AppAction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Copy(_) => "Copy(<redacted capability>)",
-            Self::Cancel => "Cancel",
+            Self::CancelClipboard => "CancelClipboard",
+            Self::Join(_) => "Join(<redacted capability>)",
         })
     }
 }
@@ -58,16 +66,89 @@ impl fmt::Debug for ClipboardAction {
 #[derive(Debug, PartialEq, Eq)]
 struct KeyResult {
     outcome: Outcome,
-    clipboard: Option<ClipboardAction>,
+    action: Option<AppAction>,
 }
 
 impl KeyResult {
     fn continue_without_action() -> Self {
         Self {
             outcome: Outcome::Continue,
-            clipboard: None,
+            action: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinEditorError {
+    TooLong,
+    Invalid,
+    Connected,
+    ClipboardCleanup,
+}
+
+impl JoinEditorError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::TooLong => "Link is too long (maximum 512 bytes).",
+            Self::Invalid => "Enter a valid direct link.",
+            Self::Connected => "Joining unavailable: calls support 2 people.",
+            Self::ClipboardCleanup => "Could not confirm clipboard cleanup.",
+        }
+    }
+}
+
+#[derive(Default)]
+struct JoinEditor {
+    input: String,
+    cursor: usize,
+    error: Option<JoinEditorError>,
+}
+
+impl JoinEditor {
+    fn insert(&mut self, value: &str) {
+        if self.input.len() + value.len() > JOIN_INPUT_MAX_BYTES {
+            self.error = Some(JoinEditorError::TooLong);
+            return;
+        }
+        self.input.insert_str(self.cursor, value);
+        self.cursor += value.len();
+        self.error = None;
+    }
+
+    fn move_left(&mut self) {
+        if let Some((cursor, _)) = self.input[..self.cursor].char_indices().next_back() {
+            self.cursor = cursor;
+        }
+    }
+
+    fn move_right(&mut self) {
+        if let Some(character) = self.input[self.cursor..].chars().next() {
+            self.cursor += character.len_utf8();
+        }
+    }
+
+    fn backspace(&mut self) {
+        let Some((start, _)) = self.input[..self.cursor].char_indices().next_back() else {
+            return;
+        };
+        self.input.drain(start..self.cursor);
+        self.cursor = start;
+        self.error = None;
+    }
+
+    fn delete(&mut self) {
+        let Some(character) = self.input[self.cursor..].chars().next() else {
+            return;
+        };
+        self.input
+            .drain(self.cursor..self.cursor + character.len_utf8());
+        self.error = None;
+    }
+}
+
+enum LinkModal {
+    ReadOnly(String),
+    JoinEditor(JoinEditor),
 }
 
 struct Output {
@@ -86,6 +167,8 @@ struct Aec {
 
 trait DirectPort {
     fn mint(&mut self) -> Result<String, MintError>;
+    fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError>;
+    fn join(&mut self, uri: &str) -> Result<(), SessionJoinError>;
     fn status(&mut self) -> DirectStatus;
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
@@ -95,6 +178,14 @@ trait DirectPort {
 impl DirectPort for DirectSession {
     fn mint(&mut self) -> Result<String, MintError> {
         DirectSession::mint(self)
+    }
+
+    fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError> {
+        DirectSession::validate_join(self, uri)
+    }
+
+    fn join(&mut self, uri: &str) -> Result<(), SessionJoinError> {
+        DirectSession::join(self, uri)
     }
 
     fn status(&mut self) -> DirectStatus {
@@ -138,7 +229,7 @@ struct App {
     output: Option<Output>,
     aec: Option<Aec>,
     direct: Option<Direct>,
-    link_modal: Option<String>,
+    link_modal: Option<LinkModal>,
 }
 
 impl App {
@@ -262,9 +353,14 @@ impl App {
     }
 
     fn link_modal(&self, copy: CopyState) -> Option<ui::LinkModalView<'_>> {
-        self.link_modal
-            .as_deref()
-            .map(|link| ui::LinkModalView { link, copy })
+        self.link_modal.as_ref().map(|modal| match modal {
+            LinkModal::ReadOnly(link) => ui::LinkModalView::ReadOnly { link, copy },
+            LinkModal::JoinEditor(editor) => ui::LinkModalView::JoinEditor {
+                input: &editor.input,
+                cursor: editor.cursor,
+                error: editor.error.map(JoinEditorError::message),
+            },
+        })
     }
 
     fn error_observable(&self) -> bool {
@@ -297,6 +393,10 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return KeyResult::continue_without_action();
         }
+        if matches!(self.link_modal, Some(LinkModal::JoinEditor(_))) {
+            return self.on_join_editor_key(key.code);
+        }
+
         let mut result = KeyResult::continue_without_action();
         match key.code {
             KeyCode::Char(',') if self.link_modal.is_none() => {
@@ -305,10 +405,13 @@ impl App {
                     View::Settings => View::Controls,
                 };
             }
-            KeyCode::Esc if self.link_modal.take().is_some() => {
-                result.clipboard = Some(ClipboardAction::Cancel);
-            }
-            KeyCode::Esc => self.view = View::Controls,
+            KeyCode::Esc => match self.link_modal.take() {
+                Some(LinkModal::ReadOnly(_)) => {
+                    result.action = Some(AppAction::CancelClipboard);
+                }
+                Some(LinkModal::JoinEditor(_)) => unreachable!("join editor handles Escape"),
+                None => self.view = View::Controls,
+            },
             KeyCode::Char('v') => {
                 if self.view == View::Settings && !self.error_observable() {
                     self.mode = match self.mode {
@@ -358,8 +461,8 @@ impl App {
                     Ok(link) => {
                         direct.status = direct.port.status();
                         direct.message = None;
-                        self.link_modal = Some(link.clone());
-                        result.clipboard = Some(ClipboardAction::Copy(link));
+                        self.link_modal = Some(LinkModal::ReadOnly(link.clone()));
+                        result.action = Some(AppAction::Copy(link));
                     }
                     Err(MintError::Activation(_)) => {
                         direct.status = direct.port.status();
@@ -372,6 +475,20 @@ impl App {
                         );
                     }
                 }
+            }
+            KeyCode::Char('j') => {
+                let Some(direct) = &mut self.direct else {
+                    return result;
+                };
+                direct.status = direct.port.status();
+                if !direct.status.join_enabled() {
+                    direct.message = Some(
+                        "Joining is unavailable while securely connected. Calls support 2 people.",
+                    );
+                    return result;
+                }
+                direct.message = None;
+                self.link_modal = Some(LinkModal::JoinEditor(JoinEditor::default()));
             }
             KeyCode::Char('m') => {
                 if let Some(direct) = &mut self.direct {
@@ -389,6 +506,96 @@ impl App {
             _ => {}
         }
         result
+    }
+
+    fn on_join_editor_key(&mut self, code: KeyCode) -> KeyResult {
+        let mut result = KeyResult::continue_without_action();
+        match code {
+            KeyCode::Esc => self.link_modal = None,
+            KeyCode::Enter => {
+                let target = match self.link_modal.as_ref() {
+                    Some(LinkModal::JoinEditor(editor)) => editor
+                        .input
+                        .trim_matches(|character: char| character.is_ascii_whitespace())
+                        .to_owned(),
+                    _ => unreachable!("join editor remains open"),
+                };
+                let validation = self
+                    .direct
+                    .as_mut()
+                    .map_or(Err(SessionJoinError::InvalidCapability), |direct| {
+                        direct.port.validate_join(&target)
+                    });
+                match validation {
+                    Ok(()) => result.action = Some(AppAction::Join(target)),
+                    Err(SessionJoinError::InvalidCapability) => {
+                        self.join_editor_mut().error = Some(JoinEditorError::Invalid);
+                    }
+                    Err(SessionJoinError::SecurelyConnected) => {
+                        self.join_editor_mut().error = Some(JoinEditorError::Connected);
+                    }
+                    Err(SessionJoinError::Activation(_)) => {
+                        unreachable!("validation cannot activate a join")
+                    }
+                }
+            }
+            KeyCode::Char(character) => {
+                let mut bytes = [0; 4];
+                self.join_editor_mut()
+                    .insert(character.encode_utf8(&mut bytes));
+            }
+            KeyCode::Left => self.join_editor_mut().move_left(),
+            KeyCode::Right => self.join_editor_mut().move_right(),
+            KeyCode::Home => self.join_editor_mut().cursor = 0,
+            KeyCode::End => {
+                let editor = self.join_editor_mut();
+                editor.cursor = editor.input.len();
+            }
+            KeyCode::Backspace => self.join_editor_mut().backspace(),
+            KeyCode::Delete => self.join_editor_mut().delete(),
+            _ => {}
+        }
+        result
+    }
+
+    fn on_event(&mut self, event: Event) -> Option<KeyResult> {
+        match event {
+            Event::Key(key) => Some(self.on_key(key)),
+            Event::Paste(value) => Some(self.on_paste(&value)),
+            _ => None,
+        }
+    }
+
+    fn on_paste(&mut self, value: &str) -> KeyResult {
+        if let Some(LinkModal::JoinEditor(editor)) = &mut self.link_modal {
+            editor.insert(value);
+        }
+        KeyResult::continue_without_action()
+    }
+
+    fn join_editor_mut(&mut self) -> &mut JoinEditor {
+        match self.link_modal.as_mut() {
+            Some(LinkModal::JoinEditor(editor)) => editor,
+            _ => unreachable!("join editor remains open"),
+        }
+    }
+
+    fn activate_join(&mut self, uri: &str) {
+        let Some(direct) = &mut self.direct else {
+            self.link_modal = None;
+            return;
+        };
+        let result = direct.port.join(uri);
+        direct.status = direct.port.status();
+        direct.message = match result {
+            Ok(()) => None,
+            Err(SessionJoinError::InvalidCapability) => Some("The direct link is invalid."),
+            Err(SessionJoinError::SecurelyConnected) => {
+                Some("Joining is unavailable while securely connected. Calls support 2 people.")
+            }
+            Err(SessionJoinError::Activation(_)) => Some("Could not join the direct link."),
+        };
+        self.link_modal = None;
     }
 
     fn aec_session(&self) -> Aec {
@@ -563,9 +770,29 @@ fn heard_direction(own: Option<u8>, peer: Option<u8>) -> Option<&'static str> {
     }
 }
 
+struct BracketedPasteGuard<W: Write> {
+    writer: W,
+}
+
+impl<W: Write> BracketedPasteGuard<W> {
+    fn new(mut writer: W) -> io::Result<Self> {
+        if let Err(error) = writer.execute(EnableBracketedPaste) {
+            let _ = writer.execute(DisableBracketedPaste);
+            return Err(error);
+        }
+        Ok(Self { writer })
+    }
+}
+
+impl<W: Write> Drop for BracketedPasteGuard<W> {
+    fn drop(&mut self) {
+        let _ = self.writer.execute(DisableBracketedPaste);
+    }
+}
+
 trait ClipboardPort {
     fn copy(&mut self, link: String) -> Pin<Box<dyn Future<Output = ()> + '_>>;
-    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = Result<(), CopyFailure>> + '_>>;
 }
 
 impl ClipboardPort for Clipboard {
@@ -573,15 +800,21 @@ impl ClipboardPort for Clipboard {
         Box::pin(async move { self.copy(&link).await })
     }
 
-    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    fn cancel(&mut self) -> Pin<Box<dyn Future<Output = Result<(), CopyFailure>> + '_>> {
         Box::pin(async move { self.cancel().await })
     }
 }
 
-async fn execute_clipboard(action: ClipboardAction, clipboard: &mut impl ClipboardPort) {
+async fn execute_action(action: AppAction, app: &mut App, clipboard: &mut impl ClipboardPort) {
     match action {
-        ClipboardAction::Copy(link) => clipboard.copy(link).await,
-        ClipboardAction::Cancel => clipboard.cancel().await,
+        AppAction::Copy(link) => clipboard.copy(link).await,
+        AppAction::CancelClipboard => {
+            let _ = clipboard.cancel().await;
+        }
+        AppAction::Join(uri) => match clipboard.cancel().await {
+            Ok(()) => app.activate_join(&uri),
+            Err(_) => app.join_editor_mut().error = Some(JoinEditorError::ClipboardCleanup),
+        },
     }
 }
 
@@ -590,16 +823,19 @@ async fn finish(
     app: &mut App,
     clipboard: &mut impl ClipboardPort,
 ) -> Result<()> {
-    clipboard.cancel().await;
+    let clipboard_cleanup = clipboard.cancel().await;
     let shutdown = app
         .direct
         .take()
         .map(|direct| direct.port.shutdown())
         .unwrap_or(Ok(()));
-    match (result, shutdown) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(anyhow::anyhow!(
+    match (result, clipboard_cleanup, shutdown) {
+        (Err(error), _, _) => Err(error),
+        (Ok(()), Err(error), _) => Err(anyhow::anyhow!(
+            "Could not confirm clipboard cleanup: {error}"
+        )),
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(()), Err(error)) => Err(anyhow::anyhow!(
             "Could not shut down the direct session: {error}."
         )),
     }
@@ -627,6 +863,10 @@ pub async fn run(
     app.attach_playback(playback_handle);
     app.attach_direct(Box::new(direct));
     let mut clipboard = Clipboard::new();
+    let _bracketed_paste = match BracketedPasteGuard::new(io::stdout()) {
+        Ok(guard) => guard,
+        Err(error) => return finish(Err(error.into()), &mut app, &mut clipboard).await,
+    };
     let mut ticker = interval(FRAME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut events = EventStream::new();
@@ -663,14 +903,14 @@ pub async fn run(
                     })?;
                 }
                 Some(event) = events.next() => {
-                    if let Event::Key(key) = event? {
-                        let key_result = app.on_key(key);
-                        if let Some(action) = key_result.clipboard {
-                            execute_clipboard(action, &mut clipboard).await;
-                        }
-                        if key_result.outcome == Outcome::Quit {
-                            return Ok(());
-                        }
+                    let Some(key_result) = app.on_event(event?) else {
+                        continue;
+                    };
+                    if let Some(action) = key_result.action {
+                        execute_action(action, &mut app, &mut clipboard).await;
+                    }
+                    if key_result.outcome == Outcome::Quit {
+                        return Ok(());
                     }
                 }
             }
@@ -683,32 +923,41 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ClipboardAction, KeyResult, Outcome, View};
+    use super::{
+        App, AppAction, BracketedPasteGuard, JoinEditor, JoinEditorError, KeyResult, LinkModal,
+        Outcome, View,
+    };
     use crate::audio::batch::{BatchMeta, Feed};
     use crate::audio::playback::{
         PlaybackHandle, PlaybackState, RenderMode, Renderer, test_playback,
         test_playback_with_modes,
     };
-    use crate::clipboard::CopyState;
+    use crate::clipboard::{CopyFailure, CopyState};
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
     use crate::net::direct::{
-        DirectError, DirectSeat, DirectStatus, MintError, WorkerError, WorkerErrorCategory,
+        DirectError, DirectSeat, DirectStatus, JoinError, MintError, SessionJoinError, WorkerError,
+        WorkerErrorCategory,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io::{self, Write};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     const RATE: u32 = 48_000;
     const WINDOW: usize = fft_length(RATE);
     const WIDTH: usize = 24;
     const META_CAP: usize = 64;
+    const VALID_URI: &str =
+        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
 
     fn mic_rig_with(
         sample_cap: usize,
@@ -2403,6 +2652,9 @@ mod tests {
         mint_result: Option<Result<String, MintError>>,
         cached_link: Option<String>,
         activations: usize,
+        validations: usize,
+        join_results: VecDeque<Result<(), SessionJoinError>>,
+        join_targets: Vec<String>,
         status: DirectStatus,
         pushed: Vec<f32>,
         mute_requests: Vec<bool>,
@@ -2418,6 +2670,25 @@ mod tests {
     impl FakeDirectControl {
         fn activations(&self) -> usize {
             self.0.lock().unwrap().activations
+        }
+
+        fn validations(&self) -> usize {
+            self.0.lock().unwrap().validations
+        }
+
+        fn join_targets(&self) -> Vec<String> {
+            self.0.lock().unwrap().join_targets.clone()
+        }
+
+        fn set_status(&self, status: DirectStatus) {
+            self.0.lock().unwrap().status = status;
+        }
+
+        fn set_join_results(
+            &self,
+            results: impl IntoIterator<Item = Result<(), SessionJoinError>>,
+        ) {
+            self.0.lock().unwrap().join_results = results.into_iter().collect();
         }
 
         fn pushed(&self) -> Vec<f32> {
@@ -2458,6 +2729,37 @@ mod tests {
                 };
             }
             result
+        }
+
+        fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError> {
+            let mut state = self.0.lock().unwrap();
+            state.validations += 1;
+            state.order.lock().unwrap().push("validate");
+            if uri != VALID_URI {
+                return Err(SessionJoinError::InvalidCapability);
+            }
+            if matches!(state.status, DirectStatus::SecurelyConnected { .. }) {
+                return Err(SessionJoinError::SecurelyConnected);
+            }
+            Ok(())
+        }
+
+        fn join(&mut self, uri: &str) -> Result<(), SessionJoinError> {
+            let mut state = self.0.lock().unwrap();
+            if uri != VALID_URI {
+                return Err(SessionJoinError::InvalidCapability);
+            }
+            if matches!(state.status, DirectStatus::SecurelyConnected { .. }) {
+                return Err(SessionJoinError::SecurelyConnected);
+            }
+            state.order.lock().unwrap().push("worker join");
+            state.cached_link = None;
+            state.join_targets.push(uri.to_owned());
+            let muted = super::desired_muted(state.status);
+            state.status = DirectStatus::Idle {
+                desired_muted: muted,
+            };
+            state.join_results.pop_front().unwrap_or(Ok(()))
         }
 
         fn status(&mut self) -> DirectStatus {
@@ -2516,6 +2818,9 @@ mod tests {
             mint_result,
             cached_link: None,
             activations: 0,
+            validations: 0,
+            join_results: VecDeque::new(),
+            join_targets: Vec::new(),
             status,
             pushed: Vec::new(),
             mute_requests: Vec::new(),
@@ -2544,23 +2849,45 @@ mod tests {
         (app, control)
     }
 
+    fn open_join_editor(app: &mut App) {
+        let result = app.on_key(press(KeyCode::Char('j')));
+        assert_eq!(result, KeyResult::continue_without_action());
+        assert!(matches!(app.link_modal, Some(LinkModal::JoinEditor(_))));
+    }
+
+    fn join_editor(app: &App) -> &JoinEditor {
+        match app.link_modal.as_ref() {
+            Some(LinkModal::JoinEditor(editor)) => editor,
+            _ => panic!("join editor expected"),
+        }
+    }
+
     #[test]
-    fn clipboard_action_and_key_result_debug_redact_the_capability() {
+    fn app_action_and_key_result_debug_redact_capabilities() {
         let sentinel = "resonance://join/SENTINEL-PRIVATE-CAPABILITY";
-        let action = ClipboardAction::Copy(sentinel.to_string());
+        for (action, expected) in [
+            (
+                AppAction::Copy(sentinel.to_string()),
+                "Copy(<redacted capability>)",
+            ),
+            (
+                AppAction::Join(sentinel.to_string()),
+                "Join(<redacted capability>)",
+            ),
+        ] {
+            let action_debug = format!("{action:?}");
+            assert_eq!(action_debug, expected);
+            assert!(!action_debug.contains(sentinel));
+        }
+
         let result = KeyResult {
             outcome: Outcome::Continue,
-            clipboard: Some(ClipboardAction::Copy(sentinel.to_string())),
+            action: Some(AppAction::Join(sentinel.to_string())),
         };
-
-        let action_debug = format!("{action:?}");
-        assert_eq!(action_debug, "Copy(<redacted capability>)");
-        assert!(!action_debug.contains(sentinel));
-
         let result_debug = format!("{result:?}");
         assert_eq!(
             result_debug,
-            "KeyResult { outcome: Continue, clipboard: Some(Copy(<redacted capability>)) }"
+            "KeyResult { outcome: Continue, action: Some(Join(<redacted capability>)) }"
         );
         assert!(!result_debug.contains(sentinel));
     }
@@ -2578,14 +2905,284 @@ mod tests {
         let first = app.on_key(press(KeyCode::Char('l')));
         let repeated = app.on_key(press(KeyCode::Char('l')));
 
-        assert_eq!(
-            first.clipboard,
-            Some(ClipboardAction::Copy(link.to_string()))
-        );
-        assert_eq!(repeated.clipboard, first.clipboard);
-        assert_eq!(app.link_modal.as_deref(), Some(link));
+        assert_eq!(first.action, Some(AppAction::Copy(link.to_string())));
+        assert_eq!(repeated.action, first.action);
+        assert!(matches!(
+            app.link_modal.as_ref(),
+            Some(LinkModal::ReadOnly(modal_link)) if modal_link == link
+        ));
         assert_eq!(fake.activations(), 1);
         assert_eq!(app.direct_view().unwrap().state, ui::DirectState::Listening);
+    }
+
+    #[test]
+    fn invalid_join_submission_after_mint_preserves_role_and_stays_editable() {
+        let link = "resonance://join/full-private-test-link";
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(link.to_string())),
+        );
+        app.on_key(press(KeyCode::Char('l')));
+        app.on_key(press(KeyCode::Char('j')));
+        app.on_key(press(KeyCode::Char('x')));
+
+        let result = app.on_key(press(KeyCode::Enter));
+
+        assert_eq!(result.action, None);
+        let LinkModal::JoinEditor(editor) = app.link_modal.as_ref().unwrap() else {
+            panic!("invalid input must remain in the join editor")
+        };
+        assert_eq!(editor.input, "x");
+        assert_eq!(editor.cursor, 1);
+        assert_eq!(editor.error, Some(JoinEditorError::Invalid));
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(fake.validations(), 1);
+        assert!(fake.join_targets().is_empty());
+
+        assert_eq!(app.on_key(press(KeyCode::Esc)).action, None);
+        let repeated = app.on_key(press(KeyCode::Char('l')));
+        assert_eq!(repeated.action, Some(AppAction::Copy(link.to_owned())));
+        assert_eq!(fake.activations(), 1);
+    }
+
+    #[test]
+    fn join_editor_routes_typing_and_utf8_cursor_edits_on_char_boundaries() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste("aé日z".to_owned())).unwrap();
+
+        for code in [
+            KeyCode::Home,
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Delete,
+            KeyCode::Right,
+            KeyCode::Backspace,
+            KeyCode::Char('é'),
+        ] {
+            app.on_key(press(code));
+            assert!(
+                join_editor(&app)
+                    .input
+                    .is_char_boundary(join_editor(&app).cursor)
+            );
+        }
+
+        let editor = join_editor(&app);
+        assert_eq!(editor.input, "aéz");
+        assert_eq!(editor.cursor, "aé".len());
+        assert_eq!(editor.error, None);
+        app.on_key(press(KeyCode::End));
+        assert_eq!(join_editor(&app).cursor, "aéz".len());
+    }
+
+    #[test]
+    fn typed_overlength_rejects_the_character_atomically_and_valid_edit_clears_error() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste("a".repeat(511))).unwrap();
+        let before = join_editor(&app).input.clone();
+        let cursor = join_editor(&app).cursor;
+
+        app.on_key(press(KeyCode::Char('é')));
+
+        assert_eq!(join_editor(&app).input, before);
+        assert_eq!(join_editor(&app).cursor, cursor);
+        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+        app.on_key(press(KeyCode::Backspace));
+        assert_eq!(join_editor(&app).input.len(), 510);
+        assert_eq!(join_editor(&app).error, None);
+    }
+
+    #[test]
+    fn maximum_input_is_retained_when_the_next_insertion_is_rejected() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste("a".repeat(512))).unwrap();
+
+        app.on_key(press(KeyCode::Char('b')));
+
+        assert_eq!(join_editor(&app).input, "a".repeat(512));
+        assert_eq!(join_editor(&app).cursor, 512);
+        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+    }
+
+    #[test]
+    fn overlength_paste_is_all_or_nothing_and_a_valid_paste_clears_error() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        app.on_key(press(KeyCode::Char('é')));
+        let before = join_editor(&app).input.clone();
+        let cursor = join_editor(&app).cursor;
+
+        app.on_event(Event::Paste("x".repeat(511))).unwrap();
+
+        assert_eq!(join_editor(&app).input, before);
+        assert_eq!(join_editor(&app).cursor, cursor);
+        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+        app.on_event(Event::Paste("z".to_owned())).unwrap();
+        assert_eq!(join_editor(&app).input, "éz");
+        assert_eq!(join_editor(&app).error, None);
+    }
+
+    #[test]
+    fn paste_outside_the_join_editor_is_ignored() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+
+        let result = app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+
+        assert_eq!(result, KeyResult::continue_without_action());
+        assert!(app.link_modal.is_none());
+        assert_eq!(fake.validations(), 0);
+        assert!(fake.join_targets().is_empty());
+    }
+
+    #[test]
+    fn focused_join_editor_inserts_global_shortcuts_instead_of_invoking_them() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+
+        for character in ['q', 'l', 'j', 'm', ',', 'v', 'e', 's'] {
+            let result = app.on_key(press(KeyCode::Char(character)));
+            assert_eq!(result, KeyResult::continue_without_action());
+        }
+
+        assert_eq!(join_editor(&app).input, "qljm,ves");
+        assert_eq!(app.view, View::Controls);
+        assert_eq!(app.mode, VisualMode::Spectrum);
+        assert_eq!(fake.activations(), 0);
+        assert!(fake.mute_requests().is_empty());
+    }
+
+    #[test]
+    fn escape_from_join_editor_has_no_clipboard_role_or_validation_side_effect() {
+        let link = "resonance://join/full-private-test-link";
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(link.to_owned())),
+        );
+        app.on_key(press(KeyCode::Char('l')));
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+
+        let result = app.on_key(press(KeyCode::Esc));
+
+        assert_eq!(result, KeyResult::continue_without_action());
+        assert!(app.link_modal.is_none());
+        assert_eq!(fake.validations(), 0);
+        assert!(fake.join_targets().is_empty());
+        assert_eq!(fake.activations(), 1);
+    }
+
+    #[test]
+    fn enter_trims_only_outer_ascii_whitespace_before_returning_join_action() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(format!(" \t{VALID_URI}\r\n")))
+            .unwrap();
+
+        let result = app.on_key(press(KeyCode::Enter));
+
+        assert_eq!(result.action, Some(AppAction::Join(VALID_URI.to_owned())));
+        assert!(matches!(app.link_modal, Some(LinkModal::JoinEditor(_))));
+        assert_eq!(fake.validations(), 1);
+        assert!(
+            fake.join_targets().is_empty(),
+            "key handling must not mutate role"
+        );
+    }
+
+    #[test]
+    fn empty_and_interior_whitespace_are_invalid_and_remain_editable() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        open_join_editor(&mut app);
+        assert_eq!(app.on_key(press(KeyCode::Enter)).action, None);
+        assert_eq!(join_editor(&app).error, Some(JoinEditorError::Invalid));
+
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+        app.on_key(press(KeyCode::Home));
+        for _ in 0..18 {
+            app.on_key(press(KeyCode::Right));
+        }
+        app.on_key(press(KeyCode::Char(' ')));
+        let exact = join_editor(&app).input.clone();
+        let cursor = join_editor(&app).cursor;
+
+        assert_eq!(app.on_key(press(KeyCode::Enter)).action, None);
+        assert_eq!(join_editor(&app).input, exact);
+        assert_eq!(join_editor(&app).cursor, cursor);
+        assert_eq!(join_editor(&app).error, Some(JoinEditorError::Invalid));
+        assert_eq!(fake.validations(), 2);
+        assert!(fake.join_targets().is_empty());
+    }
+
+    #[test]
+    fn connected_j_does_not_open_validate_or_join_and_explains_the_limit() {
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::SecurelyConnected {
+                desired_muted: false,
+                peer_muted: false,
+                local_seat: DirectSeat::Zero,
+                peer_seat: DirectSeat::One,
+            },
+            None,
+        );
+
+        let result = app.on_key(press(KeyCode::Char('j')));
+
+        assert_eq!(result, KeyResult::continue_without_action());
+        assert!(app.link_modal.is_none());
+        assert_eq!(fake.validations(), 0);
+        assert!(fake.join_targets().is_empty());
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("Joining is unavailable while securely connected. Calls support 2 people.")
+        );
     }
 
     #[test]
@@ -2599,7 +3196,7 @@ mod tests {
 
         let result = app.on_key(press(KeyCode::Char('l')));
 
-        assert_eq!(result.clipboard, None);
+        assert_eq!(result.action, None);
         assert!(app.link_modal.is_none());
         let view = app.direct_view().unwrap();
         assert_eq!(view.state, ui::DirectState::Idle);
@@ -2619,7 +3216,7 @@ mod tests {
         let result = app.on_key(press(KeyCode::Esc));
 
         assert!(app.link_modal.is_none());
-        assert_eq!(result.clipboard, Some(ClipboardAction::Cancel));
+        assert_eq!(result.action, Some(AppAction::CancelClipboard));
     }
 
     #[test]
@@ -2632,14 +3229,20 @@ mod tests {
         );
         app.on_key(press(KeyCode::Char('l')));
 
-        assert_eq!(
-            app.link_modal(CopyState::Copying).unwrap().copy,
-            CopyState::Copying
-        );
-        assert_eq!(
-            app.link_modal(CopyState::Copied).unwrap().copy,
-            CopyState::Copied
-        );
+        assert!(matches!(
+            app.link_modal(CopyState::Copying),
+            Some(ui::LinkModalView::ReadOnly {
+                copy: CopyState::Copying,
+                ..
+            })
+        ));
+        assert!(matches!(
+            app.link_modal(CopyState::Copied),
+            Some(ui::LinkModalView::ReadOnly {
+                copy: CopyState::Copied,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2656,7 +3259,7 @@ mod tests {
 
         let result = app.on_key(press(KeyCode::Char('l')));
 
-        assert_eq!(result.clipboard, None);
+        assert_eq!(result.action, None);
         assert_eq!(fake.activations(), 0);
         assert_eq!(
             app.direct_view().unwrap().message,
@@ -2785,6 +3388,7 @@ mod tests {
 
     struct FakeClipboard {
         active: bool,
+        cancel_result: Result<(), CopyFailure>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -2802,12 +3406,239 @@ mod tests {
             })
         }
 
-        fn cancel(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+        fn cancel(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CopyFailure>> + '_>>
+        {
             Box::pin(async move {
                 self.order.lock().unwrap().push("clipboard cancel/reap");
                 self.active = false;
+                self.cancel_result
             })
         }
+    }
+
+    #[tokio::test]
+    async fn valid_join_validates_then_cancels_and_reaps_copy_before_worker_join() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/old-minter-authority".to_owned())),
+            order.clone(),
+        );
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        let mut clipboard = FakeClipboard {
+            active: false,
+            cancel_result: Ok(()),
+            order: order.clone(),
+        };
+        let copy = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
+        super::execute_action(copy, &mut app, &mut clipboard).await;
+        order.lock().unwrap().clear();
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+
+        let join = app.on_key(press(KeyCode::Enter)).action.unwrap();
+        assert_eq!(*order.lock().unwrap(), ["validate"]);
+        assert!(fake.join_targets().is_empty());
+        super::execute_action(join, &mut app, &mut clipboard).await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["validate", "clipboard cancel/reap", "worker join"]
+        );
+        assert_eq!(fake.join_targets(), [VALID_URI]);
+        assert!(app.link_modal.is_none());
+        assert_eq!(app.direct_view().unwrap().state, ui::DirectState::Idle);
+    }
+
+    #[tokio::test]
+    async fn failed_clipboard_reap_keeps_join_editor_and_exact_minter_authority() {
+        let old_link = "resonance://join/old-minter-authority";
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(old_link.to_owned())),
+            order.clone(),
+        );
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        app.on_key(press(KeyCode::Char('l')));
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+        let action = app.on_key(press(KeyCode::Enter)).action.unwrap();
+        let mut clipboard = FakeClipboard {
+            active: true,
+            cancel_result: Err(CopyFailure::Wait),
+            order: order.clone(),
+        };
+
+        super::execute_action(action, &mut app, &mut clipboard).await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["validate", "clipboard cancel/reap"]
+        );
+        assert!(fake.join_targets().is_empty());
+        assert!(matches!(
+            app.link_modal(CopyState::Copied),
+            Some(ui::LinkModalView::JoinEditor {
+                input: VALID_URI,
+                error: Some("Could not confirm clipboard cleanup."),
+                ..
+            })
+        ));
+        assert_eq!(app.on_key(press(KeyCode::Esc)).action, None);
+        assert_eq!(
+            app.on_key(press(KeyCode::Char('l'))).action,
+            Some(AppAction::Copy(old_link.to_owned()))
+        );
+        assert_eq!(fake.activations(), 1);
+    }
+
+    #[tokio::test]
+    async fn valid_join_activation_failure_is_destructive_dismisses_and_reports() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/old-minter-authority".to_owned())),
+            order.clone(),
+        );
+        fake.set_join_results([Err(SessionJoinError::Activation(JoinError::Busy))]);
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        app.on_key(press(KeyCode::Char('l')));
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+        let action = app.on_key(press(KeyCode::Enter)).action.unwrap();
+        let mut clipboard = FakeClipboard {
+            active: true,
+            cancel_result: Ok(()),
+            order,
+        };
+
+        super::execute_action(action, &mut app, &mut clipboard).await;
+
+        assert!(app.link_modal.is_none());
+        let view = app.direct_view().unwrap();
+        assert_eq!(view.state, ui::DirectState::Idle);
+        assert_eq!(view.message, Some("Could not join the direct link."));
+        assert_eq!(fake.join_targets(), [VALID_URI]);
+    }
+
+    struct ConnectOnCancelClipboard {
+        direct: FakeDirectControl,
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl super::ClipboardPort for ConnectOnCancelClipboard {
+        fn copy(
+            &mut self,
+            _link: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+            Box::pin(async {})
+        }
+
+        fn cancel(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CopyFailure>> + '_>>
+        {
+            Box::pin(async move {
+                self.order.lock().unwrap().push("clipboard cancel/reap");
+                self.direct.set_status(DirectStatus::SecurelyConnected {
+                    desired_muted: false,
+                    peer_muted: false,
+                    local_seat: DirectSeat::Zero,
+                    peer_seat: DirectSeat::One,
+                });
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_during_clipboard_await_preserves_minter_and_reports_disablement() {
+        let old_link = "resonance://join/old-minter-authority";
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok(old_link.to_owned())),
+            order.clone(),
+        );
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        app.on_key(press(KeyCode::Char('l')));
+        order.lock().unwrap().clear();
+        open_join_editor(&mut app);
+        app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
+        let action = app.on_key(press(KeyCode::Enter)).action.unwrap();
+        let mut clipboard = ConnectOnCancelClipboard {
+            direct: fake.clone(),
+            order: order.clone(),
+        };
+
+        super::execute_action(action, &mut app, &mut clipboard).await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["validate", "clipboard cancel/reap"]
+        );
+        assert!(fake.join_targets().is_empty());
+        assert!(app.link_modal.is_none());
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("Joining is unavailable while securely connected. Calls support 2 people.")
+        );
+
+        fake.set_status(DirectStatus::Listening {
+            desired_muted: false,
+        });
+        app.refresh_direct();
+        let repeated = app.on_key(press(KeyCode::Char('l')));
+        assert_eq!(repeated.action, Some(AppAction::Copy(old_link.to_owned())));
+        assert_eq!(fake.activations(), 1);
+    }
+
+    #[tokio::test]
+    async fn finish_reports_clipboard_cleanup_before_shutdown_and_still_shuts_down() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (direct, fake) = fake_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+            order.clone(),
+        );
+        fake.fail_shutdown(worker_error());
+        let (_mic, mut app) = mic_rig(WINDOW);
+        app.attach_direct(direct);
+        let mut clipboard = FakeClipboard {
+            active: true,
+            cancel_result: Err(CopyFailure::Wait),
+            order: order.clone(),
+        };
+
+        let error = super::finish(Ok(()), &mut app, &mut clipboard)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Could not confirm clipboard cleanup: Could not wait for clipboard copy."
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["clipboard cancel/reap", "direct shutdown"]
+        );
     }
 
     #[tokio::test]
@@ -2825,6 +3656,7 @@ mod tests {
         app.attach_direct(direct);
         let mut clipboard = FakeClipboard {
             active: false,
+            cancel_result: Ok(()),
             order: order.clone(),
         };
 
@@ -2847,11 +3679,17 @@ mod tests {
         fake.fail_shutdown(worker_error());
         let (_mic, mut app) = mic_rig(WINDOW);
         app.attach_direct(direct);
+        clipboard.cancel_result = Err(CopyFailure::Wait);
+        order.lock().unwrap().clear();
         let prior = anyhow::anyhow!("prior app error");
         let error = super::finish(Err(prior), &mut app, &mut clipboard)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "prior app error");
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["clipboard cancel/reap", "direct shutdown"]
+        );
     }
 
     #[tokio::test]
@@ -2868,13 +3706,14 @@ mod tests {
         app.attach_direct(direct);
         let mut clipboard = FakeClipboard {
             active: false,
+            cancel_result: Ok(()),
             order: order.clone(),
         };
 
-        let first = app.on_key(press(KeyCode::Char('l'))).clipboard.unwrap();
-        super::execute_clipboard(first, &mut clipboard).await;
-        let repeated = app.on_key(press(KeyCode::Char('l'))).clipboard.unwrap();
-        super::execute_clipboard(repeated, &mut clipboard).await;
+        let first = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
+        super::execute_action(first, &mut app, &mut clipboard).await;
+        let repeated = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
+        super::execute_action(repeated, &mut app, &mut clipboard).await;
         super::finish(Ok(()), &mut app, &mut clipboard)
             .await
             .unwrap();
@@ -2889,5 +3728,91 @@ mod tests {
                 "direct shutdown",
             ]
         );
+    }
+
+    #[derive(Clone)]
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn recording_writer() -> (RecordingWriter, Arc<Mutex<Vec<u8>>>) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        (RecordingWriter(bytes.clone()), bytes)
+    }
+
+    struct FailFirstFlushWriter(Arc<Mutex<(Vec<u8>, usize)>>);
+
+    impl Write for FailFirstFlushWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.1 += 1;
+            if state.1 == 1 {
+                Err(io::Error::other("enable flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn bracketed_paste_enable_failure_still_writes_disable_and_preserves_error() {
+        let state = Arc::new(Mutex::new((Vec::new(), 0)));
+        let error = match BracketedPasteGuard::new(FailFirstFlushWriter(state.clone())) {
+            Ok(_) => panic!("first flush must fail"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.to_string(), "enable flush failed");
+        assert_eq!(state.lock().unwrap().0, b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn bracketed_paste_guard_enables_before_disabling_on_normal_return() {
+        let (writer, bytes) = recording_writer();
+        {
+            let _guard = BracketedPasteGuard::new(writer).unwrap();
+            assert_eq!(*bytes.lock().unwrap(), b"\x1b[?2004h");
+        }
+
+        assert_eq!(*bytes.lock().unwrap(), b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn bracketed_paste_guard_disables_after_app_or_event_error_return() {
+        fn fail(writer: RecordingWriter) -> io::Result<()> {
+            let _guard = BracketedPasteGuard::new(writer)?;
+            Err(io::Error::other("event failed"))
+        }
+
+        let (writer, bytes) = recording_writer();
+        assert!(fail(writer).is_err());
+
+        assert_eq!(*bytes.lock().unwrap(), b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn bracketed_paste_guard_disables_during_external_panic_unwind() {
+        let (writer, bytes) = recording_writer();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = BracketedPasteGuard::new(writer).unwrap();
+            panic!("event panic");
+        }));
+
+        assert!(panic.is_err());
+        assert_eq!(*bytes.lock().unwrap(), b"\x1b[?2004h\x1b[?2004l");
     }
 }

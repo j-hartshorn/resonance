@@ -23,7 +23,7 @@ pub(crate) use runtime::{
     prepare_mint_loopback, start_idle,
 };
 #[allow(unused_imports)]
-pub(crate) use session::{DirectSeat, DirectSession, DirectStatus, MintError};
+pub(crate) use session::{DirectSeat, DirectSession, DirectStatus, MintError, SessionJoinError};
 #[allow(dead_code)]
 mod sdp;
 

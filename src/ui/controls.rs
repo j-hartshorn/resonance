@@ -23,12 +23,12 @@ impl Widget for Controls {
             Some(direct) if direct.state == DirectState::SecurelyConnected => {
                 let mute = if direct.self_muted { "unmute" } else { "mute" };
                 format!(
-                    "[l] link unavailable\nCalls support 2 people.\n[m] {mute}\n[,] settings\n[q] quit"
+                    "[l] link unavailable\n[j] join unavailable\nCalls support 2 people.\n[m] {mute}\n[,] settings\n[q] quit"
                 )
             }
             Some(direct) => {
                 let mute = if direct.self_muted { "unmute" } else { "mute" };
-                format!("[l] link\n[m] {mute}\n[,] settings\n[q] quit")
+                format!("[l] link\n[j] join\n[m] {mute}\n[,] settings\n[q] quit")
             }
             None => "[,] settings\n[q] quit".to_string(),
         };
@@ -72,29 +72,31 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_listening_expose_link_mute_settings_and_quit() {
+    fn idle_and_listening_expose_link_join_mute_settings_and_quit() {
         for state in [DirectState::Idle, DirectState::Listening] {
             let buf = render(Some(view(state, false)));
             assert_eq!(line(&buf, 1), "[l] link");
-            assert_eq!(line(&buf, 2), "[m] mute");
-            assert_eq!(line(&buf, 3), "[,] settings");
-            assert_eq!(line(&buf, 4), "[q] quit");
+            assert_eq!(line(&buf, 2), "[j] join");
+            assert_eq!(line(&buf, 3), "[m] mute");
+            assert_eq!(line(&buf, 4), "[,] settings");
+            assert_eq!(line(&buf, 5), "[q] quit");
         }
     }
 
     #[test]
     fn desired_mute_changes_the_control() {
         let buf = render(Some(view(DirectState::Idle, true)));
-        assert_eq!(line(&buf, 2), "[m] unmute");
+        assert_eq!(line(&buf, 3), "[m] unmute");
     }
 
     #[test]
-    fn connected_link_is_unavailable_with_the_two_person_limit() {
+    fn connected_link_and_join_are_unavailable_with_the_two_person_limit() {
         let buf = render(Some(view(DirectState::SecurelyConnected, false)));
         assert_eq!(line(&buf, 1), "[l] link unavailable");
-        assert_eq!(line(&buf, 2), "Calls support 2 people.");
-        assert_eq!(line(&buf, 3), "[m] mute");
-        assert_eq!(line(&buf, 4), "[,] settings");
-        assert_eq!(line(&buf, 5), "[q] quit");
+        assert_eq!(line(&buf, 2), "[j] join unavailable");
+        assert_eq!(line(&buf, 3), "Calls support 2 people.");
+        assert_eq!(line(&buf, 4), "[m] mute");
+        assert_eq!(line(&buf, 5), "[,] settings");
+        assert_eq!(line(&buf, 6), "[q] quit");
     }
 }

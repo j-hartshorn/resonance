@@ -287,6 +287,7 @@ impl fmt::Display for MintedCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectError {
     Configuration,
+    SecurelyConnected,
     Worker(WorkerError),
 }
 
@@ -294,6 +295,9 @@ impl fmt::Display for DirectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration => formatter.write_str("direct session setup failed"),
+            Self::SecurelyConnected => {
+                formatter.write_str("direct role change refused while securely connected")
+            }
             Self::Worker(error) => error.fmt(formatter),
         }
     }
@@ -304,6 +308,7 @@ impl std::error::Error for DirectError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JoinError {
     InvalidCapability,
+    SecurelyConnected,
     Busy,
     Full,
     Rejected(RejectReason),
@@ -314,6 +319,7 @@ impl fmt::Display for JoinError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidCapability => "invalid direct-link capability",
+            Self::SecurelyConnected => "direct role change refused while securely connected",
             Self::Busy => "direct-link seat is provisionally reserved",
             Self::Full => "direct-link room is full",
             Self::Rejected(_) => "direct-link offer was rejected",
@@ -402,7 +408,9 @@ impl DirectHandle {
     }
 
     pub(crate) fn activate_minter(&mut self) -> Result<MintedCapability, DirectError> {
-        self.retire_role().map_err(DirectError::Worker)?;
+        if !self.retire_role_for_switch().map_err(DirectError::Worker)? {
+            return Err(DirectError::SecurelyConnected);
+        }
         let pairs =
             bind_socket_pairs(self.worker().map_err(DirectError::Worker)?.bind_addresses())?;
         let (sockets, listeners): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
@@ -435,7 +443,12 @@ impl DirectHandle {
 
     pub(crate) fn activate_joiner(&mut self, uri: &str) -> Result<(), JoinError> {
         let capability = Capability::parse(uri).map_err(|_| JoinError::InvalidCapability)?;
-        self.retire_role().map_err(|_| JoinError::Setup)?;
+        if !self
+            .retire_role_for_switch()
+            .map_err(|_| JoinError::Setup)?
+        {
+            return Err(JoinError::SecurelyConnected);
+        }
         let sockets = bind_udp_sockets(
             self.worker()
                 .map_err(|_| JoinError::Setup)?
@@ -467,6 +480,26 @@ impl DirectHandle {
         self.capability = None;
         let worker_result = self.worker_mut()?.retire_role();
         signalling_result.and(worker_result)
+    }
+
+    fn retire_role_for_switch(&mut self) -> Result<bool, WorkerError> {
+        let retirement = match self.worker_mut()?.retire_role_unless_secure() {
+            Ok(retirement) => retirement,
+            Err(worker_error) => {
+                let signalling_result = self.stop_signalling();
+                self.capability = None;
+                return signalling_result.and(Err(worker_error));
+            }
+        };
+        match retirement {
+            ConditionalRetire::RefusedSecure => Ok(false),
+            ConditionalRetire::Attempted(worker_result) => {
+                let signalling_result = self.stop_signalling();
+                self.capability = None;
+                signalling_result.and(worker_result)?;
+                Ok(true)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -671,10 +704,24 @@ impl Handle {
 
     fn retire_role(&mut self) -> Result<(), WorkerError> {
         let result = self.request_value(Command::RetireRole);
+        self.clear_role_state();
+        result
+    }
+
+    fn retire_role_unless_secure(&mut self) -> Result<ConditionalRetire, WorkerError> {
+        let (sender, receiver) = sync_channel(1);
+        self.send(Command::RetireRoleUnlessSecure(sender))?;
+        let retirement = receive_reply(receiver)?;
+        if matches!(retirement, ConditionalRetire::Attempted(_)) {
+            self.clear_role_state();
+        }
+        Ok(retirement)
+    }
+
+    fn clear_role_state(&mut self) {
         self.local_addresses.clear();
         self.capture_finished = false;
         while self.events.try_pop().is_some() {}
-        result
     }
 
     pub(super) fn replace_attempt(&mut self) -> Result<(), WorkerError> {
@@ -902,6 +949,12 @@ struct AttemptReply<T> {
 }
 
 #[derive(Clone, Copy)]
+enum ConditionalRetire {
+    RefusedSecure,
+    Attempted(Result<(), WorkerError>),
+}
+
+#[derive(Clone, Copy)]
 struct DirectAttemptIdentity {
     lease: ReservationLease,
     attempt_id: AttemptId,
@@ -976,6 +1029,7 @@ enum Command {
         reply: SyncSender<Result<Vec<SocketAddr>, WorkerError>>,
     },
     RetireRole(SyncSender<Result<(), WorkerError>>),
+    RetireRoleUnlessSecure(SyncSender<ConditionalRetire>),
     ReplaceAttempt(SyncSender<Result<(), WorkerError>>),
     #[cfg(test)]
     Barrier(SyncSender<Result<(), WorkerError>>),
@@ -1935,6 +1989,15 @@ impl Core {
                 let _ = reply.send(result);
                 Ok(true)
             }
+            Command::RetireRoleUnlessSecure(reply) => {
+                let result = if self.state.connection() == ConnectionState::SecureReady {
+                    ConditionalRetire::RefusedSecure
+                } else {
+                    ConditionalRetire::Attempted(self.retire_role().await)
+                };
+                let _ = reply.send(result);
+                Ok(true)
+            }
             Command::Shutdown(reply) => {
                 let result = self.close().await;
                 let _ = reply.send(result);
@@ -2162,6 +2225,7 @@ impl Core {
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
             | Command::RetireRole(_)
+            | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
         }
     }
@@ -2258,6 +2322,7 @@ impl Core {
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
             | Command::RetireRole(_)
+            | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
         }
     }
@@ -2359,6 +2424,7 @@ impl Core {
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
             | Command::RetireRole(_)
+            | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
         }
     }
@@ -3490,6 +3556,79 @@ mod tests {
     }
 
     #[test]
+    fn secure_minter_refuses_join_role_switch_without_losing_pair_or_listener() {
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_loopback(minter_input).unwrap();
+        let endpoint = capability.endpoint();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        let attempt_id = minter.attempt_id();
+        minter.set_muted(true).unwrap();
+        wait_for(|| joiner.peer_muted());
+
+        assert_eq!(
+            minter.activate_joiner(&capability.uri()),
+            Err(JoinError::SecurelyConnected)
+        );
+
+        assert_eq!(minter.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.connection(), ConnectionState::SecureReady);
+        assert_eq!(minter.attempt_id(), attempt_id);
+        assert_eq!((minter.local_seat(), minter.peer_seat()), (0, 1));
+        assert!(minter.muted());
+        assert!(joiner.peer_muted());
+        assert!(minter.drain_events().contains(&WorkerEvent::SecureReady {
+            attempt_id,
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: false,
+        }));
+        drop(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100))
+                .expect("the original signalling listener must survive refusal"),
+        );
+
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn secure_joiner_refuses_mint_role_switch_without_losing_pair() {
+        let (minter_input, _) = direct_worker_input();
+        let (minter, capability) = mint_loopback(minter_input).unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let mut joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        let attempt_id = joiner.attempt_id();
+
+        assert!(matches!(
+            joiner.activate_minter(),
+            Err(DirectError::SecurelyConnected)
+        ));
+
+        assert_eq!(joiner.connection(), ConnectionState::SecureReady);
+        assert_eq!(minter.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.attempt_id(), attempt_id);
+        assert_eq!((joiner.local_seat(), joiner.peer_seat()), (1, 0));
+        assert!(joiner.drain_events().contains(&WorkerEvent::SecureReady {
+            attempt_id,
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted: false,
+        }));
+
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
     fn role_transition_clears_state_and_rejects_stale_role_commands() {
         let (input, _) = direct_worker_input();
         let mut worker = start_idle(input).unwrap();
@@ -3658,6 +3797,35 @@ mod tests {
         assert_eq!(worker.worker_error(), None);
         worker.activate_minter().unwrap();
         worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn conditional_retire_transport_failure_cleans_up_active_minter() {
+        let (input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_loopback(input).unwrap();
+        let endpoint = capability.endpoint();
+        let worker_error = error(WorkerErrorCategory::Io);
+        assert_eq!(minter.connection(), ConnectionState::Waiting);
+
+        minter.worker.as_ref().unwrap().trigger_fatal_io().unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::Failed
+                && minter.worker.as_ref().unwrap().thread_finished()
+        });
+
+        assert_eq!(
+            minter.activate_joiner(&capability.uri()),
+            Err(JoinError::Setup)
+        );
+        assert!(minter.signalling.is_none());
+        assert!(minter.capability.is_none());
+        assert!(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err(),
+            "failed role switch left the old minter listener live"
+        );
+        let started = Instant::now();
+        assert_eq!(minter.shutdown(), Err(worker_error));
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

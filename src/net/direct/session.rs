@@ -1,7 +1,9 @@
 use std::fmt;
 
+use super::capability::Capability;
 use super::runtime::{
-    ConnectionState, DirectError, DirectHandle, SessionInput, WorkerError, start_idle,
+    ConnectionState, DirectError, DirectHandle, JoinError as RuntimeJoinError, SessionInput,
+    WorkerError, start_idle,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,32 @@ impl std::error::Error for MintError {
         match self {
             Self::SecurelyConnected => None,
             Self::Activation(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionJoinError {
+    InvalidCapability,
+    SecurelyConnected,
+    Activation(RuntimeJoinError),
+}
+
+impl fmt::Display for SessionJoinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidCapability => "invalid direct-link capability",
+            Self::SecurelyConnected => "joining is unavailable while securely connected",
+            Self::Activation(_) => "direct-link join activation failed",
+        })
+    }
+}
+
+impl std::error::Error for SessionJoinError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Activation(error) => Some(error),
+            Self::InvalidCapability | Self::SecurelyConnected => None,
         }
     }
 }
@@ -63,6 +91,10 @@ impl DirectStatus {
     pub(crate) fn mint_enabled(self) -> bool {
         !matches!(self, Self::SecurelyConnected { .. })
     }
+
+    pub(crate) fn join_enabled(self) -> bool {
+        !matches!(self, Self::SecurelyConnected { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +112,7 @@ enum WorkerStatus {
 
 trait WorkerPort {
     fn activate_minter(&mut self) -> Result<String, DirectError>;
+    fn activate_joiner(&mut self, uri: &str) -> Result<(), RuntimeJoinError>;
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
     fn status(&self) -> WorkerStatus;
@@ -92,6 +125,10 @@ struct RuntimeWorker(DirectHandle);
 impl WorkerPort for RuntimeWorker {
     fn activate_minter(&mut self) -> Result<String, DirectError> {
         self.0.activate_minter().map(|minted| minted.uri())
+    }
+
+    fn activate_joiner(&mut self, uri: &str) -> Result<(), RuntimeJoinError> {
+        self.0.activate_joiner(uri)
     }
 
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
@@ -138,10 +175,10 @@ fn direct_seat(seat: u8) -> Option<DirectSeat> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApplicationRole {
     Idle,
     Minter,
+    Joiner { target: Capability },
 }
 
 pub(crate) struct DirectSession {
@@ -171,15 +208,63 @@ impl DirectSession {
         if let Some(uri) = &self.cached_uri {
             return Ok(uri.clone());
         }
-        let uri = self
+        let old_role = std::mem::replace(&mut self.role, ApplicationRole::Idle);
+        let old_cached_uri = self.cached_uri.take();
+        let activation = self
             .worker
             .as_mut()
             .expect("session worker remains owned")
-            .activate_minter()
-            .map_err(MintError::Activation)?;
-        self.cached_uri = Some(uri.clone());
-        self.role = ApplicationRole::Minter;
-        Ok(uri)
+            .activate_minter();
+        match activation {
+            Ok(uri) => {
+                self.cached_uri = Some(uri.clone());
+                self.role = ApplicationRole::Minter;
+                Ok(uri)
+            }
+            Err(DirectError::SecurelyConnected) => {
+                self.role = old_role;
+                self.cached_uri = old_cached_uri;
+                Err(MintError::SecurelyConnected)
+            }
+            Err(error) => Err(MintError::Activation(error)),
+        }
+    }
+
+    pub(crate) fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError> {
+        Capability::parse(uri).map_err(|_| SessionJoinError::InvalidCapability)?;
+        self.validate_join_status()
+    }
+
+    pub(crate) fn join(&mut self, uri: &str) -> Result<(), SessionJoinError> {
+        let target = Capability::parse(uri).map_err(|_| SessionJoinError::InvalidCapability)?;
+        self.validate_join_status()?;
+        let old_role = std::mem::replace(&mut self.role, ApplicationRole::Idle);
+        let old_cached_uri = self.cached_uri.take();
+        let activation = self
+            .worker
+            .as_mut()
+            .expect("session worker remains owned")
+            .activate_joiner(uri);
+        match activation {
+            Err(RuntimeJoinError::SecurelyConnected) => {
+                self.role = old_role;
+                self.cached_uri = old_cached_uri;
+                Err(SessionJoinError::SecurelyConnected)
+            }
+            result => {
+                self.role = ApplicationRole::Joiner { target };
+                result.map_err(SessionJoinError::Activation)
+            }
+        }
+    }
+
+    fn validate_join_status(&self) -> Result<(), SessionJoinError> {
+        let worker = self.worker.as_ref().expect("session worker remains owned");
+        if project_status(&self.role, worker.status()).join_enabled() {
+            Ok(())
+        } else {
+            Err(SessionJoinError::SecurelyConnected)
+        }
     }
 
     pub(crate) fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
@@ -199,29 +284,7 @@ impl DirectSession {
     pub(crate) fn status(&mut self) -> DirectStatus {
         let worker = self.worker.as_mut().expect("session worker remains owned");
         worker.drain_events();
-        match (self.role, worker.status()) {
-            (
-                ApplicationRole::Minter,
-                WorkerStatus::SecurelyConnected {
-                    desired_muted,
-                    peer_muted,
-                    local_seat,
-                    peer_seat,
-                },
-            ) => DirectStatus::SecurelyConnected {
-                desired_muted,
-                peer_muted,
-                local_seat,
-                peer_seat,
-            },
-            (ApplicationRole::Minter, WorkerStatus::Disconnected { desired_muted }) => {
-                DirectStatus::Listening { desired_muted }
-            }
-            (ApplicationRole::Idle, WorkerStatus::Disconnected { desired_muted })
-            | (ApplicationRole::Idle, WorkerStatus::SecurelyConnected { desired_muted, .. }) => {
-                DirectStatus::Idle { desired_muted }
-            }
-        }
+        project_status(&self.role, worker.status())
     }
 
     pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
@@ -229,6 +292,35 @@ impl DirectSession {
             .take()
             .expect("session worker remains owned")
             .shutdown()
+    }
+}
+
+fn project_status(role: &ApplicationRole, worker: WorkerStatus) -> DirectStatus {
+    match (role, worker) {
+        (
+            ApplicationRole::Minter | ApplicationRole::Joiner { .. },
+            WorkerStatus::SecurelyConnected {
+                desired_muted,
+                peer_muted,
+                local_seat,
+                peer_seat,
+            },
+        ) => DirectStatus::SecurelyConnected {
+            desired_muted,
+            peer_muted,
+            local_seat,
+            peer_seat,
+        },
+        (ApplicationRole::Minter, WorkerStatus::Disconnected { desired_muted }) => {
+            DirectStatus::Listening { desired_muted }
+        }
+        (
+            ApplicationRole::Idle | ApplicationRole::Joiner { .. },
+            WorkerStatus::Disconnected { desired_muted },
+        )
+        | (ApplicationRole::Idle, WorkerStatus::SecurelyConnected { desired_muted, .. }) => {
+            DirectStatus::Idle { desired_muted }
+        }
     }
 }
 
@@ -255,10 +347,15 @@ mod tests {
     use super::*;
 
     const FAKE_URI: &str = "resonance://join/private-test-capability";
+    const VALID_URI: &str =
+        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
 
     struct FakeState {
         activations: usize,
         activation_results: VecDeque<Result<String, DirectError>>,
+        join_activations: usize,
+        join_results: VecDeque<Result<(), RuntimeJoinError>>,
+        join_targets: Vec<String>,
         worker_status: WorkerStatus,
         drains: usize,
         pushed_samples: Vec<f32>,
@@ -274,6 +371,9 @@ mod tests {
             Self {
                 activations: 0,
                 activation_results: VecDeque::new(),
+                join_activations: 0,
+                join_results: VecDeque::new(),
+                join_targets: Vec::new(),
                 worker_status: WorkerStatus::Disconnected {
                     desired_muted: false,
                 },
@@ -294,6 +394,14 @@ mod tests {
     impl FakeControl {
         fn activations(&self) -> usize {
             self.0.lock().unwrap().activations
+        }
+
+        fn join_activations(&self) -> usize {
+            self.0.lock().unwrap().join_activations
+        }
+
+        fn join_targets(&self) -> Vec<String> {
+            self.0.lock().unwrap().join_targets.clone()
         }
 
         fn drains(&self) -> usize {
@@ -337,6 +445,13 @@ mod tests {
                 .activation_results
                 .pop_front()
                 .expect("fake activation result")
+        }
+
+        fn activate_joiner(&mut self, uri: &str) -> Result<(), RuntimeJoinError> {
+            let mut state = self.0.lock().unwrap();
+            state.join_activations += 1;
+            state.join_targets.push(uri.to_owned());
+            state.join_results.pop_front().expect("fake join result")
         }
 
         fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
@@ -388,8 +503,16 @@ mod tests {
     fn fake_session(
         activation_results: impl IntoIterator<Item = Result<String, DirectError>>,
     ) -> (DirectSession, FakeControl) {
+        fake_session_with_join(activation_results, [])
+    }
+
+    fn fake_session_with_join(
+        activation_results: impl IntoIterator<Item = Result<String, DirectError>>,
+        join_results: impl IntoIterator<Item = Result<(), RuntimeJoinError>>,
+    ) -> (DirectSession, FakeControl) {
         let state = Arc::new(Mutex::new(FakeState {
             activation_results: activation_results.into_iter().collect(),
+            join_results: join_results.into_iter().collect(),
             ..FakeState::default()
         }));
         (
@@ -408,6 +531,235 @@ mod tests {
         assert_eq!(first, FAKE_URI);
         assert_eq!(repeated, first);
         assert_eq!(fake.activations(), 1);
+    }
+
+    #[test]
+    fn invalid_join_after_mint_preserves_the_exact_cached_link_and_worker_counts() {
+        let (mut session, fake) = fake_session([Ok(FAKE_URI.to_owned())]);
+        let minted = session.mint().unwrap();
+        let drains = fake.drains();
+
+        assert_eq!(
+            session.validate_join("not a capability"),
+            Err(SessionJoinError::InvalidCapability)
+        );
+        assert_eq!(
+            session.join("not a capability"),
+            Err(SessionJoinError::InvalidCapability)
+        );
+        assert_eq!(session.mint().unwrap(), minted);
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(
+            fake.drains(),
+            drains + 1,
+            "only the repeated mint polls status"
+        );
+        assert_eq!(fake.join_activations(), 0);
+        assert_eq!(
+            session.status(),
+            DirectStatus::Listening {
+                desired_muted: false
+            }
+        );
+    }
+
+    #[test]
+    fn valid_minter_to_joiner_clears_the_cache_and_activates_once() {
+        let replacement_uri = "resonance://join/new-private-test-capability";
+        let (mut session, fake) = fake_session_with_join(
+            [Ok(FAKE_URI.to_owned()), Ok(replacement_uri.to_owned())],
+            [Ok(())],
+        );
+        session.mint().unwrap();
+        let drains = fake.drains();
+
+        session.validate_join(VALID_URI).unwrap();
+        assert_eq!(fake.drains(), drains, "validation is observation-only");
+        session.join(VALID_URI).unwrap();
+
+        assert_eq!(fake.join_activations(), 1);
+        assert_eq!(fake.join_targets(), [VALID_URI]);
+        assert_eq!(
+            session.status(),
+            DirectStatus::Idle {
+                desired_muted: false
+            }
+        );
+        assert_eq!(session.mint().unwrap(), replacement_uri);
+        assert_eq!(fake.activations(), 2, "the old minter cache was retired");
+    }
+
+    #[test]
+    fn disconnected_joiner_replacement_delegates_the_exact_second_target() {
+        let second = Capability::mint([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7002)])
+            .unwrap()
+            .to_uri();
+        let (mut session, fake) = fake_session_with_join([], [Ok(()), Ok(())]);
+
+        session.join(VALID_URI).unwrap();
+        session.join(&second).unwrap();
+
+        assert_eq!(fake.join_targets(), [VALID_URI, second.as_str()]);
+        let ApplicationRole::Joiner { target } = &session.role else {
+            panic!("replacement joiner target must remain active")
+        };
+        assert_eq!(target.to_uri(), second);
+        assert_eq!(
+            session.status(),
+            DirectStatus::Idle {
+                desired_muted: false
+            }
+        );
+    }
+
+    #[test]
+    fn connected_join_is_disabled_without_worker_activation() {
+        let (mut session, fake) = fake_session_with_join([Ok(FAKE_URI.to_owned())], []);
+        session.mint().unwrap();
+        fake.set_status(WorkerStatus::SecurelyConnected {
+            desired_muted: false,
+            peer_muted: false,
+            local_seat: DirectSeat::Zero,
+            peer_seat: DirectSeat::One,
+        });
+
+        assert_eq!(
+            session.validate_join(VALID_URI),
+            Err(SessionJoinError::SecurelyConnected)
+        );
+        assert_eq!(
+            session.join(VALID_URI),
+            Err(SessionJoinError::SecurelyConnected)
+        );
+        assert_eq!(fake.join_activations(), 0);
+        assert_eq!(session.mint().unwrap_err(), MintError::SecurelyConnected);
+    }
+
+    #[test]
+    fn secure_refusal_after_stale_join_validation_restores_exact_minter_authority() {
+        let (mut session, fake) = fake_session_with_join(
+            [Ok(FAKE_URI.to_owned())],
+            [Err(RuntimeJoinError::SecurelyConnected)],
+        );
+        let original = session.mint().unwrap();
+
+        session.validate_join(VALID_URI).unwrap();
+        assert_eq!(
+            session.join(VALID_URI),
+            Err(SessionJoinError::SecurelyConnected)
+        );
+
+        assert!(matches!(session.role, ApplicationRole::Minter));
+        assert_eq!(session.cached_uri.as_deref(), Some(original.as_str()));
+        assert_eq!(session.mint().unwrap(), original);
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(fake.join_activations(), 1);
+    }
+
+    #[test]
+    fn secure_mint_refusal_restores_the_existing_joiner_role() {
+        let (mut session, fake) =
+            fake_session_with_join([Err(DirectError::SecurelyConnected)], [Ok(())]);
+        session.join(VALID_URI).unwrap();
+
+        assert_eq!(session.mint(), Err(MintError::SecurelyConnected));
+
+        let ApplicationRole::Joiner { target } = &session.role else {
+            panic!("secure refusal must restore the joiner")
+        };
+        assert_eq!(target.to_uri(), VALID_URI);
+        assert_eq!(session.cached_uri, None);
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(fake.join_activations(), 1);
+    }
+
+    #[test]
+    fn failed_valid_join_is_destructive_but_the_joiner_role_is_reusable() {
+        let second = Capability::mint([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7003)])
+            .unwrap()
+            .to_uri();
+        let (mut session, fake) = fake_session_with_join(
+            [Ok(FAKE_URI.to_owned())],
+            [Err(RuntimeJoinError::Busy), Ok(())],
+        );
+        session.mint().unwrap();
+
+        assert_eq!(
+            session.join(VALID_URI),
+            Err(SessionJoinError::Activation(RuntimeJoinError::Busy))
+        );
+        assert_eq!(
+            session.status(),
+            DirectStatus::Idle {
+                desired_muted: false
+            }
+        );
+        let ApplicationRole::Joiner { target } = &session.role else {
+            panic!("failed accepted join must retain its target")
+        };
+        assert_eq!(target.to_uri(), VALID_URI);
+        session.join(&second).unwrap();
+
+        assert_eq!(fake.join_targets(), [VALID_URI, second.as_str()]);
+        assert_eq!(fake.activations(), 1);
+        assert_eq!(fake.join_activations(), 2);
+    }
+
+    #[test]
+    fn mint_from_a_disconnected_joiner_becomes_idle_on_activation_failure() {
+        let replacement_uri = "resonance://join/replacement-private-test-capability";
+        let (mut session, fake) = fake_session_with_join(
+            [
+                Err(DirectError::Configuration),
+                Ok(replacement_uri.to_owned()),
+            ],
+            [Ok(())],
+        );
+        session.join(VALID_URI).unwrap();
+
+        assert_eq!(
+            session.mint(),
+            Err(MintError::Activation(DirectError::Configuration))
+        );
+        assert_eq!(
+            session.status(),
+            DirectStatus::Idle {
+                desired_muted: false
+            }
+        );
+        assert_eq!(session.mint().unwrap(), replacement_uri);
+        assert_eq!(fake.activations(), 2);
+    }
+
+    #[test]
+    fn secure_joiner_projects_securely_connected_without_exposing_its_target() {
+        let (mut session, fake) = fake_session_with_join([], [Ok(())]);
+        session.join(VALID_URI).unwrap();
+        fake.set_status(WorkerStatus::SecurelyConnected {
+            desired_muted: true,
+            peer_muted: false,
+            local_seat: DirectSeat::One,
+            peer_seat: DirectSeat::Zero,
+        });
+
+        let status = session.status();
+        assert_eq!(
+            status,
+            DirectStatus::SecurelyConnected {
+                desired_muted: true,
+                peer_muted: false,
+                local_seat: DirectSeat::One,
+                peer_seat: DirectSeat::Zero,
+            }
+        );
+        for diagnostic in [
+            format!("{status:?}"),
+            format!("{session:?}"),
+            format!("{:?}", SessionJoinError::Activation(RuntimeJoinError::Busy)),
+            SessionJoinError::Activation(RuntimeJoinError::Busy).to_string(),
+        ] {
+            assert!(!diagnostic.contains(VALID_URI));
+        }
     }
 
     #[test]

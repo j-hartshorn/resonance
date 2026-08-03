@@ -196,7 +196,7 @@ impl Clipboard {
     }
 
     pub(crate) async fn copy(&mut self, link: &str) {
-        self.stop_job().await;
+        let _ = self.stop_job().await;
         if self.state.lock().unwrap().spawn_blocked {
             return;
         }
@@ -225,8 +225,8 @@ impl Clipboard {
         });
     }
 
-    pub(crate) async fn cancel(&mut self) {
-        self.stop_job().await;
+    pub(crate) async fn cancel(&mut self) -> Result<(), CopyFailure> {
+        self.stop_job().await
     }
 
     pub(crate) fn state(&self) -> CopyState {
@@ -247,11 +247,15 @@ impl Clipboard {
         }
     }
 
-    async fn stop_job(&mut self) {
+    async fn stop_job(&mut self) -> Result<(), CopyFailure> {
         let generation = self.generation;
         let completion = {
             let Some(job) = self.job.as_mut() else {
-                return;
+                return if self.state.lock().unwrap().spawn_blocked {
+                    Err(CopyFailure::Wait)
+                } else {
+                    Ok(())
+                };
             };
             if let Some(cancel) = job.cancel.take() {
                 let _ = cancel.send(());
@@ -260,8 +264,11 @@ impl Clipboard {
         };
         self.job = None;
         match completion {
-            Ok(completion) if completion.reap_confirmed => {}
-            Ok(_) | Err(_) => self.block_spawning(generation),
+            Ok(completion) if completion.reap_confirmed => Ok(()),
+            Ok(_) | Err(_) => {
+                self.block_spawning(generation);
+                Err(CopyFailure::Wait)
+            }
         }
     }
 }
@@ -546,9 +553,12 @@ mod tests {
 
         clipboard.copy("resonance://join/cancel-secret").await;
         let pid = wait_for_pid(&pid_path).await;
-        outer_timeout(OUTER_LIMIT, clipboard.cancel())
-            .await
-            .expect("cancellation must be bounded");
+        assert_eq!(
+            outer_timeout(OUTER_LIMIT, clipboard.cancel())
+                .await
+                .expect("cancellation must be bounded"),
+            Ok(())
+        );
 
         assert_eq!(clipboard.state(), CopyState::Failed(CopyFailure::Cancelled));
         assert!(!process_exists(pid), "cancelled child must be reaped");
@@ -691,6 +701,7 @@ mod tests {
         assert_eq!(clipboard.state(), CopyState::Failed(CopyFailure::Wait));
         sleep(Duration::from_millis(50)).await;
         assert_eq!(fs::read(output).unwrap(), b"unchanged");
+        assert_eq!(clipboard.cancel().await, Err(CopyFailure::Wait));
     }
 
     #[tokio::test]

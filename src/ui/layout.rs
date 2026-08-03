@@ -380,9 +380,29 @@ mod tests {
                 false,
                 false,
                 None,
-                Some(LinkModalView {
+                Some(LinkModalView::ReadOnly {
                     link: LINK,
                     copy: CopyState::Copying,
+                }),
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_join_editor_layout() {
+        insta::assert_snapshot!(
+            draw_with_modal(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                None,
+                Some(LinkModalView::JoinEditor {
+                    input: "resonance://join/invalid link",
+                    cursor: 17,
+                    error: Some("Enter a valid direct link."),
                 }),
             )
             .backend()
