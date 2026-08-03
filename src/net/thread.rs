@@ -9,17 +9,14 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::audio::brir::Brirs;
-use crate::audio::codec;
-use crate::audio::convolve::Convolver;
-use crate::audio::playback::{PlayoutProducer, ResetControl, crossfade_frames};
-use crate::audio::resample::StreamResampler;
+use crate::audio::playback::{PlayoutProducer, ResetControl};
+use crate::net::peer_audio::{DecodedAudio, InboundInput, InboundRenderer, OutboundSender};
 use crate::net::protocol::{Packet, decode, encode_audio, encode_ping};
 use crate::net::session::{Connection, Session, Transition, Verdict};
 use crate::seat::relative_azimuth;
-use crate::tuning::{
-    AUDIO_FRAME_MS, CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, MIN_RING_CAPACITY, PING_INTERVAL_MS,
-    samples_at_rate,
-};
+#[cfg(test)]
+use crate::tuning::{AUDIO_FRAME_MS, CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, samples_at_rate};
+use crate::tuning::{MIN_RING_CAPACITY, PING_INTERVAL_MS};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
 const RECV_BUF_LEN: usize = 64 * 1024;
@@ -71,7 +68,7 @@ pub(crate) enum PeerEvent {
 #[derive(Default)]
 pub(crate) struct Counters {
     pub(crate) outbound_overflows: AtomicU64,
-    pub(crate) playout_overflows: AtomicU64,
+    pub(crate) playout_overflows: Arc<AtomicU64>,
     pub(crate) malformed: AtomicU64,
     pub(crate) stale: AtomicU64,
 }
@@ -260,28 +257,16 @@ pub(crate) fn start(
 
     let ingress = Ingress {
         session: Session::default(),
-        resampler: StreamResampler::new(48_000, output_rate)
-            .expect("wire rate supports output resampling"),
-        decoder: codec::Decoder::new().expect("Opus decoder initialises"),
-        output_rate,
-        playout,
-        reset,
+        renderer: InboundRenderer::new(InboundInput {
+            output_rate,
+            brirs,
+            playout,
+            reset,
+            overflows: counters.playout_overflows.clone(),
+        }),
         counters: counters.clone(),
         events: events_prod,
         state: state.clone(),
-        decoded: Vec::new(),
-        scratch: Vec::new(),
-        accum: Vec::new(),
-        centre: Convolver::new(brirs.centre().ir()),
-        centre_l: Vec::new(),
-        centre_r: Vec::new(),
-        spatial: None,
-        spatial_l: Vec::new(),
-        spatial_r: Vec::new(),
-        fade: None,
-        fade_frames: crossfade_frames(output_rate),
-        brirs,
-        quintets: Vec::new(),
         own_epoch: epoch,
         own_port: local_addr.port(),
         peer_port: peer.port(),
@@ -352,11 +337,7 @@ fn run(
 ) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     let mut pop = vec![0.0f32; POP_CHUNK];
-    let mut accum: Vec<f32> = Vec::new();
-    let mut resampler =
-        StreamResampler::new(capture_rate, 48_000).expect("capture rate supports send resampling");
-    let mut encoder = codec::Encoder::new().expect("Opus encoder initialises");
-    let frame_len = samples_at_rate(AUDIO_FRAME_MS, 48_000);
+    let mut sender = OutboundSender::new(capture_rate);
     let ping_interval = Duration::from_millis(PING_INTERVAL_MS);
     let mut audio_seq: u64 = 0;
     let mut ping_seq: u64 = 0;
@@ -382,18 +363,18 @@ fn run(
         if send_stopped_now && !send_flushed {
             loop {
                 let popped = outbound.pop_slice(&mut pop);
-                resampler.push(&pop[..popped], &mut accum);
+                sender.push(&pop[..popped]);
                 if popped < pop.len() {
                     break;
                 }
             }
-            resampler.flush(&mut accum);
+            sender.finish();
 
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now {
-                accum.clear();
-            } else {
-                if !accum.is_empty() && (last_ping.is_none() || own_seat != last_pinged_seat) {
+                sender.reset_for_mute();
+            } else if let Some(payload) = sender.next_packet() {
+                if last_ping.is_none() || own_seat != last_pinged_seat {
                     let packet = encode_ping(epoch, ping_seq, muted_now, own_seat);
                     ping_seq += 1;
                     let _ = socket.send_to(&packet, peer);
@@ -401,21 +382,13 @@ fn run(
                     last_pinged_mute = muted_now;
                     last_pinged_seat = own_seat;
                 }
-                while accum.len() >= frame_len {
-                    let payload = encoder
-                        .encode(&accum[..frame_len])
-                        .expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
+                let packet = encode_audio(epoch, audio_seq, &payload);
+                audio_seq += 1;
+                let _ = socket.send_to(&packet, peer);
+                while let Some(payload) = sender.next_packet() {
+                    let packet = encode_audio(epoch, audio_seq, &payload);
                     audio_seq += 1;
                     let _ = socket.send_to(&packet, peer);
-                    accum.drain(..frame_len);
-                }
-                if !accum.is_empty() {
-                    accum.resize(frame_len, 0.0);
-                    let payload = encoder.encode(&accum).expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
-                    let _ = socket.send_to(&packet, peer);
-                    accum.clear();
                 }
             }
             send_flushed = true;
@@ -440,34 +413,35 @@ fn run(
 
             let muted_now = muted.load(Ordering::Relaxed);
             if muted_now && !prev_muted {
-                accum.clear();
-                resampler = StreamResampler::new(capture_rate, 48_000)
-                    .expect("capture rate supports send resampling");
+                sender.reset_for_mute();
             }
             prev_muted = muted_now;
 
             loop {
                 let popped = outbound.pop_slice(&mut pop);
-                resampler.push(&pop[..popped], &mut accum);
+                if !muted_now {
+                    sender.push(&pop[..popped]);
+                }
                 if popped < pop.len() {
                     break;
                 }
             }
-            while accum.len() >= frame_len {
+            loop {
                 // Re-read per frame: a backlog must not flush on a stale snapshot
                 // after [m] or a stop-sending signal.
                 if send_stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                if !muted.load(Ordering::Relaxed) {
-                    let payload = encoder
-                        .encode(&accum[..frame_len])
-                        .expect("a canonical frame encodes");
-                    let packet = encode_audio(epoch, audio_seq, payload);
-                    audio_seq += 1;
-                    let _ = socket.send_to(&packet, peer);
+                if muted.load(Ordering::Relaxed) {
+                    sender.reset_for_mute();
+                    break;
                 }
-                accum.drain(..frame_len);
+                let Some(payload) = sender.next_packet() else {
+                    break;
+                };
+                let packet = encode_audio(epoch, audio_seq, &payload);
+                audio_seq += 1;
+                let _ = socket.send_to(&packet, peer);
             }
         }
 
@@ -479,27 +453,10 @@ fn run(
 
 struct Ingress {
     session: Session,
-    resampler: StreamResampler,
-    decoder: codec::Decoder,
-    output_rate: u32,
-    playout: PlayoutProducer,
-    reset: ResetControl,
+    renderer: InboundRenderer,
     counters: Arc<Counters>,
     events: HeapProd<PeerEvent>,
     state: Arc<PublishedState>,
-    decoded: Vec<f32>,
-    scratch: Vec<f32>,
-    accum: Vec<f32>,
-    brirs: Brirs,
-    centre: Convolver,
-    centre_l: Vec<f32>,
-    centre_r: Vec<f32>,
-    spatial: Option<Convolver>,
-    spatial_l: Vec<f32>,
-    spatial_r: Vec<f32>,
-    fade: Option<usize>,
-    fade_frames: usize,
-    quintets: Vec<[f32; 5]>,
     own_epoch: u64,
     own_port: u16,
     peer_port: u16,
@@ -529,7 +486,7 @@ impl Ingress {
                         Verdict::Stale => {
                             self.counters.stale.fetch_add(1, Ordering::Relaxed);
                         }
-                        Verdict::Accepted => self.accept(&packet, outcome.reset),
+                        Verdict::Accepted => self.accept(&packet, outcome.reset, None),
                     }
                     self.publish(outcome.transition, outcome.mute);
                 }
@@ -543,12 +500,16 @@ impl Ingress {
                             let Packet::Audio { payload, .. } = &packet else {
                                 unreachable!()
                             };
-                            if !self.decode_audio(payload, outcome.reset) {
-                                return;
-                            }
+                            let decoded = match self.renderer.decode(payload, outcome.reset) {
+                                Ok(decoded) => decoded,
+                                Err(_) => {
+                                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                            };
                             let committed = self.session.apply(&packet, now);
                             debug_assert_eq!(committed, outcome);
-                            self.accept(&packet, committed.reset);
+                            self.accept(&packet, committed.reset, Some(decoded));
                             self.publish(committed.transition, committed.mute);
                         }
                     }
@@ -557,44 +518,7 @@ impl Ingress {
         }
     }
 
-    fn decode_audio(&mut self, payload: &[u8], reset: bool) -> bool {
-        self.decoded.clear();
-        if reset {
-            let mut decoder = codec::Decoder::new().expect("Opus decoder initialises");
-            match decoder.decode(payload) {
-                Ok(samples) => self.decoded.extend_from_slice(samples),
-                Err(_) => {
-                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-            }
-            self.decoder = decoder;
-        } else {
-            match self.decoder.decode(payload) {
-                Ok(samples) => self.decoded.extend_from_slice(samples),
-                Err(_) => {
-                    self.counters.malformed.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn accept(&mut self, packet: &Packet, reset: bool) {
-        if reset {
-            self.reset.bump();
-            if matches!(packet, Packet::Ping { .. }) {
-                self.decoder.reset().expect("Opus decoder resets");
-            }
-            self.resampler = StreamResampler::new(48_000, self.output_rate)
-                .expect("wire rate supports output resampling");
-            self.accum.clear();
-            self.centre.reset();
-            self.spatial = None;
-            self.fade = None;
-        }
-
+    fn accept(&mut self, packet: &Packet, reset: bool, decoded: Option<DecodedAudio>) {
         let epoch = match packet {
             Packet::Audio { epoch, .. } | Packet::Ping { epoch, .. } => *epoch,
         };
@@ -616,82 +540,12 @@ impl Ingress {
             }
         }
 
-        let Packet::Audio { .. } = packet else {
-            self.engage_spatial();
-            return;
-        };
-        self.scratch.clear();
-        self.resampler.push(&self.decoded, &mut self.scratch);
-        self.engage_spatial();
-        self.accum.extend_from_slice(&self.scratch);
-
-        // Keep the sub-partition tail so all lanes stay aligned.
-        let block_len = self.accum.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
-        if block_len == 0 {
-            return;
+        let direction = self.spatial_direction();
+        match decoded {
+            Some(decoded) => self.renderer.render(decoded, direction),
+            None if reset => self.renderer.reset(direction),
+            None => self.renderer.set_direction(direction),
         }
-        self.centre_l.resize(block_len, 0.0);
-        self.centre_r.resize(block_len, 0.0);
-        self.centre.process(
-            &self.accum[..block_len],
-            &mut self.centre_l,
-            &mut self.centre_r,
-        );
-
-        let spatial_engaged = self.spatial.is_some();
-        if let Some(spatial) = &mut self.spatial {
-            self.spatial_l.resize(block_len, 0.0);
-            self.spatial_r.resize(block_len, 0.0);
-            spatial.process(
-                &self.accum[..block_len],
-                &mut self.spatial_l,
-                &mut self.spatial_r,
-            );
-        }
-
-        self.quintets.clear();
-        let n = self.fade_frames;
-        for i in 0..block_len {
-            // Centred lanes carry the unit-energy IR output; the dry lane carries the 1/√2
-            // calibration. The spatial lanes copy the dry value until a seat filter engages, then
-            // crossfade to it once over the fade window.
-            let dry = self.accum[i] * DRY_LANE_SCALE;
-            let (spatial_l, spatial_r) = if spatial_engaged {
-                match self.fade {
-                    Some(pos) => {
-                        let w = (pos + 1) as f32 / n as f32;
-                        (
-                            dry * (1.0 - w) + self.spatial_l[i] * w,
-                            dry * (1.0 - w) + self.spatial_r[i] * w,
-                        )
-                    }
-                    None => (self.spatial_l[i], self.spatial_r[i]),
-                }
-            } else {
-                (dry, dry)
-            };
-            if let Some(pos) = &mut self.fade {
-                *pos += 1;
-                if *pos >= n {
-                    self.fade = None;
-                }
-            }
-            self.quintets.push([
-                dry,
-                self.centre_l[i],
-                self.centre_r[i],
-                spatial_l,
-                spatial_r,
-            ]);
-        }
-        let pushed = self.playout.push_slice(&self.quintets);
-        let dropped = self.quintets.len() - pushed;
-        if dropped > 0 {
-            self.counters
-                .playout_overflows
-                .fetch_add(dropped as u64, Ordering::Relaxed);
-        }
-        self.accum.drain(..block_len);
     }
 
     // The default seat resolves once, on the first accepted ping while unclaimed. The lower
@@ -710,19 +564,10 @@ impl Ingress {
         self.state.own_seat.store(seat, Ordering::Relaxed);
     }
 
-    // Both seats known and distinct: build the seat filter once and crossfade it in from the
-    // dry copy - the only mid-stream filter transition. Equal claims are a collision (Task 8
-    // exits); the own != peer guard keeps relative_azimuth from asserting and the lanes on the
-    // dry copy meanwhile.
-    fn engage_spatial(&mut self) {
-        if self.spatial.is_none()
-            && let Some(own) = self.own_seat
-            && let Some(peer) = self.peer_seat
-            && own != peer
-        {
-            let convolver = Convolver::new(self.brirs.seat_for(relative_azimuth(own, peer)).ir());
-            self.spatial = Some(convolver);
-            self.fade = Some(0);
+    fn spatial_direction(&self) -> Option<crate::seat::Direction> {
+        match (self.own_seat, self.peer_seat) {
+            (Some(own), Some(peer)) if own != peer => Some(relative_azimuth(own, peer)),
+            _ => None,
         }
     }
 
@@ -856,7 +701,9 @@ pub(crate) fn test_handle(outbound_capacity: usize) -> (NetworkHandle, TestHandl
 mod tests {
     use super::*;
     use crate::audio::codec::{Decoder, Encoder};
+    use crate::audio::convolve::Convolver;
     use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
+    use crate::audio::resample::StreamResampler;
     use crate::seat::{Direction, relative_azimuth};
     use crate::tuning::{PEER_TIMEOUT_MS, PLAYOUT_RING_MS};
     use ringbuf::traits::Observer;
@@ -971,30 +818,19 @@ mod tests {
             .own_seat
             .store(seat_to_u8(own_seat), Ordering::Relaxed);
         let (events, events_cons) = HeapRb::<PeerEvent>::new(EVENT_RING_CAPACITY).split();
-        let brirs = Brirs::prepare(output_rate).unwrap();
-        let ingress = Ingress {
-            session: Session::default(),
-            resampler: StreamResampler::new(48_000, output_rate).unwrap(),
-            decoder: codec::Decoder::new().unwrap(),
+        let renderer = InboundRenderer::new(InboundInput {
             output_rate,
+            brirs: Brirs::prepare(output_rate).unwrap(),
             playout,
             reset,
+            overflows: counters.playout_overflows.clone(),
+        });
+        let ingress = Ingress {
+            session: Session::default(),
+            renderer,
             counters: counters.clone(),
             events,
             state: state.clone(),
-            decoded: Vec::new(),
-            scratch: Vec::new(),
-            accum: Vec::new(),
-            centre: Convolver::new(brirs.centre().ir()),
-            centre_l: Vec::new(),
-            centre_r: Vec::new(),
-            spatial: None,
-            spatial_l: Vec::new(),
-            spatial_r: Vec::new(),
-            fade: None,
-            fade_frames: crossfade_frames(output_rate),
-            brirs,
-            quintets: Vec::new(),
             own_epoch,
             own_port,
             peer_port,
@@ -1149,17 +985,17 @@ mod tests {
         ingress.step(now, Some(&first));
         assert_eq!(drain_playout(&mut playout), scaled(&decoded[..448]));
 
-        let reset_before = ingress.reset.generation();
-        let fade_before = ingress.fade;
+        let reset_before = ingress.renderer.reset_generation();
+        let fade_before = ingress.renderer.fade_position();
         let garbage = encode_audio(200, 0, &[0b0000_0001, 0xff]);
         ingress.step(now, Some(&garbage));
 
         assert_eq!(counters.malformed.load(Ordering::Relaxed), 1);
-        assert_eq!(ingress.reset.generation(), reset_before);
+        assert_eq!(ingress.renderer.reset_generation(), reset_before);
         assert_eq!(ingress.bound_epoch, Some(100));
         assert_eq!(ingress.peer_seat, Some(2));
-        assert!(ingress.spatial.is_some());
-        assert_eq!(ingress.fade, fade_before);
+        assert!(ingress.renderer.spatial_engaged());
+        assert_eq!(ingress.renderer.fade_position(), fade_before);
 
         let (second, second_decoded) =
             sender.packet_and_decode(&mut reference, 100, 1, &tone(480, 0.05, 0.4));
@@ -1201,7 +1037,7 @@ mod tests {
         let mut old_sender = AudioSender::new();
         let old = old_sender.packet(100, 0, &tone(480, 0.05, 0.4));
         ingress.step(t0, Some(&old));
-        let before = ingress.reset.generation();
+        let before = ingress.renderer.reset_generation();
         drain_playout(&mut playout);
 
         let mut fresh_sender = AudioSender::new();
@@ -1210,7 +1046,7 @@ mod tests {
             fresh_sender.packet_and_decode(&mut virgin_decoder, 200, 0, &tone(480, 0.03, 0.3));
         ingress.step(t0, Some(&fresh));
 
-        assert_eq!(ingress.reset.generation(), before + 1);
+        assert_eq!(ingress.renderer.reset_generation(), before + 1);
         assert_eq!(
             drain_playout(&mut playout),
             scaled(&decoded[..448]),

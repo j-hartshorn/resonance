@@ -6,18 +6,26 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 anyhow = "1.0.103"
+base64 = "0.23.0"
 cpal = "0.18.1"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.32"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
 hound = "3.5.1"
+if-addrs = "0.15.0"
 opusic-c = "1.6.1"
 ratatui = "0.30.2"
 ringbuf = "0.5.0"
 rubato = "4.0.0"
 rustfft = "6.4.1"
+rustix = { version = "1.1.4", features = ["fs"] }
+sha2 = "0.11.0"
 sofar = { version = "0.3.0", default-features = false, features = ["dsp"] }
 sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274", version = "0.1.0" }
-tokio = { version = "1.52.3", features = ["rt", "macros", "time"] }
+str0m = { version = "0.21.0", default-features = false, features = ["aws-lc-rs"] }
+tokio = { version = "1.52.3", features = ["rt", "macros", "time", "net", "io-util", "sync"] }
 
 [dev-dependencies]
 insta = "1.48.0"

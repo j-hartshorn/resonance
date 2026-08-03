@@ -11,6 +11,22 @@ impl<W: io::Write> EventWriter<W> {
         Self { start, out }
     }
 
+    pub(crate) fn link_minted(&mut self, now: Instant) -> io::Result<()> {
+        writeln!(
+            self.out,
+            "{{\"event\":\"link_minted\",\"t\":{}}}",
+            self.millis(now)
+        )
+    }
+
+    pub(crate) fn seat_assigned(&mut self, now: Instant, seat: u8) -> io::Result<()> {
+        writeln!(
+            self.out,
+            "{{\"event\":\"seat_assigned\",\"t\":{},\"seat\":{seat}}}",
+            self.millis(now)
+        )
+    }
+
     pub(crate) fn peer_connected(&mut self, now: Instant) -> io::Result<()> {
         writeln!(
             self.out,
@@ -53,6 +69,11 @@ impl<W: io::Write> EventWriter<W> {
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> W {
+        self.out
     }
 
     fn millis(&self, now: Instant) -> u128 {
@@ -136,6 +157,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_link_lines_are_byte_exact_and_ordered() {
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            writer
+                .link_minted(start + Duration::from_millis(7))
+                .unwrap();
+            writer
+                .seat_assigned(start + Duration::from_millis(11), 0)
+                .unwrap();
+            writer
+                .peer_connected(start + Duration::from_millis(11))
+                .unwrap();
+        }
+        assert_eq!(
+            buf,
+            b"{\"event\":\"link_minted\",\"t\":7}\n\
+              {\"event\":\"seat_assigned\",\"t\":11,\"seat\":0}\n\
+              {\"event\":\"peer_connected\",\"t\":11}\n"
+        );
+    }
+
+    #[test]
     fn peer_connected_line_is_byte_exact() {
         let start = Instant::now();
         let mut buf = Vec::new();
@@ -207,13 +252,15 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
+            writer.link_minted(start).unwrap();
+            writer.seat_assigned(start, 1).unwrap();
             writer.peer_connected(start).unwrap();
             writer.peer_lost(start).unwrap();
             writer.peer_muted(start, true).unwrap();
             writer.stats(start, 1, 2, 3, 4, 5).unwrap();
         }
         let lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 6);
         for line in lines {
             assert_json_line(line);
         }

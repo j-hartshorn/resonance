@@ -1,0 +1,4962 @@
+use std::fmt;
+use std::fs::File;
+use std::future::poll_fn;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use futures::{StreamExt as _, stream::FuturesUnordered};
+use if_addrs::{IfAddr, Ifv4Addr};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use rustix::io::Errno;
+use str0m::net::{Protocol, Transmit};
+use tokio::io::ReadBuf;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::{Instant as TokioInstant, sleep_until};
+
+use crate::audio::brir::Brirs;
+use crate::audio::playback::{PlayoutProducer, ResetControl};
+use crate::net::peer_audio::{InboundInput, InboundRenderer};
+use crate::tuning::MIN_RING_CAPACITY;
+
+use super::Role;
+#[cfg(test)]
+use super::bootstrap::test_reservation;
+use super::bootstrap::{
+    Accepted, Admission, BootstrapServer, ConnectionLimit, JoinOutcome, Joiner as BootstrapJoiner,
+    MinterOutcome, Occupancy, RejectReason, Reservation, ReservationLease,
+};
+use super::capability::{Capability, Cleanup, FileError, MAX_URI_LEN};
+use super::engine::{DatagramErrorClass, Engine, EngineEvent};
+use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
+
+const COMMAND_SAMPLE_CHUNK: usize = 2048;
+const EVENT_RING_CAPACITY: usize = 64;
+const RECEIVE_BUFFER_LEN: usize = 64 * 1024;
+const MAX_ADDRESSES: usize = 16;
+
+type AttemptId = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ConnectionState {
+    Waiting = 0,
+    SecureReady = 1,
+    Closed = 2,
+    Failed = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WorkerErrorCategory {
+    Configuration = 1,
+    Signalling = 2,
+    Routing = 3,
+    Protocol = 4,
+    Engine = 5,
+    Io = 6,
+    Panic = 7,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerError {
+    pub(crate) category: WorkerErrorCategory,
+    pub(crate) message: &'static str,
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerEvent {
+    Waiting {
+        attempt_id: AttemptId,
+    },
+    SecureReady {
+        attempt_id: AttemptId,
+        local_seat: u8,
+        peer_seat: u8,
+        peer_muted: bool,
+    },
+    PeerMuted {
+        attempt_id: AttemptId,
+        muted: bool,
+    },
+    Closed {
+        attempt_id: AttemptId,
+    },
+    Failed {
+        attempt_id: AttemptId,
+        error: WorkerError,
+    },
+}
+
+pub(crate) struct SessionInput {
+    pub(crate) local_addresses: Vec<Ipv4Addr>,
+    pub(crate) capture_rate: u32,
+    pub(crate) output_rate: u32,
+    pub(crate) brirs: Brirs,
+    pub(crate) playout: PlayoutProducer,
+    pub(crate) reset: ResetControl,
+    pub(crate) playout_overflows: Arc<AtomicU64>,
+}
+
+impl SessionInput {
+    fn into_worker(self, role: Role) -> WorkerInput {
+        WorkerInput {
+            role,
+            local_addresses: self.local_addresses,
+            capture_rate: self.capture_rate,
+            output_rate: self.output_rate,
+            brirs: self.brirs,
+            playout: self.playout,
+            reset: self.reset,
+            playout_overflows: self.playout_overflows,
+        }
+    }
+}
+
+pub(super) struct WorkerInput {
+    pub(super) role: Role,
+    pub(super) local_addresses: Vec<Ipv4Addr>,
+    pub(super) capture_rate: u32,
+    pub(super) output_rate: u32,
+    pub(super) brirs: Brirs,
+    pub(super) playout: PlayoutProducer,
+    pub(super) reset: ResetControl,
+    pub(super) playout_overflows: Arc<AtomicU64>,
+}
+
+struct PublishedState {
+    attempt_id: AtomicU64,
+    connection: AtomicU8,
+    local_muted: AtomicBool,
+    peer_muted: AtomicBool,
+    gaps: AtomicU64,
+    error: AtomicU8,
+    local_seat: u8,
+    peer_seat: u8,
+}
+
+impl PublishedState {
+    fn new(role: Role) -> Self {
+        Self {
+            attempt_id: AtomicU64::new(0),
+            connection: AtomicU8::new(ConnectionState::Waiting as u8),
+            local_muted: AtomicBool::new(false),
+            peer_muted: AtomicBool::new(false),
+            gaps: AtomicU64::new(0),
+            error: AtomicU8::new(0),
+            local_seat: role.local_seat(),
+            peer_seat: role.expected_peer_seat(),
+        }
+    }
+
+    fn connection(&self) -> ConnectionState {
+        match self.connection.load(Ordering::Acquire) {
+            1 => ConnectionState::SecureReady,
+            2 => ConnectionState::Closed,
+            3 => ConnectionState::Failed,
+            _ => ConnectionState::Waiting,
+        }
+    }
+
+    fn attempt_id(&self) -> AttemptId {
+        self.attempt_id.load(Ordering::Acquire)
+    }
+
+    fn reset_attempt(&self, attempt_id: AttemptId) {
+        self.local_muted.store(false, Ordering::Release);
+        self.peer_muted.store(false, Ordering::Release);
+        self.gaps.store(0, Ordering::Release);
+        self.error.store(0, Ordering::Release);
+        self.attempt_id.store(attempt_id, Ordering::Release);
+        self.connection
+            .store(ConnectionState::Waiting as u8, Ordering::Release);
+    }
+
+    fn fail(&self, error: WorkerError) {
+        self.error.store(error.category as u8, Ordering::Release);
+        self.connection
+            .store(ConnectionState::Failed as u8, Ordering::Release);
+    }
+
+    fn error(&self) -> Option<WorkerError> {
+        let category = match self.error.load(Ordering::Acquire) {
+            1 => WorkerErrorCategory::Configuration,
+            2 => WorkerErrorCategory::Signalling,
+            3 => WorkerErrorCategory::Routing,
+            4 => WorkerErrorCategory::Protocol,
+            5 => WorkerErrorCategory::Engine,
+            6 => WorkerErrorCategory::Io,
+            7 => WorkerErrorCategory::Panic,
+            _ => return None,
+        };
+        Some(error(category))
+    }
+}
+
+pub(crate) struct MintedCapability {
+    capability: Capability,
+}
+
+impl MintedCapability {
+    pub(crate) fn uri(&self) -> String {
+        self.capability.to_uri()
+    }
+
+    pub(crate) fn replace_file(&self, destination: &Path) -> Result<(), FileError> {
+        self.capability.replace_file(destination)
+    }
+
+    pub(crate) fn cleanup_file(&self, destination: &Path) -> Result<Cleanup, FileError> {
+        self.capability.cleanup_file(destination)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn endpoint(&self) -> SocketAddr {
+        self.capability.endpoints()[0].into()
+    }
+}
+
+impl fmt::Debug for MintedCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MintedCapability(<redacted>)")
+    }
+}
+
+impl fmt::Display for MintedCapability {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted minted capability>")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectError {
+    Configuration,
+    Worker(WorkerError),
+}
+
+impl fmt::Display for DirectError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration => formatter.write_str("direct session setup failed"),
+            Self::Worker(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for DirectError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinError {
+    InvalidCapability,
+    Busy,
+    Full,
+    Rejected(RejectReason),
+    Setup,
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidCapability => "invalid direct-link capability",
+            Self::Busy => "direct-link seat is provisionally reserved",
+            Self::Full => "direct-link room is full",
+            Self::Rejected(_) => "direct-link offer was rejected",
+            Self::Setup => "direct-link setup failed",
+        })
+    }
+}
+
+impl std::error::Error for JoinError {}
+
+pub(crate) struct DirectHandle {
+    worker: Option<Handle>,
+    signalling: Option<SignallingThread>,
+    _capability: Capability,
+}
+
+impl DirectHandle {
+    pub(crate) fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+        self.worker_mut()?.push_samples(samples)
+    }
+
+    pub(crate) fn push_samples_lossless(&mut self, samples: &[f32]) -> Result<usize, WorkerError> {
+        self.worker_mut()?.push_samples_lossless(samples)
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) -> Result<(), WorkerError> {
+        self.worker()?.set_muted(muted)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), WorkerError> {
+        self.worker_mut()?.finish()
+    }
+
+    pub(crate) fn connection(&self) -> ConnectionState {
+        self.worker
+            .as_ref()
+            .map_or(ConnectionState::Closed, Handle::connection)
+    }
+
+    pub(crate) fn attempt_id(&self) -> AttemptId {
+        self.worker.as_ref().map_or(0, Handle::attempt_id)
+    }
+
+    pub(crate) fn local_seat(&self) -> u8 {
+        self.worker.as_ref().map_or(0, Handle::local_seat)
+    }
+
+    pub(crate) fn peer_seat(&self) -> u8 {
+        self.worker.as_ref().map_or(0, Handle::peer_seat)
+    }
+
+    pub(crate) fn muted(&self) -> bool {
+        self.worker.as_ref().is_some_and(Handle::muted)
+    }
+
+    pub(crate) fn peer_muted(&self) -> bool {
+        self.worker.as_ref().is_some_and(Handle::peer_muted)
+    }
+
+    pub(crate) fn gaps(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::gaps)
+    }
+
+    pub(crate) fn outbound_overflows(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::outbound_overflows)
+    }
+
+    pub(crate) fn playout_overflows(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::playout_overflows)
+    }
+
+    pub(crate) fn worker_error(&self) -> Option<WorkerError> {
+        self.worker.as_ref().and_then(Handle::worker_error)
+    }
+
+    pub(crate) fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        self.worker
+            .as_mut()
+            .map_or_else(Vec::new, Handle::drain_events)
+    }
+
+    pub(crate) fn stop_signalling(&mut self) -> Result<(), WorkerError> {
+        self.signalling
+            .take()
+            .map_or(Ok(()), SignallingThread::shutdown)
+    }
+
+    pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
+        self.shutdown_inner()
+    }
+
+    fn worker(&self) -> Result<&Handle, WorkerError> {
+        self.worker
+            .as_ref()
+            .ok_or_else(|| error(WorkerErrorCategory::Protocol))
+    }
+
+    fn worker_mut(&mut self) -> Result<&mut Handle, WorkerError> {
+        self.worker
+            .as_mut()
+            .ok_or_else(|| error(WorkerErrorCategory::Protocol))
+    }
+
+    fn shutdown_inner(&mut self) -> Result<(), WorkerError> {
+        let signalling_result = self.stop_signalling();
+        let worker_result = self.worker.take().map_or(Ok(()), Handle::shutdown);
+        signalling_result.and(worker_result)
+    }
+}
+
+impl Drop for DirectHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner();
+    }
+}
+
+pub(super) struct Handle {
+    capture: HeapProd<f32>,
+    commands: UnboundedSender<Command>,
+    events: HeapCons<WorkerEvent>,
+    state: Arc<PublishedState>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
+    outbound_overflows: Arc<AtomicU64>,
+    playout_overflows: Arc<AtomicU64>,
+    local_addresses: Vec<SocketAddr>,
+    capture_finished: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
+        if self.capture_finished {
+            return Err(error(WorkerErrorCategory::Protocol));
+        }
+        let pushed = self.capture.push_slice(samples);
+        let dropped = samples.len() - pushed;
+        if dropped > 0 {
+            self.outbound_overflows
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        if pushed > 0 {
+            self.send(Command::CaptureReady(pushed))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_samples_lossless(&mut self, samples: &[f32]) -> Result<usize, WorkerError> {
+        if self.capture_finished {
+            return Err(error(WorkerErrorCategory::Protocol));
+        }
+        let pushed = self.capture.push_slice(samples);
+        if pushed > 0 {
+            self.send(Command::CaptureReady(pushed))?;
+        }
+        Ok(pushed)
+    }
+
+    pub(super) fn set_muted(&self, muted: bool) -> Result<(), WorkerError> {
+        self.send(Command::SetMuted(muted))
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), WorkerError> {
+        if !self.capture_finished {
+            self.send(Command::Finish)?;
+            self.capture_finished = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn connection(&self) -> ConnectionState {
+        self.state.connection()
+    }
+
+    pub(super) fn attempt_id(&self) -> AttemptId {
+        self.state.attempt_id()
+    }
+
+    pub(super) fn local_seat(&self) -> u8 {
+        self.state.local_seat
+    }
+
+    pub(super) fn peer_seat(&self) -> u8 {
+        self.state.peer_seat
+    }
+
+    pub(super) fn muted(&self) -> bool {
+        self.state.local_muted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn peer_muted(&self) -> bool {
+        self.state.peer_muted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn gaps(&self) -> u64 {
+        self.state.gaps.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn outbound_overflows(&self) -> u64 {
+        self.outbound_overflows.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn playout_overflows(&self) -> u64 {
+        self.playout_overflows.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn worker_error(&self) -> Option<WorkerError> {
+        self.state.error()
+    }
+
+    pub(super) fn local_address(&self) -> SocketAddr {
+        self.local_addresses[0]
+    }
+
+    #[cfg(test)]
+    fn local_addresses(&self) -> &[SocketAddr] {
+        &self.local_addresses
+    }
+
+    pub(super) fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        std::iter::from_fn(|| self.events.try_pop()).collect()
+    }
+
+    fn arm_one_session(&self) -> Result<OneSessionControl, WorkerError> {
+        self.request_value(Command::ArmOneSession)?;
+        Ok(OneSessionControl(self.control()))
+    }
+
+    pub(super) fn replace_attempt(&mut self) -> Result<(), WorkerError> {
+        let receiver = self.request(Command::ReplaceAttempt)?;
+        let result = receive_reply(receiver)?;
+        if result.is_ok() {
+            self.capture_finished = false;
+        }
+        result
+    }
+
+    pub(super) fn shutdown(mut self) -> Result<(), WorkerError> {
+        self.shutdown_inner()
+    }
+
+    fn send(&self, command: Command) -> Result<(), WorkerError> {
+        self.commands.send(command).map_err(|_| {
+            self.state
+                .error()
+                .unwrap_or_else(|| error(WorkerErrorCategory::Engine))
+        })
+    }
+
+    fn request(
+        &self,
+        constructor: impl FnOnce(SyncSender<Result<(), WorkerError>>) -> Command,
+    ) -> Result<Receiver<Result<(), WorkerError>>, WorkerError> {
+        let (sender, receiver) = sync_channel(1);
+        self.send(constructor(sender))?;
+        Ok(receiver)
+    }
+
+    fn request_value<T>(
+        &self,
+        constructor: impl FnOnce(SyncSender<Result<T, WorkerError>>) -> Command,
+    ) -> Result<T, WorkerError> {
+        let (sender, receiver) = sync_channel(1);
+        self.send(constructor(sender))?;
+        receive_reply(receiver)?
+    }
+
+    fn request_attempt_value<T>(
+        &self,
+        constructor: impl FnOnce(AttemptId, SyncSender<AttemptReply<T>>) -> Command,
+    ) -> Result<T, WorkerError> {
+        let attempt_id = self.attempt_id();
+        let (sender, receiver) = sync_channel(1);
+        self.send(constructor(attempt_id, sender))?;
+        let reply = receive_reply(receiver)?;
+        if reply.attempt_id != attempt_id {
+            return Err(error(WorkerErrorCategory::Protocol));
+        }
+        reply.result
+    }
+
+    fn create_offer(&self) -> Result<String, WorkerError> {
+        self.request_attempt_value(|attempt_id, reply| Command::CreateOffer { attempt_id, reply })
+    }
+
+    fn accept_offer(&self, offer: String) -> Result<String, WorkerError> {
+        self.request_attempt_value(|attempt_id, reply| Command::AcceptOffer {
+            attempt_id,
+            offer,
+            reply,
+        })
+    }
+
+    fn accept_answer(&self, answer: String) -> Result<(), WorkerError> {
+        self.accept_answer_before(answer, None)
+    }
+
+    fn accept_answer_before(
+        &self,
+        answer: String,
+        readiness_deadline: Option<Instant>,
+    ) -> Result<(), WorkerError> {
+        self.request_attempt_value(|attempt_id, reply| Command::AcceptAnswer {
+            attempt_id,
+            answer,
+            readiness_deadline,
+            reply,
+        })
+    }
+
+    fn control(&self) -> WorkerControl {
+        WorkerControl {
+            commands: self.commands.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn barrier(&self) -> Result<(), WorkerError> {
+        self.request_value(Command::Barrier)
+    }
+
+    #[cfg(test)]
+    fn send_raw(&self, contents: Vec<u8>) -> Result<(), WorkerError> {
+        self.request_value(|reply| Command::SendRaw { contents, reply })
+    }
+
+    #[cfg(test)]
+    fn trigger_fatal_io(&self) -> Result<(), WorkerError> {
+        self.send(Command::TriggerFatalIo)
+    }
+
+    #[cfg(test)]
+    fn thread_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn shutdown_inner(&mut self) -> Result<(), WorkerError> {
+        let Some(thread) = self.thread.take() else {
+            return self.state.error().map_or(Ok(()), Err);
+        };
+        let attempt_error = self.state.error();
+        let command_result = self
+            .request(Command::Shutdown)
+            .and_then(receive_reply)
+            .and_then(|result| result);
+        let join_result = thread.join();
+        if join_result.is_err() {
+            self.state.fail(error(WorkerErrorCategory::Panic));
+        }
+        if let Some(worker_error) = attempt_error.or_else(|| self.state.error()) {
+            Err(worker_error)
+        } else if self.state.connection() == ConnectionState::Closed {
+            Ok(())
+        } else {
+            command_result
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner();
+    }
+}
+
+#[derive(Clone)]
+struct WorkerControl {
+    commands: UnboundedSender<Command>,
+}
+
+struct OneSessionControl(WorkerControl);
+
+impl WorkerControl {
+    fn fail(&self, worker_error: WorkerError) {
+        let _ = self.commands.send(Command::ExternalFailure(worker_error));
+    }
+
+    async fn accept_direct_offer(
+        &self,
+        lease: ReservationLease,
+        offer: String,
+    ) -> Result<DirectAttempt, RejectReason> {
+        let (reply, receiver) = oneshot::channel();
+        self.commands
+            .send(Command::AcceptDirectOffer {
+                lease,
+                offer,
+                reply,
+            })
+            .map_err(|_| RejectReason::LocalSetup)?;
+        receiver.await.unwrap_or(Err(RejectReason::LocalSetup))
+    }
+
+    async fn attach_reservation(&self, attempt: DirectAttemptIdentity, reservation: Reservation) {
+        let (reply, receiver) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::AttachReservation {
+                attempt,
+                reservation,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = receiver.await;
+        }
+    }
+
+    async fn retire(&self, attempt: DirectAttemptIdentity) {
+        let (reply, receiver) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::RetireLease { attempt, reply })
+            .is_ok()
+        {
+            let _ = receiver.await;
+        }
+    }
+}
+
+fn receive_reply<T>(receiver: Receiver<T>) -> Result<T, WorkerError> {
+    receiver
+        .recv()
+        .map_err(|_| error(WorkerErrorCategory::Engine))
+}
+
+#[cfg(test)]
+fn replace_attempts(left: &mut Handle, right: &mut Handle) -> Result<(), WorkerError> {
+    let left_reply = left.request(Command::ReplaceAttempt)?;
+    let right_reply = right.request(Command::ReplaceAttempt)?;
+    receive_reply(left_reply)??;
+    receive_reply(right_reply)??;
+    left.capture_finished = false;
+    right.capture_finished = false;
+    Ok(())
+}
+
+struct AttemptReply<T> {
+    attempt_id: AttemptId,
+    result: Result<T, WorkerError>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectAttemptIdentity {
+    lease: ReservationLease,
+    attempt_id: AttemptId,
+}
+
+struct DirectAttempt {
+    identity: DirectAttemptIdentity,
+    answer: String,
+}
+
+#[derive(Clone, Copy)]
+struct ReadyPayload {
+    local_seat: u8,
+    peer_seat: u8,
+    peer_muted: bool,
+}
+
+enum Command {
+    CaptureReady(usize),
+    SetMuted(bool),
+    ExternalFailure(WorkerError),
+    Finish,
+    CreateOffer {
+        attempt_id: AttemptId,
+        reply: SyncSender<AttemptReply<String>>,
+    },
+    AcceptOffer {
+        attempt_id: AttemptId,
+        offer: String,
+        reply: SyncSender<AttemptReply<String>>,
+    },
+    AcceptAnswer {
+        attempt_id: AttemptId,
+        answer: String,
+        readiness_deadline: Option<Instant>,
+        reply: SyncSender<AttemptReply<()>>,
+    },
+    AcceptDirectOffer {
+        lease: ReservationLease,
+        offer: String,
+        reply: oneshot::Sender<Result<DirectAttempt, RejectReason>>,
+    },
+    AttachReservation {
+        attempt: DirectAttemptIdentity,
+        reservation: Reservation,
+        reply: oneshot::Sender<()>,
+    },
+    RetireLease {
+        attempt: DirectAttemptIdentity,
+        reply: oneshot::Sender<()>,
+    },
+    ArmOneSession(SyncSender<Result<(), WorkerError>>),
+    ReplaceAttempt(SyncSender<Result<(), WorkerError>>),
+    #[cfg(test)]
+    Barrier(SyncSender<Result<(), WorkerError>>),
+    #[cfg(test)]
+    SendRaw {
+        contents: Vec<u8>,
+        reply: SyncSender<Result<(), WorkerError>>,
+    },
+    #[cfg(test)]
+    TriggerFatalIo,
+    Shutdown(SyncSender<Result<(), WorkerError>>),
+}
+
+#[derive(Clone, Copy)]
+enum EngineStart {
+    Eager,
+    Dormant,
+}
+
+pub(super) fn start(input: WorkerInput) -> Result<Handle, WorkerError> {
+    let sockets = bind_udp_sockets(&input.local_addresses)?;
+    start_inner(input, sockets, EngineStart::Eager, None)
+}
+
+fn start_dormant_minter(
+    input: WorkerInput,
+    sockets: Vec<StdUdpSocket>,
+) -> Result<Handle, WorkerError> {
+    if input.role != Role::Minter {
+        return Err(error(WorkerErrorCategory::Configuration));
+    }
+    start_inner(input, sockets, EngineStart::Dormant, None)
+}
+
+#[cfg(test)]
+fn start_dormant_traced(input: WorkerInput, trace: Trace) -> Result<Handle, WorkerError> {
+    let sockets = bind_udp_sockets(&input.local_addresses)?;
+    start_inner(input, sockets, EngineStart::Dormant, Some(trace))
+}
+
+fn start_inner(
+    input: WorkerInput,
+    sockets: Vec<StdUdpSocket>,
+    engine_start: EngineStart,
+    #[cfg(test)] trace: Option<Trace>,
+    #[cfg(not(test))] _trace: Option<()>,
+) -> Result<Handle, WorkerError> {
+    if sockets.is_empty() || sockets.len() > MAX_ADDRESSES {
+        return Err(error(WorkerErrorCategory::Configuration));
+    }
+    let role = input.role;
+    let playout_overflows = input.playout_overflows.clone();
+    let state = Arc::new(PublishedState::new(role));
+    let one_session_occupancy = Arc::new(Mutex::new(None));
+    let outbound_overflows = Arc::new(AtomicU64::new(0));
+    let (capture_producer, capture_consumer) = HeapRb::<f32>::new(MIN_RING_CAPACITY).split();
+    let (event_producer, event_consumer) = HeapRb::<WorkerEvent>::new(EVENT_RING_CAPACITY).split();
+    let (command_sender, command_receiver) = unbounded_channel();
+    let (startup_sender, startup_receiver) = sync_channel(1);
+    let panic_state = state.clone();
+    let thread_state = state.clone();
+    let thread_one_session_occupancy = one_session_occupancy.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("resonance-direct".to_owned())
+        .spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                run_thread(
+                    input,
+                    sockets,
+                    engine_start,
+                    capture_consumer,
+                    command_receiver,
+                    event_producer,
+                    thread_state,
+                    thread_one_session_occupancy,
+                    startup_sender,
+                    #[cfg(test)]
+                    trace,
+                )
+            }));
+            if result.is_err() {
+                panic_state.fail(error(WorkerErrorCategory::Panic));
+            }
+        })
+        .map_err(|_| error(WorkerErrorCategory::Configuration))?;
+
+    let local_addresses = match startup_receiver.recv() {
+        Ok(Ok(addresses)) => addresses,
+        Ok(Err(startup_error)) => {
+            let _ = thread.join();
+            return Err(startup_error);
+        }
+        Err(_) => {
+            let _ = thread.join();
+            return Err(state
+                .error()
+                .unwrap_or_else(|| error(WorkerErrorCategory::Panic)));
+        }
+    };
+
+    Ok(Handle {
+        capture: capture_producer,
+        commands: command_sender,
+        events: event_consumer,
+        state,
+        one_session_occupancy,
+        outbound_overflows,
+        playout_overflows,
+        local_addresses,
+        capture_finished: false,
+        thread: Some(thread),
+    })
+}
+
+pub(crate) struct PreparedMinter {
+    worker: Handle,
+    listeners: Vec<StdTcpListener>,
+    capability: Capability,
+}
+
+impl PreparedMinter {
+    pub(crate) fn activate(self) -> Result<DirectHandle, DirectError> {
+        let Self {
+            worker,
+            listeners,
+            capability,
+        } = self;
+        let signalling = SignallingThread::spawn(listeners, capability.clone(), worker.control());
+        Self::finish_activation(worker, capability, signalling)
+    }
+
+    pub(crate) fn activate_one_session(self) -> Result<DirectHandle, DirectError> {
+        let control = self.worker.arm_one_session().map_err(DirectError::Worker)?;
+        let Self {
+            worker,
+            listeners,
+            capability,
+        } = self;
+        let signalling =
+            SignallingThread::spawn_one_session(listeners, capability.clone(), control);
+        Self::finish_activation(worker, capability, signalling)
+    }
+
+    fn finish_activation(
+        worker: Handle,
+        capability: Capability,
+        signalling: Result<SignallingThread, DirectError>,
+    ) -> Result<DirectHandle, DirectError> {
+        match signalling {
+            Ok(signalling) => Ok(DirectHandle {
+                worker: Some(worker),
+                signalling: Some(signalling),
+                _capability: capability,
+            }),
+            Err(error) => {
+                let _ = worker.shutdown();
+                Err(error)
+            }
+        }
+    }
+}
+
+pub(crate) fn discover_ipv4_addresses() -> Result<Vec<Ipv4Addr>, DirectError> {
+    let interfaces = if_addrs::get_if_addrs().map_err(|_| DirectError::Configuration)?;
+    let mut addresses = interfaces
+        .into_iter()
+        .filter(|interface| interface.is_loopback() || interface.is_oper_up())
+        .filter_map(|interface| match interface.addr {
+            IfAddr::V4(address) if usable_interface_ipv4(&address) => Some(address.ip),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses.truncate(MAX_ADDRESSES);
+    if addresses.is_empty() {
+        Err(DirectError::Configuration)
+    } else {
+        Ok(addresses)
+    }
+}
+
+pub(crate) fn prepare_mint(
+    input: SessionInput,
+) -> Result<(PreparedMinter, MintedCapability), DirectError> {
+    let worker_input = input.into_worker(Role::Minter);
+    let pairs = bind_socket_pairs(&worker_input.local_addresses)?;
+    let (sockets, listeners): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let endpoints = listeners
+        .iter()
+        .map(StdTcpListener::local_addr)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| DirectError::Configuration)?
+        .into_iter()
+        .map(|address| match address {
+            SocketAddr::V4(address) => Ok(address),
+            SocketAddr::V6(_) => Err(DirectError::Configuration),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let worker = start_dormant_minter(worker_input, sockets).map_err(DirectError::Worker)?;
+    let capability = match Capability::mint(endpoints) {
+        Ok(capability) => capability,
+        Err(_) => {
+            let _ = worker.shutdown();
+            return Err(DirectError::Configuration);
+        }
+    };
+    let minted = MintedCapability {
+        capability: capability.clone(),
+    };
+    Ok((
+        PreparedMinter {
+            worker,
+            listeners,
+            capability,
+        },
+        minted,
+    ))
+}
+
+pub(crate) fn prepare_mint_loopback(
+    input: SessionInput,
+) -> Result<(PreparedMinter, MintedCapability), DirectError> {
+    prepare_mint(input)
+}
+
+pub(crate) fn mint_loopback(
+    input: SessionInput,
+) -> Result<(DirectHandle, MintedCapability), DirectError> {
+    let (prepared, minted) = prepare_mint(input)?;
+    Ok((prepared.activate()?, minted))
+}
+
+pub(crate) fn join_file(input: SessionInput, path: &Path) -> Result<DirectHandle, JoinError> {
+    let mut bytes = Vec::with_capacity(MAX_URI_LEN + 1);
+    File::open(path)
+        .and_then(|file| file.take((MAX_URI_LEN + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| JoinError::InvalidCapability)?;
+    if bytes.len() > MAX_URI_LEN {
+        return Err(JoinError::InvalidCapability);
+    }
+    let uri = std::str::from_utf8(&bytes).map_err(|_| JoinError::InvalidCapability)?;
+    join(input, uri)
+}
+
+pub(crate) fn join_loopback_file(
+    input: SessionInput,
+    path: &Path,
+) -> Result<DirectHandle, JoinError> {
+    join_file(input, path)
+}
+
+pub(crate) fn join(input: SessionInput, uri: &str) -> Result<DirectHandle, JoinError> {
+    let capability = Capability::parse(uri).map_err(|_| JoinError::InvalidCapability)?;
+    let worker = start(input.into_worker(Role::Joiner)).map_err(|_| JoinError::Setup)?;
+    bootstrap_and_apply_answer(&worker, capability.clone())?;
+    Ok(DirectHandle {
+        worker: Some(worker),
+        signalling: None,
+        _capability: capability,
+    })
+}
+
+pub(crate) fn join_loopback(input: SessionInput, uri: &str) -> Result<DirectHandle, JoinError> {
+    join(input, uri)
+}
+
+fn bootstrap_and_apply_answer(worker: &Handle, capability: Capability) -> Result<(), JoinError> {
+    bootstrap_and_apply_answer_with(worker, BootstrapJoiner::new(capability))
+}
+
+fn bootstrap_and_apply_answer_with(
+    worker: &Handle,
+    bootstrap: BootstrapJoiner,
+) -> Result<(), JoinError> {
+    let offer = worker.create_offer().map_err(|_| JoinError::Setup)?;
+    let join = std::thread::Builder::new()
+        .name("resonance-direct-join".to_owned())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .map_err(|_| JoinError::Setup)?
+                .block_on(bootstrap.offer(offer))
+                .map_err(|_| JoinError::Setup)
+        })
+        .map_err(|_| JoinError::Setup)?;
+    let outcome = join.join().map_err(|_| JoinError::Setup)??;
+    let answer = match outcome {
+        JoinOutcome::Answer(answer) => answer,
+        JoinOutcome::Busy => return Err(JoinError::Busy),
+        JoinOutcome::Full => return Err(JoinError::Full),
+        JoinOutcome::Rejected(reason) => return Err(JoinError::Rejected(reason)),
+    };
+    let (answer, readiness_deadline) = answer.into_parts();
+    ValidatedAnswer::parse(&answer).map_err(|error| JoinError::Rejected(reject_sdp(error)))?;
+    worker
+        .accept_answer_before(answer, Some(readiness_deadline))
+        .map_err(|_| JoinError::Setup)
+}
+
+struct SignallingThread {
+    cancel: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<Result<(), WorkerError>>>,
+    #[cfg(test)]
+    failures: UnboundedSender<SignallingTestFailure>,
+}
+
+#[derive(Clone, Copy)]
+enum SignallingTestFailure {
+    Accept,
+    TaskPanic,
+    ThreadPanic,
+}
+
+impl SignallingThread {
+    fn spawn(
+        listeners: Vec<StdTcpListener>,
+        capability: Capability,
+        control: WorkerControl,
+    ) -> Result<Self, DirectError> {
+        Self::spawn_inner(listeners, capability, control)
+    }
+
+    fn spawn_one_session(
+        listeners: Vec<StdTcpListener>,
+        capability: Capability,
+        control: OneSessionControl,
+    ) -> Result<Self, DirectError> {
+        Self::spawn_inner(listeners, capability, control.0)
+    }
+
+    fn spawn_inner(
+        listeners: Vec<StdTcpListener>,
+        capability: Capability,
+        control: WorkerControl,
+    ) -> Result<Self, DirectError> {
+        let (cancel, cancelled) = oneshot::channel();
+        let (startup, started) = sync_channel(1);
+        let (failures, failure_receiver) = unbounded_channel();
+        #[cfg(not(test))]
+        let _ = failures;
+        let panic_control = control.clone();
+        let thread = std::thread::Builder::new()
+            .name("resonance-direct-signalling".to_owned())
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_io()
+                        .enable_time()
+                        .build()
+                    else {
+                        let _ = startup.send(Err(DirectError::Configuration));
+                        return Ok(());
+                    };
+                    runtime.block_on(async move {
+                        let listeners = listeners
+                            .into_iter()
+                            .map(TcpListener::from_std)
+                            .collect::<Result<Vec<_>, _>>();
+                        let Ok(listeners) = listeners else {
+                            let _ = startup.send(Err(DirectError::Configuration));
+                            return Ok(());
+                        };
+                        if listeners.is_empty() || startup.send(Ok(())).is_err() {
+                            return Ok(());
+                        }
+                        let result = run_signalling(
+                            listeners,
+                            capability,
+                            control.clone(),
+                            cancelled,
+                            failure_receiver,
+                        )
+                        .await;
+                        if let Err(worker_error) = result {
+                            control.fail(worker_error);
+                        }
+                        result
+                    })
+                }));
+                match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let worker_error = error(WorkerErrorCategory::Panic);
+                        panic_control.fail(worker_error);
+                        Err(worker_error)
+                    }
+                }
+            })
+            .map_err(|_| DirectError::Configuration)?;
+        match started.recv() {
+            Ok(Ok(())) => Ok(Self {
+                cancel: Some(cancel),
+                thread: Some(thread),
+                #[cfg(test)]
+                failures,
+            }),
+            _ => {
+                let _ = thread.join();
+                Err(DirectError::Configuration)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn inject(&self, failure: SignallingTestFailure) {
+        self.failures.send(failure).unwrap();
+    }
+
+    fn shutdown(mut self) -> Result<(), WorkerError> {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.thread.take().map_or(Ok(()), |thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err(error(WorkerErrorCategory::Panic)))
+        })
+    }
+}
+
+async fn run_signalling(
+    listeners: Vec<TcpListener>,
+    capability: Capability,
+    control: WorkerControl,
+    mut cancelled: oneshot::Receiver<()>,
+    mut failures: UnboundedReceiver<SignallingTestFailure>,
+) -> Result<(), WorkerError> {
+    let admission = Admission::new();
+    let connection_limit = ConnectionLimit::new();
+    let servers = listeners
+        .into_iter()
+        .map(|listener| {
+            Arc::new(BootstrapServer::with_connection_limit(
+                listener,
+                capability.clone(),
+                admission.clone(),
+                connection_limit.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            _ = &mut cancelled => break Ok(()),
+            accepted = accept_any(&servers) => match accepted {
+                Ok(Accepted::Connection(connection)) => {
+                    let control = control.clone();
+                    tasks.spawn(async move { run_minter_connection(connection, control).await });
+                }
+                Ok(Accepted::Capacity) => {}
+                Err(_) => break Err(error(WorkerErrorCategory::Signalling)),
+            },
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if result.is_err_and(|join_error| join_error.is_panic()) {
+                    break Err(error(WorkerErrorCategory::Panic));
+                }
+            },
+            Some(failure) = failures.recv() => match failure {
+                SignallingTestFailure::Accept => {
+                    break Err(error(WorkerErrorCategory::Signalling));
+                }
+                SignallingTestFailure::TaskPanic => {
+                    tasks.spawn(async { panic!("injected signalling task panic") });
+                }
+                SignallingTestFailure::ThreadPanic => {
+                    panic!("injected signalling thread panic");
+                }
+            },
+        }
+    };
+    tasks.abort_all();
+    let mut task_panicked = false;
+    while let Some(result) = tasks.join_next().await {
+        task_panicked |= result.is_err_and(|join_error| join_error.is_panic());
+    }
+    if task_panicked {
+        Err(error(WorkerErrorCategory::Panic))
+    } else {
+        result
+    }
+}
+
+async fn accept_any(servers: &[Arc<BootstrapServer>]) -> Result<Accepted, super::bootstrap::Error> {
+    let mut accepts = FuturesUnordered::new();
+    for server in servers {
+        accepts.push(server.accept());
+    }
+    accepts
+        .next()
+        .await
+        .expect("signalling has at least one listener")
+}
+
+async fn run_minter_connection(
+    connection: super::bootstrap::AcceptedConnection,
+    control: WorkerControl,
+) {
+    let attempt = Arc::new(Mutex::new(None));
+    let captured = attempt.clone();
+    let handler_control = control.clone();
+    let outcome = connection
+        .handle(|offer, lease| async move {
+            let direct = handler_control.accept_direct_offer(lease, offer).await?;
+            *captured.lock().unwrap_or_else(|error| error.into_inner()) = Some(direct.identity);
+            Ok(direct.answer)
+        })
+        .await;
+    let attempt = attempt
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    match (outcome, attempt) {
+        (Ok(MinterOutcome::Answered(reservation)), Some(attempt)) => {
+            control.attach_reservation(attempt, reservation).await;
+        }
+        (_, Some(attempt)) => control.retire(attempt).await,
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_thread(
+    input: WorkerInput,
+    sockets: Vec<StdUdpSocket>,
+    engine_start: EngineStart,
+    capture: HeapCons<f32>,
+    commands: UnboundedReceiver<Command>,
+    events: HeapProd<WorkerEvent>,
+    state: Arc<PublishedState>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
+    startup: SyncSender<Result<Vec<SocketAddr>, WorkerError>>,
+    #[cfg(test)] trace: Option<Trace>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let startup_error = error(WorkerErrorCategory::Configuration);
+            state.fail(startup_error);
+            let _ = startup.send(Err(startup_error));
+            return;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut core = match Core::new(
+            input,
+            sockets,
+            engine_start,
+            capture,
+            commands,
+            events,
+            state.clone(),
+            one_session_occupancy,
+            #[cfg(test)]
+            trace,
+        )
+        .await
+        {
+            Ok(core) => core,
+            Err(startup_error) => {
+                state.fail(startup_error);
+                let _ = startup.send(Err(startup_error));
+                return;
+            }
+        };
+        if startup.send(Ok(core.local_addresses.clone())).is_err() {
+            let _ = core.close().await;
+            return;
+        }
+        if let Err(worker_error) = core.run().await {
+            core.publish_failure(worker_error);
+            let _ = core.close().await;
+        }
+    });
+}
+
+struct Core {
+    sockets: Vec<UdpSocket>,
+    local_addresses: Vec<SocketAddr>,
+    remote_candidates: Vec<SocketAddr>,
+    attempt_id: AttemptId,
+    role: Role,
+    capture_rate: u32,
+    capture: HeapCons<f32>,
+    commands: UnboundedReceiver<Command>,
+    events: HeapProd<WorkerEvent>,
+    state: Arc<PublishedState>,
+    engine: Option<Box<Engine>>,
+    inbound: Option<InboundRenderer>,
+    lease: Option<ReservationLease>,
+    readiness_deadline: Option<Instant>,
+    reservation: Option<Reservation>,
+    occupancy: Option<Occupancy>,
+    one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
+    pending_ready: Option<ReadyPayload>,
+    relisten: bool,
+    one_session: bool,
+    closing: bool,
+    #[cfg(test)]
+    trace: Option<Trace>,
+}
+
+impl Core {
+    #[allow(clippy::too_many_arguments)]
+    async fn new(
+        input: WorkerInput,
+        sockets: Vec<StdUdpSocket>,
+        engine_start: EngineStart,
+        capture: HeapCons<f32>,
+        commands: UnboundedReceiver<Command>,
+        events: HeapProd<WorkerEvent>,
+        state: Arc<PublishedState>,
+        one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
+        #[cfg(test)] trace: Option<Trace>,
+    ) -> Result<Self, WorkerError> {
+        let sockets = sockets
+            .into_iter()
+            .map(UdpSocket::from_std)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| error(WorkerErrorCategory::Configuration))?;
+        let local_addresses = sockets
+            .iter()
+            .map(UdpSocket::local_addr)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| error(WorkerErrorCategory::Configuration))?;
+        let inbound = InboundRenderer::new(InboundInput {
+            output_rate: input.output_rate,
+            brirs: input.brirs,
+            playout: input.playout,
+            reset: input.reset,
+            overflows: input.playout_overflows,
+        });
+        let (engine, inbound) = match engine_start {
+            EngineStart::Eager => (
+                Some(Box::new(
+                    Engine::new(Instant::now(), input.role, input.capture_rate, inbound)
+                        .map_err(|_| error(WorkerErrorCategory::Engine))?,
+                )),
+                None,
+            ),
+            EngineStart::Dormant => (None, Some(inbound)),
+        };
+        let mut core = Self {
+            sockets,
+            local_addresses,
+            remote_candidates: Vec::new(),
+            attempt_id: 0,
+            role: input.role,
+            capture_rate: input.capture_rate,
+            capture,
+            commands,
+            events,
+            state,
+            engine,
+            inbound,
+            lease: None,
+            readiness_deadline: None,
+            reservation: None,
+            occupancy: None,
+            one_session_occupancy,
+            pending_ready: None,
+            relisten: matches!(engine_start, EngineStart::Dormant),
+            one_session: false,
+            closing: false,
+            #[cfg(test)]
+            trace,
+        };
+        if matches!(engine_start, EngineStart::Eager) {
+            core.add_local_candidates().await?;
+        }
+        Ok(core)
+    }
+
+    async fn run(&mut self) -> Result<(), WorkerError> {
+        let mut receive_buffer = vec![0; RECEIVE_BUFFER_LEN];
+        let mut receive_cursor = 0;
+        loop {
+            if self.reservation_expired() {
+                self.retire_to_dormant().await?;
+                continue;
+            }
+            if self.readiness_expired() {
+                self.expire_readiness().await?;
+                continue;
+            }
+            let wake = if matches!(
+                self.state.connection(),
+                ConnectionState::Closed | ConnectionState::Failed
+            ) || self.engine.is_none()
+            {
+                tokio::select! {
+                    command = self.commands.recv() => Wake::Command(command),
+                    received = receive_from_any(
+                        &self.sockets,
+                        &mut receive_buffer,
+                        &mut receive_cursor,
+                    ) => Wake::Datagram(received),
+                }
+            } else {
+                let engine_deadline = self.engine_ref()?.next_timeout();
+                let deadline = self.lease.map_or(engine_deadline, |lease| {
+                    engine_deadline.min(lease.deadline())
+                });
+                let deadline = self
+                    .readiness_deadline
+                    .map_or(deadline, |readiness| deadline.min(readiness));
+                if deadline <= Instant::now() {
+                    let timeout_result = if self.reservation_expired() {
+                        self.retire_to_dormant().await.map(|()| true)
+                    } else if self.readiness_expired() {
+                        self.expire_readiness().await.map(|()| true)
+                    } else {
+                        self.handle_timeout().await
+                    };
+                    if !self.apply_attempt_result(timeout_result)? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    command = self.commands.recv() => Wake::Command(command),
+                    received = receive_from_any(
+                        &self.sockets,
+                        &mut receive_buffer,
+                        &mut receive_cursor,
+                    ) => Wake::Datagram(received),
+                    _ = sleep_until(TokioInstant::from_std(deadline)) => Wake::Timeout,
+                }
+            };
+
+            let result = match wake {
+                Wake::Command(Some(command)) => self.handle_command(command).await,
+                Wake::Command(None) => {
+                    self.close().await?;
+                    return Ok(());
+                }
+                Wake::Datagram((socket_index, Ok((len, source)))) => {
+                    if matches!(
+                        self.state.connection(),
+                        ConnectionState::Closed | ConnectionState::Failed
+                    ) || self.engine.is_none()
+                    {
+                        Ok(true)
+                    } else {
+                        let destination = self.local_addresses[socket_index];
+                        self.handle_datagram(source, destination, &receive_buffer[..len])
+                            .await
+                    }
+                }
+                Wake::Datagram((_, Err(io_error))) if is_candidate_route_error(&io_error) => {
+                    Ok(true)
+                }
+                Wake::Datagram((_, Err(_))) => return Err(error(WorkerErrorCategory::Io)),
+                Wake::Timeout => {
+                    if self.reservation_expired() {
+                        self.retire_to_dormant().await.map(|()| true)
+                    } else if self.readiness_expired() {
+                        self.expire_readiness().await.map(|()| true)
+                    } else {
+                        self.handle_timeout().await
+                    }
+                }
+            };
+            if !self.apply_attempt_result(result)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn reservation_expired(&self) -> bool {
+        self.lease
+            .is_some_and(|lease| lease.deadline() <= Instant::now())
+    }
+
+    fn readiness_expired(&self) -> bool {
+        self.readiness_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+    }
+
+    async fn expire_readiness(&mut self) -> Result<(), WorkerError> {
+        if self.role == Role::Minter {
+            self.retire_to_dormant().await
+        } else {
+            Err(error(WorkerErrorCategory::Engine))
+        }
+    }
+
+    fn apply_attempt_result(
+        &mut self,
+        result: Result<bool, WorkerError>,
+    ) -> Result<bool, WorkerError> {
+        match result {
+            Ok(keep_running) => Ok(keep_running),
+            Err(worker_error) if worker_error.category == WorkerErrorCategory::Io => {
+                Err(worker_error)
+            }
+            Err(worker_error) => {
+                self.publish_failure(worker_error);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: Command) -> Result<bool, WorkerError> {
+        if self.state.connection() == ConnectionState::Failed {
+            return self.handle_failed_command(command).await;
+        }
+        if self.state.connection() == ConnectionState::Closed {
+            return self.handle_closed_command(command).await;
+        }
+        match command {
+            Command::CaptureReady(count) => {
+                if self.engine.is_some() {
+                    self.engine_mut()?.advance_now(Instant::now());
+                    self.consume_capture(count)?;
+                    self.flush_engine().await
+                } else {
+                    self.discard_capture(count);
+                    Ok(true)
+                }
+            }
+            Command::ExternalFailure(worker_error) => {
+                self.publish_failure(worker_error);
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Err(error(WorkerErrorCategory::Io)),
+            Command::SetMuted(muted) => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.advance_now(Instant::now());
+                    engine
+                        .set_muted(muted)
+                        .map_err(|_| error(WorkerErrorCategory::Engine))?;
+                }
+                self.state.local_muted.store(muted, Ordering::Release);
+                if self.engine.is_some() {
+                    self.flush_engine().await
+                } else {
+                    Ok(true)
+                }
+            }
+            Command::Finish => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.advance_now(Instant::now());
+                    engine
+                        .finish()
+                        .map_err(|_| error(WorkerErrorCategory::Engine))?;
+                    self.flush_engine().await
+                } else {
+                    Ok(true)
+                }
+            }
+            Command::CreateOffer { attempt_id, reply } => {
+                if !self.current_attempt(attempt_id, &reply) {
+                    return Ok(true);
+                }
+                let mut result = self
+                    .engine_mut()?
+                    .create_offer()
+                    .map_err(|_| error(WorkerErrorCategory::Engine));
+                if result.is_ok()
+                    && let Err(worker_error) = self.flush_engine().await
+                {
+                    result = Err(worker_error);
+                }
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(AttemptReply { attempt_id, result });
+                failed.map_or(Ok(true), Err)
+            }
+            Command::AcceptOffer {
+                attempt_id,
+                offer,
+                reply,
+            } => {
+                if !self.current_attempt(attempt_id, &reply) {
+                    return Ok(true);
+                }
+                let mut result = ValidatedOffer::parse(&offer)
+                    .map_err(|_| error(WorkerErrorCategory::Signalling))
+                    .and_then(|validated| {
+                        self.remote_candidates = candidate_set(validated.candidate_addresses())?;
+                        self.engine_mut()?
+                            .accept_offer(validated)
+                            .map_err(|_| error(WorkerErrorCategory::Engine))
+                    });
+                if result.is_ok()
+                    && let Err(worker_error) = self.flush_engine().await
+                {
+                    result = Err(worker_error);
+                }
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(AttemptReply { attempt_id, result });
+                failed.map_or(Ok(true), Err)
+            }
+            Command::AcceptAnswer {
+                attempt_id,
+                answer,
+                readiness_deadline,
+                reply,
+            } => {
+                if !self.current_attempt(attempt_id, &reply) {
+                    return Ok(true);
+                }
+                if readiness_deadline.is_some() {
+                    self.readiness_deadline = readiness_deadline;
+                }
+                let mut result =
+                    if readiness_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                        Err(error(WorkerErrorCategory::Engine))
+                    } else {
+                        ValidatedAnswer::parse(&answer)
+                            .map_err(|_| error(WorkerErrorCategory::Signalling))
+                            .and_then(|validated| {
+                                self.remote_candidates =
+                                    candidate_set(validated.candidate_addresses())?;
+                                self.engine_mut()?
+                                    .accept_answer(validated)
+                                    .map_err(|_| error(WorkerErrorCategory::Engine))
+                            })
+                    };
+                if result.is_ok()
+                    && let Err(worker_error) = self.flush_engine().await
+                {
+                    result = Err(worker_error);
+                }
+                #[cfg(test)]
+                if result.is_ok() {
+                    self.record(RouteTrace::AnswerApplied);
+                }
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(AttemptReply { attempt_id, result });
+                failed.map_or(Ok(true), Err)
+            }
+            Command::AcceptDirectOffer {
+                lease,
+                offer,
+                reply,
+            } => {
+                let result = self.accept_direct_offer(lease, offer).await;
+                let _ = reply.send(result);
+                Ok(true)
+            }
+            Command::AttachReservation {
+                attempt,
+                reservation,
+                reply,
+            } => {
+                self.attach_reservation(attempt, reservation).await;
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::RetireLease { attempt, reply } => {
+                if self.is_current_direct_attempt(attempt) {
+                    let _ = self.retire_to_dormant().await;
+                }
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::ArmOneSession(reply) => {
+                self.one_session = true;
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
+            Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(error(WorkerErrorCategory::Protocol)));
+                    return Ok(true);
+                }
+                let result = self.replace_attempt().await;
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(result);
+                failed.map_or(Ok(true), Err)
+            }
+            #[cfg(test)]
+            Command::Barrier(reply) => {
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::SendRaw { contents, reply } => {
+                let result = self.send_raw(&contents).await;
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(result);
+                failed.map_or(Ok(true), Err)
+            }
+            Command::Shutdown(reply) => {
+                let result = self.close().await;
+                let _ = reply.send(result);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn handle_closed_command(&mut self, command: Command) -> Result<bool, WorkerError> {
+        let closed_error = error(WorkerErrorCategory::Protocol);
+        match command {
+            Command::CaptureReady(count) => {
+                self.discard_capture(count);
+                Ok(true)
+            }
+            Command::SetMuted(_) | Command::Finish => Ok(true),
+            Command::ExternalFailure(worker_error) => {
+                self.publish_failure(worker_error);
+                Ok(true)
+            }
+            Command::CreateOffer { attempt_id, reply } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(closed_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptOffer {
+                attempt_id, reply, ..
+            } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(closed_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptAnswer {
+                attempt_id, reply, ..
+            } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(closed_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptDirectOffer { reply, .. } => {
+                let _ = reply.send(Err(RejectReason::LocalSetup));
+                Ok(true)
+            }
+            Command::AttachReservation {
+                reservation, reply, ..
+            } => {
+                drop(reservation);
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::RetireLease { reply, .. } => {
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::ArmOneSession(reply) => {
+                self.one_session = true;
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
+            Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(closed_error));
+                    return Ok(true);
+                }
+                let result = self.replace_attempt().await;
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(result);
+                failed.map_or(Ok(true), Err)
+            }
+            #[cfg(test)]
+            Command::Barrier(reply) => {
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::SendRaw { reply, .. } => {
+                let _ = reply.send(Err(closed_error));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Ok(true),
+            Command::Shutdown(reply) => {
+                let _ = reply.send(Ok(()));
+                Ok(false)
+            }
+        }
+    }
+
+    async fn handle_failed_command(&mut self, command: Command) -> Result<bool, WorkerError> {
+        let attempt_error = self
+            .state
+            .error()
+            .unwrap_or_else(|| error(WorkerErrorCategory::Engine));
+        match command {
+            Command::CaptureReady(count) => {
+                self.discard_capture(count);
+                Ok(true)
+            }
+            Command::SetMuted(_) | Command::Finish | Command::ExternalFailure(_) => Ok(true),
+            Command::CreateOffer { attempt_id, reply } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(attempt_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptOffer {
+                attempt_id, reply, ..
+            } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(attempt_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptAnswer {
+                attempt_id, reply, ..
+            } => {
+                let _ = reply.send(AttemptReply {
+                    attempt_id,
+                    result: Err(attempt_error),
+                });
+                Ok(true)
+            }
+            Command::AcceptDirectOffer {
+                lease,
+                offer,
+                reply,
+            } => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(RejectReason::LocalSetup));
+                    return Ok(true);
+                }
+                let _ = self.retire_to_dormant().await;
+                let result = self.accept_direct_offer(lease, offer).await;
+                let _ = reply.send(result);
+                Ok(true)
+            }
+            Command::AttachReservation {
+                reservation, reply, ..
+            } => {
+                drop(reservation);
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::RetireLease { attempt, reply } => {
+                if self.is_current_direct_attempt(attempt) {
+                    let _ = self.retire_to_dormant().await;
+                }
+                let _ = reply.send(());
+                Ok(true)
+            }
+            Command::ArmOneSession(reply) => {
+                let _ = reply.send(Err(attempt_error));
+                Ok(true)
+            }
+            Command::ReplaceAttempt(reply) => {
+                if self.one_session_consumed() {
+                    let _ = reply.send(Err(attempt_error));
+                    return Ok(true);
+                }
+                let result = self.replace_attempt().await;
+                let failed = result.as_ref().err().copied();
+                let _ = reply.send(result);
+                failed.map_or(Ok(true), Err)
+            }
+            #[cfg(test)]
+            Command::Barrier(reply) => {
+                let _ = reply.send(Err(attempt_error));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::SendRaw { reply, .. } => {
+                let _ = reply.send(Err(attempt_error));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::TriggerFatalIo => Ok(true),
+            Command::Shutdown(reply) => {
+                let result = self.close().await;
+                let _ = reply.send(result);
+                Ok(false)
+            }
+        }
+    }
+
+    fn current_attempt<T>(
+        &self,
+        attempt_id: AttemptId,
+        reply: &SyncSender<AttemptReply<T>>,
+    ) -> bool {
+        if attempt_id == self.attempt_id {
+            true
+        } else {
+            let _ = reply.send(AttemptReply {
+                attempt_id,
+                result: Err(error(WorkerErrorCategory::Protocol)),
+            });
+            false
+        }
+    }
+
+    fn discard_capture(&mut self, mut remaining: usize) {
+        while remaining > 0 {
+            if self.capture.try_pop().is_none() {
+                return;
+            }
+            remaining -= 1;
+        }
+    }
+
+    fn consume_capture(&mut self, mut remaining: usize) -> Result<(), WorkerError> {
+        let mut samples = [0.0; COMMAND_SAMPLE_CHUNK];
+        while remaining > 0 {
+            let wanted = remaining.min(samples.len());
+            let popped = self.capture.pop_slice(&mut samples[..wanted]);
+            if popped == 0 {
+                return Err(error(WorkerErrorCategory::Protocol));
+            }
+            self.engine_mut()?
+                .push_samples(&samples[..popped])
+                .map_err(|_| error(WorkerErrorCategory::Engine))?;
+            remaining -= popped;
+        }
+        Ok(())
+    }
+
+    async fn handle_datagram(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        contents: &[u8],
+    ) -> Result<bool, WorkerError> {
+        if !self.remote_candidates.contains(&source) {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        self.record(RouteTrace::Receive {
+            protocol: Protocol::Udp,
+            source,
+            destination,
+        });
+        match self
+            .engine_mut()?
+            .handle_datagram(Instant::now(), source, destination, contents)
+        {
+            Ok(()) => self.flush_engine().await,
+            Err(engine_error)
+                if engine_error.classify_datagram() == DatagramErrorClass::Discard =>
+            {
+                self.flush_engine().await
+            }
+            Err(_) => match self.flush_engine().await {
+                Err(worker_error) if worker_error.category == WorkerErrorCategory::Io => {
+                    Err(worker_error)
+                }
+                _ => Err(error(WorkerErrorCategory::Engine)),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    async fn send_raw(&self, contents: &[u8]) -> Result<(), WorkerError> {
+        let destination = *self
+            .remote_candidates
+            .first()
+            .ok_or_else(|| error(WorkerErrorCategory::Routing))?;
+        let socket = self
+            .sockets
+            .first()
+            .ok_or_else(|| error(WorkerErrorCategory::Routing))?;
+        let sent = socket
+            .send_to(contents, destination)
+            .await
+            .map_err(|_| error(WorkerErrorCategory::Io))?;
+        if sent != contents.len() {
+            return Err(error(WorkerErrorCategory::Io));
+        }
+        Ok(())
+    }
+
+    async fn add_local_candidates(&mut self) -> Result<(), WorkerError> {
+        let addresses = self.local_addresses.clone();
+        for address in addresses {
+            let added = self
+                .engine_mut()?
+                .add_local_candidate(address)
+                .map_err(|_| error(WorkerErrorCategory::Engine))?;
+            if !added {
+                return Err(error(WorkerErrorCategory::Configuration));
+            }
+            self.flush_engine().await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_timeout(&mut self) -> Result<bool, WorkerError> {
+        #[cfg(test)]
+        self.record(RouteTrace::Timeout);
+        self.engine_mut()?
+            .handle_timeout(Instant::now())
+            .map_err(|_| error(WorkerErrorCategory::Engine))?;
+        self.flush_engine().await
+    }
+
+    async fn flush_engine(&mut self) -> Result<bool, WorkerError> {
+        self.flush_engine_phase(SendPhase::Active).await
+    }
+
+    async fn flush_engine_teardown(&mut self) -> Result<bool, WorkerError> {
+        self.flush_engine_phase(SendPhase::Teardown).await
+    }
+
+    async fn flush_engine_phase(&mut self, phase: SendPhase) -> Result<bool, WorkerError> {
+        let transmits = self.engine_mut()?.take_transmits();
+        self.send_transmits(transmits, &self.remote_candidates, phase)
+            .await?;
+        self.publish_engine_events().await
+    }
+
+    async fn send_transmits(
+        &self,
+        transmits: Vec<Transmit>,
+        remote_candidates: &[SocketAddr],
+        phase: SendPhase,
+    ) -> Result<(), WorkerError> {
+        for transmit in transmits {
+            let socket_index =
+                validate_transmit(&transmit, &self.local_addresses, remote_candidates)?;
+            let result = self.send_transmit(socket_index, &transmit, phase).await;
+            classify_send_result(phase, &transmit.contents, result)?;
+            #[cfg(test)]
+            self.record(RouteTrace::Transmit {
+                protocol: transmit.proto,
+                source: transmit.source,
+                destination: transmit.destination,
+                close_notify: transmit.contents.starts_with(&[21, 0xfe, 0xfd]),
+                contents: Arc::from(transmit.contents.to_vec()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn send_transmit(
+        &self,
+        socket_index: usize,
+        transmit: &Transmit,
+        _phase: SendPhase,
+    ) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(io_error) = self
+            .trace
+            .as_ref()
+            .and_then(|trace| trace.take_teardown_close_notify_error(_phase, &transmit.contents))
+        {
+            return Err(io_error);
+        }
+        self.sockets[socket_index]
+            .send_to(&transmit.contents, transmit.destination)
+            .await
+    }
+
+    async fn publish_engine_events(&mut self) -> Result<bool, WorkerError> {
+        let events = self.engine_mut()?.take_events();
+        for event in events {
+            match event {
+                EngineEvent::DtlsConnected { .. } => {}
+                EngineEvent::SecureReady {
+                    local_seat,
+                    peer_seat,
+                    peer_muted,
+                } => {
+                    if local_seat != self.state.local_seat || peer_seat != self.state.peer_seat {
+                        return Err(error(WorkerErrorCategory::Protocol));
+                    }
+                    self.handle_secure_ready(ReadyPayload {
+                        local_seat,
+                        peer_seat,
+                        peer_muted,
+                    })
+                    .await?;
+                }
+                EngineEvent::PeerMuted(muted) => {
+                    self.state.peer_muted.store(muted, Ordering::Release);
+                    self.publish(WorkerEvent::PeerMuted {
+                        attempt_id: self.attempt_id,
+                        muted,
+                    });
+                }
+                EngineEvent::Media { contiguous, .. } => {
+                    if !contiguous {
+                        self.state.gaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                EngineEvent::Closed if self.closing => {
+                    self.publish_closed();
+                    return Ok(false);
+                }
+                EngineEvent::Closed if self.relisten && self.one_session_consumed() => {
+                    self.publish_closed();
+                    return Ok(true);
+                }
+                EngineEvent::Closed if self.relisten => {
+                    self.publish_closed();
+                    self.retire_to_dormant().await?;
+                }
+                EngineEvent::Closed if self.role == Role::Joiner => {
+                    self.publish_closed();
+                    return Ok(true);
+                }
+                EngineEvent::Closed => return Err(error(WorkerErrorCategory::Engine)),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn accept_direct_offer(
+        &mut self,
+        lease: ReservationLease,
+        offer: String,
+    ) -> Result<DirectAttempt, RejectReason> {
+        if lease.deadline() <= Instant::now() {
+            return Err(RejectReason::LocalSetup);
+        }
+        if let Some(active) = self.lease {
+            if active.deadline() <= Instant::now() {
+                self.retire_to_dormant()
+                    .await
+                    .map_err(|_| RejectReason::LocalSetup)?;
+            } else {
+                return Err(RejectReason::LocalSetup);
+            }
+        }
+
+        let validated = ValidatedOffer::parse(&offer).map_err(reject_sdp)?;
+        let remote_candidates = candidate_set(validated.candidate_addresses())
+            .map_err(|_| RejectReason::UnsupportedSdp)?;
+        let inbound = self.inbound.take().ok_or(RejectReason::LocalSetup)?;
+        let mut engine =
+            match Engine::new_recoverable(Instant::now(), self.role, self.capture_rate, inbound) {
+                Ok(engine) => Box::new(engine),
+                Err((_, inbound)) => {
+                    self.inbound = Some(*inbound);
+                    return Err(RejectReason::LocalSetup);
+                }
+            };
+        #[cfg(test)]
+        self.record(RouteTrace::EngineConstructed);
+        for address in &self.local_addresses {
+            match engine.add_local_candidate(*address) {
+                Ok(true) => {}
+                _ => {
+                    self.inbound = Some((*engine).into_inbound());
+                    return Err(RejectReason::LocalSetup);
+                }
+            }
+        }
+        let answer = match engine.accept_offer(validated) {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.inbound = Some((*engine).into_inbound());
+                return Err(RejectReason::LocalSetup);
+            }
+        };
+        if self.state.local_muted.load(Ordering::Acquire) && engine.set_muted(true).is_err() {
+            self.inbound = Some((*engine).into_inbound());
+            return Err(RejectReason::LocalSetup);
+        }
+        self.remote_candidates = remote_candidates;
+        self.lease = Some(lease);
+        self.readiness_deadline = Some(lease.deadline());
+        self.engine = Some(engine);
+        if self.flush_engine().await.is_err() {
+            let _ = self.retire_to_dormant().await;
+            return Err(RejectReason::LocalSetup);
+        }
+        Ok(DirectAttempt {
+            identity: DirectAttemptIdentity {
+                lease,
+                attempt_id: self.attempt_id,
+            },
+            answer,
+        })
+    }
+
+    fn is_current_direct_attempt(&self, attempt: DirectAttemptIdentity) -> bool {
+        self.attempt_id == attempt.attempt_id && self.lease == Some(attempt.lease)
+    }
+
+    async fn attach_reservation(
+        &mut self,
+        attempt: DirectAttemptIdentity,
+        reservation: Reservation,
+    ) {
+        if !self.is_current_direct_attempt(attempt) || reservation.lease() != attempt.lease {
+            return;
+        }
+        if attempt.lease.deadline() <= Instant::now() {
+            let _ = self.retire_to_dormant().await;
+            return;
+        }
+        self.reservation = Some(reservation);
+        self.publish_pending_ready().await;
+    }
+
+    async fn handle_secure_ready(&mut self, ready: ReadyPayload) -> Result<(), WorkerError> {
+        if self.readiness_expired() {
+            return self.expire_readiness().await;
+        }
+        if self.role == Role::Minter && self.lease.is_some() {
+            self.pending_ready = Some(ready);
+            self.publish_pending_ready().await;
+        } else {
+            self.publish_ready(ready);
+        }
+        Ok(())
+    }
+
+    async fn publish_pending_ready(&mut self) {
+        let Some(ready) = self.pending_ready.take() else {
+            return;
+        };
+        let Some(lease) = self.lease else {
+            return;
+        };
+        if lease.deadline() <= Instant::now() {
+            let _ = self.retire_to_dormant().await;
+            return;
+        }
+        let Some(reservation) = self.reservation.take() else {
+            self.pending_ready = Some(ready);
+            return;
+        };
+        match reservation.commit(Instant::now()) {
+            Ok(occupancy) => {
+                self.lease = None;
+                if self.one_session {
+                    *self
+                        .one_session_occupancy
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(occupancy);
+                } else {
+                    self.occupancy = Some(occupancy);
+                }
+                self.publish_ready(ready);
+            }
+            Err(_) => {
+                let _ = self.retire_to_dormant().await;
+            }
+        }
+    }
+
+    fn publish_ready(&mut self, ready: ReadyPayload) {
+        self.readiness_deadline = None;
+        self.state
+            .peer_muted
+            .store(ready.peer_muted, Ordering::Release);
+        self.state
+            .connection
+            .store(ConnectionState::SecureReady as u8, Ordering::Release);
+        self.publish(WorkerEvent::SecureReady {
+            attempt_id: self.attempt_id,
+            local_seat: ready.local_seat,
+            peer_seat: ready.peer_seat,
+            peer_muted: ready.peer_muted,
+        });
+    }
+
+    fn one_session_consumed(&self) -> bool {
+        self.one_session
+            && (self.occupancy.is_some()
+                || self
+                    .one_session_occupancy
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some())
+    }
+
+    async fn retire_to_dormant(&mut self) -> Result<(), WorkerError> {
+        if self.one_session_consumed() {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if let Some(mut old) = self.engine.take() {
+            let _ = old.close();
+            let old_remotes = std::mem::take(&mut self.remote_candidates);
+            let transmits = old.take_transmits();
+            if !old_remotes.is_empty() {
+                result = self
+                    .send_transmits(transmits, &old_remotes, SendPhase::Teardown)
+                    .await;
+            }
+            self.inbound = Some((*old).into_inbound());
+        }
+        self.remote_candidates.clear();
+        self.lease = None;
+        self.readiness_deadline = None;
+        self.reservation = None;
+        self.occupancy = None;
+        self.pending_ready = None;
+        while self.capture.try_pop().is_some() {}
+        self.attempt_id = self
+            .attempt_id
+            .checked_add(1)
+            .ok_or_else(|| error(WorkerErrorCategory::Configuration))?;
+        self.state.reset_attempt(self.attempt_id);
+        self.publish(WorkerEvent::Waiting {
+            attempt_id: self.attempt_id,
+        });
+        result
+    }
+
+    async fn replace_attempt(&mut self) -> Result<(), WorkerError> {
+        let mut old = self
+            .engine
+            .take()
+            .ok_or_else(|| error(WorkerErrorCategory::Engine))?;
+        let _ = old.close();
+        let old_remotes = std::mem::take(&mut self.remote_candidates);
+        let transmits = old.take_transmits();
+        if !old_remotes.is_empty() {
+            self.send_transmits(transmits, &old_remotes, SendPhase::Teardown)
+                .await?;
+        }
+        let inbound = (*old).into_inbound();
+        self.lease = None;
+        self.readiness_deadline = None;
+        self.reservation = None;
+        self.occupancy = None;
+        self.pending_ready = None;
+        while self.capture.try_pop().is_some() {}
+        self.attempt_id = self
+            .attempt_id
+            .checked_add(1)
+            .ok_or_else(|| error(WorkerErrorCategory::Configuration))?;
+        self.state.reset_attempt(self.attempt_id);
+        self.publish(WorkerEvent::Waiting {
+            attempt_id: self.attempt_id,
+        });
+        let fresh = Engine::new(Instant::now(), self.role, self.capture_rate, inbound)
+            .map_err(|_| error(WorkerErrorCategory::Engine))?;
+        #[cfg(test)]
+        self.record(RouteTrace::EngineConstructed);
+        self.engine = Some(Box::new(fresh));
+        self.add_local_candidates().await?;
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), WorkerError> {
+        self.closing = true;
+        self.readiness_deadline = None;
+        let Some(engine) = self.engine.as_mut() else {
+            self.publish_closed();
+            return Ok(());
+        };
+        engine
+            .close()
+            .map_err(|_| error(WorkerErrorCategory::Engine))?;
+        if !self.remote_candidates.is_empty() {
+            let _ = self.flush_engine_teardown().await?;
+        } else {
+            self.engine_mut()?.take_transmits();
+            let _ = self.publish_engine_events().await?;
+        }
+        self.publish_closed();
+        Ok(())
+    }
+
+    fn publish_failure(&mut self, worker_error: WorkerError) {
+        self.lease = None;
+        self.readiness_deadline = None;
+        self.reservation = None;
+        self.occupancy = None;
+        self.pending_ready = None;
+        self.state.fail(worker_error);
+        self.publish(WorkerEvent::Failed {
+            attempt_id: self.attempt_id,
+            error: worker_error,
+        });
+    }
+
+    fn publish_closed(&mut self) {
+        if self.state.connection() != ConnectionState::Failed {
+            self.state
+                .connection
+                .store(ConnectionState::Closed as u8, Ordering::Release);
+            self.publish(WorkerEvent::Closed {
+                attempt_id: self.attempt_id,
+            });
+        }
+    }
+
+    fn publish(&mut self, event: WorkerEvent) {
+        let _ = self.events.try_push(event);
+    }
+
+    fn engine_ref(&self) -> Result<&Engine, WorkerError> {
+        self.engine
+            .as_deref()
+            .ok_or_else(|| error(WorkerErrorCategory::Engine))
+    }
+
+    fn engine_mut(&mut self) -> Result<&mut Engine, WorkerError> {
+        self.engine
+            .as_deref_mut()
+            .ok_or_else(|| error(WorkerErrorCategory::Engine))
+    }
+
+    #[cfg(test)]
+    fn record(&self, entry: RouteTrace) {
+        if let Some(trace) = &self.trace {
+            trace.record(entry);
+        }
+    }
+}
+
+enum Wake {
+    Command(Option<Command>),
+    Datagram((usize, io::Result<(usize, SocketAddr)>)),
+    Timeout,
+}
+
+async fn receive_from_any(
+    sockets: &[UdpSocket],
+    buffer: &mut [u8],
+    cursor: &mut usize,
+) -> (usize, io::Result<(usize, SocketAddr)>) {
+    poll_fn(|context| {
+        for offset in 0..sockets.len() {
+            let index = (*cursor + offset) % sockets.len();
+            let mut read_buffer = ReadBuf::new(buffer);
+            match sockets[index].poll_recv_from(context, &mut read_buffer) {
+                Poll::Ready(result) => {
+                    *cursor = (index + 1) % sockets.len();
+                    return Poll::Ready((
+                        index,
+                        result.map(|source| (read_buffer.filled().len(), source)),
+                    ));
+                }
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn normalise_addresses(addresses: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>, WorkerError> {
+    let mut addresses = addresses.to_vec();
+    addresses.sort_unstable();
+    addresses.dedup();
+    if !(1..=MAX_ADDRESSES).contains(&addresses.len())
+        || addresses.iter().any(|address| !usable_ipv4(*address))
+    {
+        return Err(error(WorkerErrorCategory::Configuration));
+    }
+    Ok(addresses)
+}
+
+fn usable_ipv4(address: Ipv4Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_broadcast()
+        && !address.is_link_local()
+}
+
+fn usable_interface_ipv4(address: &Ifv4Addr) -> bool {
+    if !usable_ipv4(address.ip) || address.broadcast == Some(address.ip) {
+        return false;
+    }
+    let network = u32::from(address.ip) & u32::from(address.netmask);
+    address.prefixlen >= 31 || network != u32::from(address.ip)
+}
+
+fn bind_udp_sockets(addresses: &[Ipv4Addr]) -> Result<Vec<StdUdpSocket>, WorkerError> {
+    let addresses = normalise_addresses(addresses)?;
+    let sockets = addresses
+        .into_iter()
+        .filter_map(|address| {
+            let socket = StdUdpSocket::bind((address, 0)).ok()?;
+            socket.set_nonblocking(true).ok()?;
+            Some(socket)
+        })
+        .collect::<Vec<_>>();
+    if sockets.is_empty() {
+        Err(error(WorkerErrorCategory::Configuration))
+    } else {
+        Ok(sockets)
+    }
+}
+
+fn bind_socket_pairs(
+    addresses: &[Ipv4Addr],
+) -> Result<Vec<(StdUdpSocket, StdTcpListener)>, DirectError> {
+    let addresses = normalise_addresses(addresses).map_err(|_| DirectError::Configuration)?;
+    let pairs = addresses
+        .into_iter()
+        .filter_map(|address| {
+            let socket = StdUdpSocket::bind((address, 0)).ok()?;
+            socket.set_nonblocking(true).ok()?;
+            let listener = StdTcpListener::bind((address, 0)).ok()?;
+            listener.set_nonblocking(true).ok()?;
+            Some((socket, listener))
+        })
+        .collect::<Vec<_>>();
+    if pairs.is_empty() {
+        Err(DirectError::Configuration)
+    } else {
+        Ok(pairs)
+    }
+}
+
+fn reject_sdp(error: sdp::Error) -> RejectReason {
+    match error {
+        sdp::Error::Malformed => RejectReason::MalformedSdp,
+        sdp::Error::Unsupported => RejectReason::UnsupportedSdp,
+    }
+}
+
+fn candidate_set(candidates: &[SocketAddr]) -> Result<Vec<SocketAddr>, WorkerError> {
+    if !(1..=MAX_ADDRESSES).contains(&candidates.len()) {
+        return Err(error(WorkerErrorCategory::Routing));
+    }
+    Ok(candidates.to_vec())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendPhase {
+    Active,
+    Teardown,
+}
+
+fn classify_send_result(
+    phase: SendPhase,
+    contents: &[u8],
+    result: io::Result<usize>,
+) -> Result<(), WorkerError> {
+    match result {
+        Ok(sent) if sent == contents.len() => Ok(()),
+        Err(io_error)
+            if is_candidate_route_error(&io_error)
+                && (phase == SendPhase::Teardown || is_stun(contents)) =>
+        {
+            Ok(())
+        }
+        _ => Err(error(WorkerErrorCategory::Io)),
+    }
+}
+
+fn is_stun(contents: &[u8]) -> bool {
+    contents.len() >= 20
+        && contents[0] & 0b1100_0000 == 0
+        && contents[4..8] == [0x21, 0x12, 0xa4, 0x42]
+}
+
+fn is_candidate_route_error(error: &io::Error) -> bool {
+    let Some(raw) = error.raw_os_error() else {
+        return false;
+    };
+    [
+        Errno::CONNREFUSED,
+        Errno::CONNRESET,
+        Errno::HOSTDOWN,
+        Errno::HOSTUNREACH,
+        Errno::NETDOWN,
+        Errno::NETUNREACH,
+    ]
+    .iter()
+    .any(|errno| errno.raw_os_error() == raw)
+}
+
+fn validate_transmit(
+    transmit: &Transmit,
+    local_addresses: &[SocketAddr],
+    remote_candidates: &[SocketAddr],
+) -> Result<usize, WorkerError> {
+    if transmit.proto != Protocol::Udp {
+        return Err(error(WorkerErrorCategory::Protocol));
+    }
+    let socket_index = local_addresses
+        .iter()
+        .position(|address| *address == transmit.source)
+        .ok_or_else(|| error(WorkerErrorCategory::Routing))?;
+    if !remote_candidates.contains(&transmit.destination) {
+        return Err(error(WorkerErrorCategory::Routing));
+    }
+    Ok(socket_index)
+}
+
+fn error(category: WorkerErrorCategory) -> WorkerError {
+    let message = match category {
+        WorkerErrorCategory::Configuration => "direct worker configuration failed",
+        WorkerErrorCategory::Signalling => "direct signalling validation failed",
+        WorkerErrorCategory::Routing => "direct datagram route was rejected",
+        WorkerErrorCategory::Protocol => "direct worker protocol state was rejected",
+        WorkerErrorCategory::Engine => "direct secure engine failed",
+        WorkerErrorCategory::Io => "direct datagram I/O failed",
+        WorkerErrorCategory::Panic => "direct worker panicked",
+    };
+    WorkerError { category, message }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct Trace {
+    entries: Arc<std::sync::Mutex<Vec<RouteTrace>>>,
+    teardown_close_notify_error: Arc<std::sync::Mutex<Option<i32>>>,
+}
+
+#[cfg(test)]
+impl Trace {
+    fn record(&self, entry: RouteTrace) {
+        self.entries.lock().unwrap().push(entry);
+    }
+
+    fn entries(&self) -> Vec<RouteTrace> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn fail_next_teardown_close_notify(&self, errno: Errno) {
+        self.teardown_close_notify_error
+            .lock()
+            .unwrap()
+            .replace(errno.raw_os_error());
+    }
+
+    fn take_teardown_close_notify_error(
+        &self,
+        phase: SendPhase,
+        contents: &[u8],
+    ) -> Option<io::Error> {
+        if phase != SendPhase::Teardown || !contents.starts_with(&[21, 0xfe, 0xfd]) {
+            return None;
+        }
+        self.teardown_close_notify_error
+            .lock()
+            .unwrap()
+            .take()
+            .map(io::Error::from_raw_os_error)
+    }
+
+    fn teardown_close_notify_error_pending(&self) -> bool {
+        self.teardown_close_notify_error.lock().unwrap().is_some()
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteTrace {
+    EngineConstructed,
+    AnswerApplied,
+    Timeout,
+    Transmit {
+        protocol: Protocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+        close_notify: bool,
+        contents: Arc<[u8]>,
+    },
+    Receive {
+        protocol: Protocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::TAU;
+    use std::fs;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket as StdUdpSocket};
+    use std::thread;
+    use std::time::Duration;
+
+    use ringbuf::traits::{Observer, Split};
+    use str0m::net::DatagramSend;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    use crate::audio::codec::Decoder;
+    use crate::audio::convolve::Convolver;
+    use crate::audio::playback::{Renderer, crossfade_frames, live_core};
+    use crate::net::peer_audio::OutboundSender;
+    use crate::seat::Direction;
+    use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
+
+    use super::*;
+
+    const DEADLINE: Duration = Duration::from_secs(3);
+
+    struct Fixture {
+        handle: Handle,
+        playout: Option<HeapCons<[f32; 5]>>,
+        renderer: Option<Renderer>,
+        trace: Trace,
+    }
+
+    fn spawn_worker(role: Role) -> Fixture {
+        spawn_worker_on(role, vec![Ipv4Addr::LOCALHOST], false)
+    }
+
+    fn spawn_worker_with_live_renderer(role: Role, retain_renderer: bool) -> Fixture {
+        spawn_worker_on(role, vec![Ipv4Addr::LOCALHOST], retain_renderer)
+    }
+
+    fn spawn_worker_on(
+        role: Role,
+        local_addresses: Vec<Ipv4Addr>,
+        retain_renderer: bool,
+    ) -> Fixture {
+        let sockets = bind_udp_sockets(&local_addresses).unwrap();
+        spawn_worker_with_sockets(role, local_addresses, sockets, retain_renderer)
+    }
+
+    fn spawn_worker_with_sockets(
+        role: Role,
+        local_addresses: Vec<Ipv4Addr>,
+        sockets: Vec<StdUdpSocket>,
+        retain_renderer: bool,
+    ) -> Fixture {
+        let trace = Trace::default();
+        let playout_overflows = Arc::new(AtomicU64::new(0));
+        let (playout, consumer, reset, renderer) = if retain_renderer {
+            let core = live_core(48_000, 2, 1 << 16, 1 << 16, 1 << 16);
+            (core.playout, None, core.reset, Some(core.renderer))
+        } else {
+            let (playout, consumer) = HeapRb::<[f32; 5]>::new(1 << 16).split();
+            let reset = live_core(48_000, 1, 1, 1, 1).reset;
+            (playout, Some(consumer), reset, None)
+        };
+        let handle = start_inner(
+            WorkerInput {
+                role,
+                local_addresses,
+                capture_rate: 48_000,
+                output_rate: 48_000,
+                brirs: Brirs::prepare(48_000).unwrap(),
+                playout,
+                reset,
+                playout_overflows,
+            },
+            sockets,
+            EngineStart::Eager,
+            Some(trace.clone()),
+        )
+        .unwrap();
+        Fixture {
+            handle,
+            playout: consumer,
+            renderer,
+            trace,
+        }
+    }
+
+    fn negotiate(joiner: &Handle, minter: &Handle) {
+        let offer = joiner.create_offer().unwrap();
+        let answer = minter.accept_offer(offer).unwrap();
+        joiner.accept_answer(answer).unwrap();
+    }
+
+    fn add_second_candidate(sdp: &str) -> String {
+        let mut lines = sdp.lines().map(str::to_owned).collect::<Vec<_>>();
+        let position = lines
+            .iter()
+            .position(|line| line.starts_with("a=candidate:"))
+            .unwrap();
+        let mut fields = lines[position]
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        fields[0] = "a=candidate:second".to_owned();
+        fields[5] = "65534".to_owned();
+        lines.insert(position + 1, fields.join(" "));
+        format!("{}\r\n", lines.join("\r\n"))
+    }
+
+    fn substitute_fingerprint(sdp: &str) -> String {
+        let replacement = format!("a=fingerprint:sha-256 {}", ["00"; 32].join(":"));
+        let mut count = 0;
+        let lines = sdp
+            .lines()
+            .map(|line| {
+                if line.starts_with("a=fingerprint:") {
+                    count += 1;
+                    replacement.clone()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(count, 2, "fixture must bind both media fingerprints");
+        format!("{}\r\n", lines.join("\r\n"))
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + DEADLINE;
+        while !condition() {
+            assert!(Instant::now() < deadline, "condition missed local deadline");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_ready(left: &Handle, right: &Handle) {
+        wait_for(|| {
+            left.connection() == ConnectionState::SecureReady
+                && right.connection() == ConnectionState::SecureReady
+        });
+    }
+
+    fn pcm_frame(frame_index: usize) -> Vec<f32> {
+        (0..480)
+            .map(|sample| {
+                let index = frame_index * 480 + sample;
+                let time = index as f32 / 48_000.0;
+                0.2 * (TAU * 220.0 * time).sin() + 0.1 * (TAU * 880.0 * time).sin()
+            })
+            .collect()
+    }
+
+    fn expected_ahead(frame: &[f32]) -> Vec<[f32; 5]> {
+        let mut sender = OutboundSender::new(48_000);
+        sender.push(frame);
+        let packet = sender.next_packet().unwrap();
+        let decoded = Decoder::new().unwrap().decode(&packet).unwrap().to_vec();
+        let block_len = decoded.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
+        let decoded = &decoded[..block_len];
+        let brirs = Brirs::prepare(48_000).unwrap();
+        let mut centre = Convolver::new(brirs.centre().ir());
+        let mut ahead = Convolver::new(brirs.seat_for(Direction::Ahead).ir());
+        let mut centre_l = vec![0.0; block_len];
+        let mut centre_r = vec![0.0; block_len];
+        let mut ahead_l = vec![0.0; block_len];
+        let mut ahead_r = vec![0.0; block_len];
+        centre.process(decoded, &mut centre_l, &mut centre_r);
+        ahead.process(decoded, &mut ahead_l, &mut ahead_r);
+        let fade_frames = crossfade_frames(48_000);
+        (0..block_len)
+            .map(|index| {
+                let dry = decoded[index] * DRY_LANE_SCALE;
+                let weight = (index + 1) as f32 / fade_frames as f32;
+                [
+                    dry,
+                    centre_l[index],
+                    centre_r[index],
+                    dry * (1.0 - weight) + ahead_l[index] * weight,
+                    dry * (1.0 - weight) + ahead_r[index] * weight,
+                ]
+            })
+            .collect()
+    }
+
+    fn shutdown_pair(left: Fixture, right: Fixture) {
+        left.handle.shutdown().unwrap();
+        let right_result = right.handle.shutdown();
+        assert!(
+            right_result.is_ok()
+                || right_result.is_err_and(|error| error.category == WorkerErrorCategory::Engine)
+        );
+    }
+
+    fn direct_worker_input() -> (SessionInput, HeapCons<[f32; 5]>) {
+        let (input, consumer, _) = direct_worker_input_with_playout(1 << 16);
+        (input, consumer)
+    }
+
+    fn direct_worker_input_with_playout(
+        capacity: usize,
+    ) -> (SessionInput, HeapCons<[f32; 5]>, Arc<AtomicU64>) {
+        let playout_overflows = Arc::new(AtomicU64::new(0));
+        let (playout, consumer) = HeapRb::<[f32; 5]>::new(capacity).split();
+        let reset = live_core(48_000, 1, 1, 1, 1).reset;
+        (
+            SessionInput {
+                local_addresses: vec![Ipv4Addr::LOCALHOST],
+                capture_rate: 48_000,
+                output_rate: 48_000,
+                brirs: Brirs::prepare(48_000).unwrap(),
+                playout,
+                reset,
+                playout_overflows: playout_overflows.clone(),
+            },
+            consumer,
+            playout_overflows,
+        )
+    }
+
+    fn mint_traced(input: SessionInput, trace: Trace) -> (DirectHandle, MintedCapability) {
+        let worker = start_dormant_traced(input.into_worker(Role::Minter), trace).unwrap();
+        let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            panic!("IPv4 expected")
+        };
+        let capability = Capability::mint([endpoint]).unwrap();
+        let signalling =
+            SignallingThread::spawn(vec![listener], capability.clone(), worker.control()).unwrap();
+        (
+            DirectHandle {
+                worker: Some(worker),
+                signalling: Some(signalling),
+                _capability: capability.clone(),
+            },
+            MintedCapability { capability },
+        )
+    }
+
+    fn mint_one_session_traced(
+        input: SessionInput,
+        trace: Trace,
+    ) -> (DirectHandle, MintedCapability) {
+        let worker = start_dormant_traced(input.into_worker(Role::Minter), trace).unwrap();
+        let control = worker.arm_one_session().unwrap();
+        let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            panic!("IPv4 expected")
+        };
+        let capability = Capability::mint([endpoint]).unwrap();
+        let signalling =
+            SignallingThread::spawn_one_session(vec![listener], capability.clone(), control)
+                .unwrap();
+        (
+            DirectHandle {
+                worker: Some(worker),
+                signalling: Some(signalling),
+                _capability: capability.clone(),
+            },
+            MintedCapability { capability },
+        )
+    }
+
+    #[test]
+    fn link_file_read_is_bounded_utf8_and_does_not_trim_whitespace() {
+        let path =
+            std::env::temp_dir().join(format!("resonance-direct-link-read-{}", std::process::id()));
+        let (minter_input, _) = direct_worker_input();
+        let (minter, capability) = mint_loopback(minter_input).unwrap();
+
+        fs::write(&path, format!("{}\n", capability.uri())).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::write(&path, vec![b'x'; MAX_URI_LEN + 1]).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::write(&path, [0xff]).unwrap();
+        let (input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback_file(input, &path),
+            Err(JoinError::InvalidCapability)
+        ));
+
+        fs::remove_file(&path).unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn discovery_address_filter_excludes_non_host_ipv4_classes() {
+        let interface = |ip, netmask, prefixlen, broadcast| Ifv4Addr {
+            ip,
+            netmask,
+            prefixlen,
+            broadcast,
+        };
+        assert!(usable_interface_ipv4(&interface(
+            "192.168.1.2".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+            24,
+            Some("192.168.1.255".parse().unwrap()),
+        )));
+        assert!(usable_interface_ipv4(&interface(
+            "10.0.0.1".parse().unwrap(),
+            "255.255.255.255".parse().unwrap(),
+            32,
+            None,
+        )));
+        for address in [
+            interface(
+                "192.168.1.0".parse().unwrap(),
+                "255.255.255.0".parse().unwrap(),
+                24,
+                Some("192.168.1.255".parse().unwrap()),
+            ),
+            interface(
+                "192.168.1.255".parse().unwrap(),
+                "255.255.255.0".parse().unwrap(),
+                24,
+                Some("192.168.1.255".parse().unwrap()),
+            ),
+            interface(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0, None),
+            interface("239.1.2.3".parse().unwrap(), Ipv4Addr::UNSPECIFIED, 0, None),
+            interface(
+                "169.254.1.2".parse().unwrap(),
+                Ipv4Addr::UNSPECIFIED,
+                0,
+                None,
+            ),
+        ] {
+            assert!(!usable_interface_ipv4(&address));
+        }
+    }
+
+    #[test]
+    fn minter_omits_an_unbindable_address_when_loopback_can_bind_both_sockets() {
+        let (mut input, _) = direct_worker_input();
+        input.local_addresses = vec!["192.0.2.1".parse().unwrap(), Ipv4Addr::LOCALHOST];
+
+        let (minter, capability) = mint_loopback(input).unwrap();
+
+        assert_eq!(capability.capability.endpoints().len(), 1);
+        assert_eq!(
+            *capability.capability.endpoints()[0].ip(),
+            Ipv4Addr::LOCALHOST
+        );
+        let worker_addresses = minter.worker.as_ref().unwrap().local_addresses();
+        assert_eq!(worker_addresses.len(), 1);
+        assert_eq!(worker_addresses[0].ip(), Ipv4Addr::LOCALHOST);
+        minter.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn signalling_listeners_share_the_open_connection_limit() {
+        let first_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let second_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let first_endpoint = first_listener.local_addr().unwrap();
+        let second_endpoint = second_listener.local_addr().unwrap();
+        let capability = Capability::mint([first_endpoint, second_endpoint].map(|address| {
+            let SocketAddr::V4(address) = address else {
+                panic!("IPv4 expected")
+            };
+            address
+        }))
+        .unwrap();
+        let (commands, _command_receiver) = unbounded_channel();
+        let control = WorkerControl { commands };
+        let (cancel, cancelled) = oneshot::channel();
+        let (_failure_sender, failures) = unbounded_channel();
+        let signalling = tokio::spawn(run_signalling(
+            vec![first_listener, second_listener],
+            capability,
+            control,
+            cancelled,
+            failures,
+        ));
+
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(TcpStream::connect(first_endpoint).await.unwrap());
+        }
+        let mut ninth = TcpStream::connect(second_endpoint).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_millis(200), ninth.read(&mut byte))
+                .await
+                .expect("ninth connection remained open past the shared limit")
+                .unwrap(),
+            0
+        );
+
+        cancel.send(()).unwrap();
+        signalling.await.unwrap().unwrap();
+        assert_eq!(held.len(), 8);
+    }
+
+    #[test]
+    fn minter_fails_setup_when_no_address_can_bind_both_sockets() {
+        let (mut input, _) = direct_worker_input();
+        input.local_addresses = vec!["192.0.2.1".parse().unwrap()];
+
+        let result = prepare_mint(input);
+
+        assert!(matches!(result, Err(DirectError::Configuration)));
+    }
+
+    #[test]
+    fn local_candidate_bound_is_applied_after_sorting_and_deduplication() {
+        let (mut oversized, _) = direct_worker_input();
+        oversized.local_addresses = (1..=17).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect();
+        assert!(matches!(
+            prepare_mint(oversized),
+            Err(DirectError::Configuration)
+        ));
+
+        let (mut duplicates, _) = direct_worker_input();
+        duplicates.local_addresses = vec![Ipv4Addr::LOCALHOST; 17];
+        let (prepared, capability) = prepare_mint(duplicates).unwrap();
+        assert_eq!(capability.capability.endpoints().len(), 1);
+        drop(prepared);
+    }
+
+    #[test]
+    fn joiner_fails_at_its_readiness_deadline_when_the_answer_route_is_unavailable() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let (capability, server) = spawn_authenticated_answer_server(AnswerFixture::Unavailable);
+        let timeout = Duration::from_millis(50);
+        let secret = capability.to_uri();
+        let bootstrap = BootstrapJoiner::with_reservation_timeout(capability, timeout);
+        let started = Instant::now();
+
+        bootstrap_and_apply_answer_with(&joiner.handle, bootstrap).unwrap();
+        let minter = server.join().unwrap();
+        assert_eq!(
+            minter.handle.shutdown().unwrap_err(),
+            error(WorkerErrorCategory::Engine)
+        );
+        joiner.handle.push_samples(&pcm_frame(0)).unwrap();
+        wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
+
+        assert!(started.elapsed() >= timeout);
+        let worker_error = joiner.handle.worker_error().unwrap();
+        assert_eq!(worker_error, error(WorkerErrorCategory::Engine));
+        for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
+            assert!(diagnostic.len() < 96);
+            assert!(!diagnostic.contains(&secret));
+            assert!(!diagnostic.contains("candidate"));
+            assert!(!diagnostic.contains("fingerprint"));
+        }
+        let events = joiner.handle.drain_events();
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            WorkerEvent::SecureReady { .. } | WorkerEvent::PeerMuted { .. }
+        )));
+        assert!(joiner.playout.as_ref().unwrap().is_empty());
+        assert_eq!(
+            joiner.handle.shutdown().unwrap_err(),
+            error(WorkerErrorCategory::Engine)
+        );
+    }
+
+    #[test]
+    fn matching_capability_handles_reach_secure_ready_and_render_reference_opus() {
+        let (minter_input, mut minter_playout) = direct_worker_input();
+        let (minter, capability) = mint_loopback(minter_input).unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let mut joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        let frame = pcm_frame(0);
+        let expected = expected_ahead(&frame);
+        joiner.push_samples(&frame).unwrap();
+        joiner.finish().unwrap();
+        wait_for(|| minter_playout.occupied_len() == expected.len());
+
+        assert_eq!(
+            std::iter::from_fn(|| minter_playout.try_pop()).collect::<Vec<_>>(),
+            expected
+        );
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    fn bootstrap_offer(capability: Capability, offer: String) -> JoinOutcome {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(BootstrapJoiner::new(capability).offer(offer))
+            .unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum AnswerFixture {
+        Malformed,
+        Unsupported,
+        Valid,
+        Unavailable,
+    }
+
+    fn spawn_authenticated_answer_server(
+        answer_fixture: AnswerFixture,
+    ) -> (Capability, JoinHandle<Fixture>) {
+        let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+            panic!("IPv4 expected")
+        };
+        let capability = Capability::mint([endpoint]).unwrap();
+        let server_capability = capability.clone();
+        let server = thread::spawn(move || {
+            let minter = spawn_worker(Role::Minter);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .unwrap();
+            let outcome = runtime.block_on(async {
+                let listener = TcpListener::from_std(listener).unwrap();
+                let server = BootstrapServer::new(listener, server_capability, Admission::new());
+                let Accepted::Connection(connection) = server.accept().await.unwrap() else {
+                    panic!("connection expected")
+                };
+                connection
+                    .handle(|offer, _| {
+                        let answer = match answer_fixture {
+                            AnswerFixture::Malformed => "not SDP".to_owned(),
+                            AnswerFixture::Unsupported => minter
+                                .handle
+                                .accept_offer(offer)
+                                .unwrap()
+                                .replace("a=sendrecv", "a=sendonly"),
+                            AnswerFixture::Valid => minter.handle.accept_offer(offer).unwrap(),
+                            AnswerFixture::Unavailable => {
+                                let answer = minter.handle.accept_offer(offer).unwrap();
+                                minter
+                                    .handle
+                                    .control()
+                                    .fail(error(WorkerErrorCategory::Engine));
+                                wait_for(|| minter.handle.connection() == ConnectionState::Failed);
+                                answer
+                            }
+                        };
+                        async move { Ok(answer) }
+                    })
+                    .await
+                    .unwrap()
+            });
+            assert!(matches!(outcome, MinterOutcome::Answered(_)));
+            minter
+        });
+        (capability, server)
+    }
+
+    #[test]
+    fn wrong_secret_creates_no_minter_engine_then_the_minted_link_succeeds() {
+        let trace = Trace::default();
+        let (minter_input, _) = direct_worker_input();
+        let (minter, capability) = mint_traced(minter_input, trace.clone());
+        let endpoint = capability.capability.endpoints()[0];
+        let wrong = Capability::mint([endpoint]).unwrap();
+        let (wrong_input, _) = direct_worker_input();
+
+        assert!(matches!(
+            join_loopback(wrong_input, &wrong.to_uri()),
+            Err(JoinError::Setup)
+        ));
+        assert!(!trace.entries().contains(&RouteTrace::EngineConstructed));
+
+        let malformed = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(
+                BootstrapJoiner::new(capability.capability.clone()).offer("not SDP".to_owned()),
+            )
+            .unwrap();
+        assert!(matches!(
+            malformed,
+            JoinOutcome::Rejected(RejectReason::MalformedSdp)
+        ));
+        assert!(!trace.entries().contains(&RouteTrace::EngineConstructed));
+
+        let offerer = spawn_worker(Role::Joiner);
+        let unsupported = offerer
+            .handle
+            .create_offer()
+            .unwrap()
+            .replace("a=sendrecv", "a=sendonly");
+        offerer.handle.shutdown().unwrap();
+        let unsupported = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(BootstrapJoiner::new(capability.capability.clone()).offer(unsupported))
+            .unwrap();
+        assert!(matches!(
+            unsupported,
+            JoinOutcome::Rejected(RejectReason::UnsupportedSdp)
+        ));
+        assert!(!trace.entries().contains(&RouteTrace::EngineConstructed));
+
+        let (correct_input, _) = direct_worker_input();
+        let correct = join_loopback(correct_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && correct.connection() == ConnectionState::SecureReady
+        });
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+        correct.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn secure_ready_waits_for_reservation_attachment_before_publication() {
+        let (input, _) = direct_worker_input();
+        let worker =
+            start_dormant_traced(input.into_worker(Role::Minter), Trace::default()).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_secs(1));
+        let lease = reservation.lease();
+        let joiner = spawn_worker(Role::Joiner);
+        let offer = joiner.handle.create_offer().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let attempt = runtime
+            .block_on(control.accept_direct_offer(lease, offer))
+            .unwrap();
+        let identity = attempt.identity;
+
+        joiner.handle.accept_answer(attempt.answer).unwrap();
+        wait_for(|| joiner.handle.connection() == ConnectionState::SecureReady);
+        thread::sleep(Duration::from_millis(20));
+
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+
+        runtime.block_on(control.attach_reservation(identity, reservation));
+        wait_for(|| worker.connection() == ConnectionState::SecureReady);
+
+        joiner.handle.shutdown().unwrap();
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn committed_short_lease_stays_occupied_past_its_former_deadline() {
+        let (input, _) = direct_worker_input();
+        let worker =
+            start_dormant_traced(input.into_worker(Role::Minter), Trace::default()).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_millis(500));
+        let lease = reservation.lease();
+        let joiner = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let attempt = runtime
+            .block_on(control.accept_direct_offer(lease, joiner.handle.create_offer().unwrap()))
+            .unwrap();
+        let identity = attempt.identity;
+        joiner.handle.accept_answer(attempt.answer).unwrap();
+        runtime.block_on(control.attach_reservation(identity, reservation));
+        wait_ready(&worker, &joiner.handle);
+        assert!(Instant::now() < lease.deadline());
+
+        thread::sleep(
+            lease.deadline().saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+        );
+        runtime.block_on(control.retire(identity));
+
+        assert_eq!(worker.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        let third = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+                panic!("IPv4 expected")
+            };
+            let capability = Capability::mint([endpoint]).unwrap();
+            let server = BootstrapServer::new(listener, capability.clone(), admission);
+            let server_task = async {
+                let Accepted::Connection(connection) = server.accept().await.unwrap() else {
+                    panic!("connection expected")
+                };
+                connection
+                    .handle(|_, _| async { Ok("unused".to_owned()) })
+                    .await
+                    .unwrap()
+            };
+            let third = BootstrapJoiner::new(capability);
+            let (server_outcome, joiner_outcome) =
+                tokio::join!(server_task, third.offer("third offer".to_owned()));
+            assert!(matches!(server_outcome, MinterOutcome::Full));
+            joiner_outcome.unwrap()
+        });
+        assert!(matches!(third, JoinOutcome::Full));
+
+        joiner.handle.shutdown().unwrap();
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn expired_unattached_reservation_ignores_close_notify_route_loss_and_reopens() {
+        let started = Instant::now();
+        let trace = Trace::default();
+        let (input, _) = direct_worker_input();
+        let mut worker =
+            start_dormant_traced(input.into_worker(Role::Minter), trace.clone()).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_millis(500));
+        let lease = reservation.lease();
+        let joiner = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let attempt = runtime
+            .block_on(control.accept_direct_offer(lease, joiner.handle.create_offer().unwrap()))
+            .unwrap();
+        joiner.handle.accept_answer(attempt.answer).unwrap();
+        while joiner.handle.connection() != ConnectionState::SecureReady {
+            assert!(
+                Instant::now() < lease.deadline(),
+                "negotiation missed lease"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.barrier().unwrap();
+        assert!(Instant::now() < lease.deadline());
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+
+        let retirement_deadline = lease.deadline() + Duration::from_millis(200);
+        while worker.attempt_id() == 0 {
+            assert!(
+                Instant::now() < retirement_deadline,
+                "reservation retirement missed local deadline"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.barrier().unwrap();
+
+        assert!(!trace.teardown_close_notify_error_pending());
+        assert_eq!(worker.attempt_id(), 1);
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        assert_eq!(worker.worker_error(), None);
+        assert_eq!(
+            worker.drain_events(),
+            [WorkerEvent::Waiting { attempt_id: 1 }]
+        );
+        assert!(trace.entries().iter().any(|entry| matches!(
+            entry,
+            RouteTrace::Transmit {
+                close_notify: true,
+                ..
+            }
+        )));
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        drop(reservation);
+        let replacement = test_reservation(&admission, Instant::now(), Duration::from_millis(100));
+        drop(replacement);
+
+        let cleanup_started = Instant::now();
+        joiner.handle.shutdown().unwrap();
+        worker.shutdown().unwrap();
+        assert!(cleanup_started.elapsed() < Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn consumed_one_session_failure_stays_full_and_cannot_replace_its_attempt() {
+        let trace = Trace::default();
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_one_session_traced(minter_input, trace.clone());
+        let endpoint = capability.endpoint();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+        let control = minter.worker.as_ref().unwrap().control();
+        let worker_error = error(WorkerErrorCategory::Engine);
+
+        control.fail(worker_error);
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }]
+        );
+
+        let (second_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(second_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_secs(1));
+        let probe = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(control.accept_direct_offer(
+                reservation.lease(),
+                probe.handle.create_offer().unwrap(),
+            )),
+            Err(RejectReason::LocalSetup)
+        ));
+        drop(reservation);
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(worker_error)
+        );
+
+        assert_eq!(minter.connection(), ConnectionState::Failed);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        probe.handle.shutdown().unwrap();
+        joiner.shutdown().unwrap();
+        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        assert!(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
+        );
+    }
+
+    #[test]
+    fn consumed_one_session_fatal_io_stays_full_until_handle_shutdown() {
+        let trace = Trace::default();
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_one_session_traced(minter_input, trace.clone());
+        let endpoint = capability.endpoint();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+        let worker_error = error(WorkerErrorCategory::Io);
+
+        minter.worker.as_ref().unwrap().trigger_fatal_io().unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::Failed
+                && minter.worker.as_ref().unwrap().thread_finished()
+        });
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }]
+        );
+
+        let (second_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(second_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+
+        joiner.shutdown().unwrap();
+        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        assert!(
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
+        );
+    }
+
+    #[test]
+    fn pre_ready_one_session_failure_reopens_for_its_first_committed_session() {
+        let (minter_input, _) = direct_worker_input();
+        let (prepared, capability) = prepare_mint_loopback(minter_input).unwrap();
+        let mut minter = prepared.activate_one_session().unwrap();
+        let worker_error = error(WorkerErrorCategory::Engine);
+        minter.worker.as_ref().unwrap().control().fail(worker_error);
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        minter.drain_events();
+
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+
+        assert_eq!(minter.attempt_id(), 1);
+        assert!(
+            minter
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
+        );
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reusable_worker_failure_releases_its_owned_occupancy() {
+        let (input, _) = direct_worker_input();
+        let worker =
+            start_dormant_traced(input.into_worker(Role::Minter), Trace::default()).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_secs(1));
+        let joiner = spawn_worker(Role::Joiner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let attempt =
+            runtime
+                .block_on(control.accept_direct_offer(
+                    reservation.lease(),
+                    joiner.handle.create_offer().unwrap(),
+                ))
+                .unwrap();
+        let identity = attempt.identity;
+        joiner.handle.accept_answer(attempt.answer).unwrap();
+        runtime.block_on(control.attach_reservation(identity, reservation));
+        wait_for(|| worker.connection() == ConnectionState::SecureReady);
+
+        control.fail(error(WorkerErrorCategory::Engine));
+        wait_for(|| worker.connection() == ConnectionState::Failed);
+        let replacement = test_reservation(&admission, Instant::now(), Duration::from_millis(100));
+
+        drop(replacement);
+        joiner.handle.shutdown().unwrap();
+        assert_eq!(
+            worker.shutdown().unwrap_err().category,
+            WorkerErrorCategory::Engine
+        );
+    }
+
+    #[test]
+    fn reusable_worker_failure_reopens_for_a_replacement_session() {
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_loopback(minter_input).unwrap();
+        let (first_input, _) = direct_worker_input();
+        let first = join_loopback(first_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && first.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+
+        minter
+            .worker
+            .as_ref()
+            .unwrap()
+            .control()
+            .fail(error(WorkerErrorCategory::Engine));
+        wait_for(|| minter.connection() == ConnectionState::Failed);
+        minter.drain_events();
+
+        let (replacement_input, _) = direct_worker_input();
+        let replacement = join_loopback(replacement_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && replacement.connection() == ConnectionState::SecureReady
+        });
+
+        assert_eq!(minter.attempt_id(), 1);
+        assert!(
+            minter
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
+        );
+        first.shutdown().unwrap();
+        replacement.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reservation_is_busy_until_secure_ready_then_full_and_reopens_after_teardown() {
+        let (minter_input, _) = direct_worker_input();
+        let (mut minter, capability) = mint_loopback(minter_input).unwrap();
+        let first = spawn_worker(Role::Joiner);
+        let offer = first.handle.create_offer().unwrap();
+        let JoinOutcome::Answer(answer) = bootstrap_offer(capability.capability.clone(), offer)
+        else {
+            panic!("answer expected")
+        };
+        let (answer, _) = answer.into_parts();
+
+        let (busy_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(busy_input, &capability.uri()),
+            Err(JoinError::Busy)
+        ));
+        first.handle.accept_answer(answer).unwrap();
+        wait_for(|| {
+            first.handle.connection() == ConnectionState::SecureReady
+                && minter.connection() == ConnectionState::SecureReady
+        });
+
+        let (full_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(full_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+        minter.drain_events();
+
+        first.handle.shutdown().unwrap();
+        wait_for(|| minter.connection() == ConnectionState::Waiting);
+        assert_eq!(
+            minter.drain_events(),
+            [
+                WorkerEvent::Closed { attempt_id: 0 },
+                WorkerEvent::Waiting { attempt_id: 1 },
+            ]
+        );
+        let (replacement_input, _) = direct_worker_input();
+        let replacement = join_loopback(replacement_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            replacement.connection() == ConnectionState::SecureReady
+                && minter.connection() == ConnectionState::SecureReady
+        });
+        replacement.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn armed_one_session_minter_retains_occupancy_after_clean_peer_close() {
+        let (minter_input, _) = direct_worker_input();
+        let (prepared, capability) = prepare_mint_loopback(minter_input).unwrap();
+        let mut minter = prepared.activate_one_session().unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        minter.drain_events();
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(error(WorkerErrorCategory::Protocol))
+        );
+        assert_eq!(minter.connection(), ConnectionState::SecureReady);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+
+        joiner.shutdown().unwrap();
+        wait_for(|| minter.connection() == ConnectionState::Closed);
+
+        assert_eq!(
+            minter.drain_events(),
+            [WorkerEvent::Closed { attempt_id: 0 }]
+        );
+        assert_eq!(
+            minter.worker.as_mut().unwrap().replace_attempt(),
+            Err(error(WorkerErrorCategory::Protocol))
+        );
+        assert_eq!(minter.connection(), ConnectionState::Closed);
+        assert_eq!(minter.attempt_id(), 0);
+        assert!(minter.drain_events().is_empty());
+        let (replacement_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(replacement_input, &capability.uri()),
+            Err(JoinError::Full)
+        ));
+        assert_eq!(minter.connection(), ConnectionState::Closed);
+        assert!(minter.drain_events().is_empty());
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn clean_minter_close_leaves_the_joiner_closed_without_failure() {
+        let (minter_input, _) = direct_worker_input();
+        let (minter, capability) = mint_loopback(minter_input).unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let mut joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+        joiner.drain_events();
+
+        minter.shutdown().unwrap();
+        wait_for(|| joiner.connection() == ConnectionState::Closed);
+
+        assert_eq!(joiner.worker_error(), None);
+        assert_eq!(
+            joiner.drain_events(),
+            [WorkerEvent::Closed { attempt_id: 0 }]
+        );
+        joiner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn queued_capture_mute_and_finish_survive_clean_close_and_replacement() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        joiner.handle.drain_events();
+
+        minter.handle.shutdown().unwrap();
+        wait_for(|| joiner.handle.connection() == ConnectionState::Closed);
+        joiner.handle.drain_events();
+
+        for signalling_error in [
+            joiner.handle.create_offer().unwrap_err(),
+            joiner.handle.accept_offer("unused".to_owned()).unwrap_err(),
+            joiner
+                .handle
+                .accept_answer("unused".to_owned())
+                .unwrap_err(),
+        ] {
+            assert_eq!(signalling_error.category, WorkerErrorCategory::Protocol);
+        }
+        let control = joiner.handle.control();
+        let admission = Admission::new();
+        let reservation = test_reservation(&admission, Instant::now(), Duration::from_secs(1));
+        let stale = DirectAttemptIdentity {
+            lease: reservation.lease(),
+            attempt_id: joiner.handle.attempt_id() + 1,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(control.accept_direct_offer(stale.lease, "unused".to_owned())),
+            Err(RejectReason::LocalSetup)
+        ));
+        runtime.block_on(control.attach_reservation(stale, reservation));
+        runtime.block_on(control.retire(stale));
+        assert_eq!(joiner.handle.connection(), ConnectionState::Closed);
+        assert_eq!(joiner.handle.worker_error(), None);
+
+        joiner.handle.push_samples(&pcm_frame(0)).unwrap();
+        joiner.handle.set_muted(true).unwrap();
+        joiner.handle.finish().unwrap();
+        joiner.handle.barrier().unwrap();
+
+        assert_eq!(joiner.handle.connection(), ConnectionState::Closed);
+        assert_eq!(joiner.handle.worker_error(), None);
+        assert!(!joiner.handle.muted());
+        assert!(joiner.handle.drain_events().is_empty());
+
+        joiner.handle.replace_attempt().unwrap();
+
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        assert_eq!(joiner.handle.worker_error(), None);
+        assert_eq!(
+            joiner.handle.drain_events(),
+            [WorkerEvent::Waiting { attempt_id: 1 }]
+        );
+        joiner.handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn external_failure_deliberately_fails_a_closed_worker() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        minter.handle.shutdown().unwrap();
+        wait_for(|| joiner.handle.connection() == ConnectionState::Closed);
+        joiner.handle.drain_events();
+        let worker_error = error(WorkerErrorCategory::Signalling);
+
+        joiner.handle.control().fail(worker_error);
+        wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
+
+        assert_eq!(joiner.handle.worker_error(), Some(worker_error));
+        assert_eq!(
+            joiner.handle.drain_events(),
+            [WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }]
+        );
+        assert_eq!(joiner.handle.shutdown().unwrap_err(), worker_error);
+    }
+
+    #[test]
+    fn lossless_capture_push_reports_bounded_acceptance_without_overflow() {
+        let (capture, mut captured) = HeapRb::<f32>::new(2).split();
+        let (_event_producer, events) = HeapRb::<WorkerEvent>::new(1).split();
+        let (commands, mut received) = unbounded_channel();
+        let outbound_overflows = Arc::new(AtomicU64::new(0));
+        let mut handle = Handle {
+            capture,
+            commands,
+            events,
+            state: Arc::new(PublishedState::new(Role::Joiner)),
+            one_session_occupancy: Arc::new(Mutex::new(None)),
+            outbound_overflows: outbound_overflows.clone(),
+            playout_overflows: Arc::new(AtomicU64::new(0)),
+            local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
+            capture_finished: false,
+            thread: None,
+        };
+        let samples = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let mut accepted = 0;
+        let mut actual = Vec::new();
+
+        while accepted < samples.len() {
+            accepted += handle.push_samples_lossless(&samples[accepted..]).unwrap();
+            actual.extend(std::iter::from_fn(|| captured.try_pop()));
+        }
+        handle.finish().unwrap();
+
+        assert_eq!(actual, samples);
+        assert_eq!(outbound_overflows.load(Ordering::Relaxed), 0);
+        for expected in [2, 2, 1] {
+            assert!(matches!(
+                received.try_recv().unwrap(),
+                Command::CaptureReady(count) if count == expected
+            ));
+        }
+        assert!(matches!(received.try_recv().unwrap(), Command::Finish));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn direct_handle_publishes_exact_state_seats_mute_counters_and_events() {
+        let (minter_input, _, minter_overflows) = direct_worker_input_with_playout(1);
+        let (mut minter, capability) = mint_loopback(minter_input).unwrap();
+        let (joiner_input, _) = direct_worker_input();
+        let mut joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
+        wait_for(|| {
+            minter.connection() == ConnectionState::SecureReady
+                && joiner.connection() == ConnectionState::SecureReady
+        });
+
+        assert_eq!((minter.local_seat(), minter.peer_seat()), (0, 1));
+        assert_eq!((joiner.local_seat(), joiner.peer_seat()), (1, 0));
+        assert!(!minter.muted());
+        assert!(!joiner.peer_muted());
+        assert_eq!(minter.gaps(), 0);
+        assert_eq!(joiner.gaps(), 0);
+        assert_eq!(minter.outbound_overflows(), 0);
+        assert_eq!(joiner.playout_overflows(), 0);
+        assert!(minter.drain_events().contains(&WorkerEvent::SecureReady {
+            attempt_id: 0,
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: false,
+        }));
+        assert!(joiner.drain_events().contains(&WorkerEvent::SecureReady {
+            attempt_id: 0,
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted: false,
+        }));
+
+        joiner.set_muted(true).unwrap();
+        wait_for(|| minter.peer_muted());
+        assert!(joiner.muted());
+        assert!(minter.drain_events().contains(&WorkerEvent::PeerMuted {
+            attempt_id: 0,
+            muted: true,
+        }));
+        joiner.set_muted(false).unwrap();
+        joiner.push_samples(&pcm_frame(0)).unwrap();
+        wait_for(|| minter.playout_overflows() == 447);
+        assert_eq!(minter_overflows.load(Ordering::Relaxed), 447);
+        assert_eq!(minter.gaps(), 0);
+
+        joiner
+            .push_samples(&vec![0.0; MIN_RING_CAPACITY + 137])
+            .unwrap();
+        assert_eq!(joiner.outbound_overflows(), 137);
+        assert_eq!(joiner.worker_error(), None);
+        joiner.shutdown().unwrap();
+        minter.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unexpected_signalling_failures_publish_redacted_failure_and_shutdown_error() {
+        for (failure, category) in [
+            (
+                SignallingTestFailure::Accept,
+                WorkerErrorCategory::Signalling,
+            ),
+            (SignallingTestFailure::TaskPanic, WorkerErrorCategory::Panic),
+            (
+                SignallingTestFailure::ThreadPanic,
+                WorkerErrorCategory::Panic,
+            ),
+        ] {
+            let (input, _) = direct_worker_input();
+            let (mut minter, capability) = mint_loopback(input).unwrap();
+            minter.signalling.as_ref().unwrap().inject(failure);
+
+            wait_for(|| minter.connection() == ConnectionState::Failed);
+            let worker_error = error(category);
+            assert_eq!(minter.worker_error(), Some(worker_error));
+            assert!(minter.drain_events().contains(&WorkerEvent::Failed {
+                attempt_id: 0,
+                error: worker_error,
+            }));
+            for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
+                assert!(!diagnostic.contains(&capability.uri()));
+                assert!(diagnostic.len() < 96);
+            }
+            assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        }
+    }
+
+    #[test]
+    fn direct_shutdown_joins_before_connection_during_reservation_and_after_ready() {
+        let (input, _) = direct_worker_input();
+        let (before, capability) = mint_loopback(input).unwrap();
+        let started = Instant::now();
+        before.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let (stale_input, _) = direct_worker_input();
+        assert!(matches!(
+            join_loopback(stale_input, &capability.uri()),
+            Err(JoinError::Setup)
+        ));
+
+        let (input, _) = direct_worker_input();
+        let (during, capability) = mint_loopback(input).unwrap();
+        let reserving = spawn_worker(Role::Joiner);
+        let offer = reserving.handle.create_offer().unwrap();
+        assert!(matches!(
+            bootstrap_offer(capability.capability.clone(), offer),
+            JoinOutcome::Answer(_)
+        ));
+        let started = Instant::now();
+        during.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        reserving.handle.shutdown().unwrap();
+
+        let (input, _) = direct_worker_input();
+        let (ready_minter, capability) = mint_loopback(input).unwrap();
+        let (input, _) = direct_worker_input();
+        let ready_joiner = join_loopback(input, &capability.uri()).unwrap();
+        wait_for(|| {
+            ready_minter.connection() == ConnectionState::SecureReady
+                && ready_joiner.connection() == ConnectionState::SecureReady
+        });
+        let started = Instant::now();
+        ready_joiner.shutdown().unwrap();
+        ready_minter.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(750));
+    }
+
+    #[test]
+    fn expired_lease_and_stale_retire_cannot_mutate_a_newer_attempt() {
+        let trace = Trace::default();
+        let (input, _) = direct_worker_input();
+        let worker = start_dormant_traced(input.into_worker(Role::Minter), trace).unwrap();
+        let control = worker.control();
+        let admission = Admission::new();
+        let first_reservation =
+            test_reservation(&admission, Instant::now(), Duration::from_millis(200));
+        let first_lease = first_reservation.lease();
+        let first_joiner = spawn_worker(Role::Joiner);
+        let first_offer = first_joiner.handle.create_offer().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let first = runtime
+            .block_on(control.accept_direct_offer(first_lease, first_offer))
+            .unwrap();
+        wait_for(|| worker.attempt_id() != first.identity.attempt_id);
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+
+        let second_reservation =
+            test_reservation(&admission, Instant::now(), Duration::from_millis(200));
+        let second_lease = second_reservation.lease();
+        let second_joiner = spawn_worker(Role::Joiner);
+        let second_offer = second_joiner.handle.create_offer().unwrap();
+        let second = runtime
+            .block_on(control.accept_direct_offer(second_lease, second_offer))
+            .unwrap();
+        assert_ne!(first.identity.attempt_id, second.identity.attempt_id);
+        assert_ne!(first.identity.lease, second.identity.lease);
+
+        runtime.block_on(control.attach_reservation(first.identity, first_reservation));
+        runtime.block_on(control.attach_reservation(second.identity, second_reservation));
+        runtime.block_on(control.retire(first.identity));
+        assert_eq!(worker.attempt_id(), second.identity.attempt_id);
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        assert_eq!(worker.worker_error(), None);
+
+        wait_for(|| worker.attempt_id() != second.identity.attempt_id);
+        assert_eq!(worker.connection(), ConnectionState::Waiting);
+        first_joiner.handle.shutdown().unwrap();
+        second_joiner.handle.shutdown().unwrap();
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn authenticated_invalid_answers_are_rejected_before_application_and_attempts_recover() {
+        for (answer_fixture, expected) in [
+            (AnswerFixture::Malformed, RejectReason::MalformedSdp),
+            (AnswerFixture::Unsupported, RejectReason::UnsupportedSdp),
+        ] {
+            let mut joiner = spawn_worker(Role::Joiner);
+            let (capability, invalid_server) = spawn_authenticated_answer_server(answer_fixture);
+
+            assert_eq!(
+                bootstrap_and_apply_answer(&joiner.handle, capability),
+                Err(JoinError::Rejected(expected))
+            );
+            let invalid_minter = invalid_server.join().unwrap();
+            assert!(!joiner.trace.entries().contains(&RouteTrace::AnswerApplied));
+            assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+            assert_eq!(joiner.handle.worker_error(), None);
+            invalid_minter.handle.shutdown().unwrap();
+
+            joiner.handle.replace_attempt().unwrap();
+            let (capability, valid_server) =
+                spawn_authenticated_answer_server(AnswerFixture::Valid);
+            bootstrap_and_apply_answer(&joiner.handle, capability).unwrap();
+            let valid_minter = valid_server.join().unwrap();
+            wait_ready(&joiner.handle, &valid_minter.handle);
+            assert_eq!(
+                joiner
+                    .trace
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, RouteTrace::AnswerApplied))
+                    .count(),
+                1
+            );
+            shutdown_pair(joiner, valid_minter);
+        }
+    }
+
+    #[test]
+    fn multi_socket_workers_route_with_the_exact_transmit_source_and_receive_destination() {
+        let bind_sockets = || {
+            (0..2)
+                .map(|_| {
+                    let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    socket
+                })
+                .collect()
+        };
+        let joiner = spawn_worker_with_sockets(
+            Role::Joiner,
+            vec![Ipv4Addr::LOCALHOST],
+            bind_sockets(),
+            false,
+        );
+        let minter = spawn_worker_with_sockets(
+            Role::Minter,
+            vec![Ipv4Addr::LOCALHOST],
+            bind_sockets(),
+            false,
+        );
+        let address_count = 2;
+
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        assert_eq!(joiner.handle.local_addresses().len(), address_count);
+        assert_eq!(minter.handle.local_addresses().len(), address_count);
+        for fixture in [&joiner, &minter] {
+            let local_addresses = fixture.handle.local_addresses();
+            let entries = fixture.trace.entries();
+            assert!(entries.iter().any(|entry| matches!(
+                entry,
+                RouteTrace::Transmit { source, .. } if *source == local_addresses[1]
+            )));
+            assert!(entries.iter().any(|entry| matches!(
+                entry,
+                RouteTrace::Receive { destination, .. } if *destination == local_addresses[1]
+            )));
+        }
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn two_isolated_workers_negotiate_validated_sdp_and_publish_fixed_seats() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        assert_eq!(
+            (joiner.handle.local_seat(), joiner.handle.peer_seat()),
+            (1, 0)
+        );
+        assert_eq!(
+            (minter.handle.local_seat(), minter.handle.peer_seat()),
+            (0, 1)
+        );
+        assert!(
+            joiner
+                .handle
+                .drain_events()
+                .contains(&WorkerEvent::SecureReady {
+                    attempt_id: 0,
+                    local_seat: 1,
+                    peer_seat: 0,
+                    peer_muted: false,
+                })
+        );
+        assert!(
+            minter
+                .handle
+                .drain_events()
+                .contains(&WorkerEvent::SecureReady {
+                    attempt_id: 0,
+                    local_seat: 0,
+                    peer_seat: 1,
+                    peer_muted: false,
+                })
+        );
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn fair_timer_progress_reaches_readiness_under_sustained_command_and_udp_load() {
+        let joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        let stop = Arc::new(AtomicBool::new(false));
+        let load_finished = Arc::new(AtomicBool::new(false));
+        let command_stop = stop.clone();
+        let command_finished = load_finished.clone();
+        let joiner_commands = joiner.handle.commands.clone();
+        let minter_commands = minter.handle.commands.clone();
+        let command_load = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !command_stop.load(Ordering::Acquire) {
+                for _ in 0..16 {
+                    let _ = joiner_commands.send(Command::Finish);
+                    let _ = minter_commands.send(Command::Finish);
+                }
+                thread::sleep(Duration::from_micros(100));
+            }
+            command_finished.store(true, Ordering::Release);
+        });
+        let udp_stop = stop.clone();
+        let joiner_address = joiner.handle.local_address();
+        let minter_address = minter.handle.local_address();
+        let udp_load = thread::spawn(move || {
+            let socket = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            while !udp_stop.load(Ordering::Acquire) {
+                let _ = socket.send_to(b"load", joiner_address);
+                let _ = socket.send_to(b"load", minter_address);
+                thread::sleep(Duration::from_micros(100));
+            }
+        });
+
+        negotiate(&joiner.handle, &minter.handle);
+        let deadline = Instant::now() + DEADLINE;
+        let ready_under_load = loop {
+            if joiner.handle.connection() == ConnectionState::SecureReady
+                && minter.handle.connection() == ConnectionState::SecureReady
+            {
+                break true;
+            }
+            if load_finished.load(Ordering::Acquire) || Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        stop.store(true, Ordering::Release);
+        command_load.join().unwrap();
+        udp_load.join().unwrap();
+
+        assert!(ready_under_load, "readiness stalled behind sustained load");
+        assert!(joiner.trace.entries().contains(&RouteTrace::Timeout));
+        assert!(minter.trace.entries().contains(&RouteTrace::Timeout));
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn reference_pcm_crosses_real_udp_srtp_into_ahead_lanes() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        joiner.handle.push_samples(&pcm_frame(99)).unwrap();
+        joiner.handle.barrier().unwrap();
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let frame = pcm_frame(0);
+        let expected = expected_ahead(&frame);
+
+        for chunk in [&frame[..1], &frame[1..137], &frame[137..]] {
+            joiner.handle.push_samples(chunk).unwrap();
+        }
+        joiner.handle.finish().unwrap();
+        let playout = minter.playout.as_mut().unwrap();
+        wait_for(|| playout.occupied_len() == expected.len());
+        let actual = std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>();
+
+        assert_eq!(actual, expected);
+        assert_eq!(minter.handle.gaps(), 0);
+        assert_eq!(joiner.handle.outbound_overflows(), 0);
+        assert_eq!(minter.handle.playout_overflows(), 0);
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn engine_timer_wakeups_drive_ice_dtls_and_trace_exact_udp_routes() {
+        let joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        for (fixture, peer) in [(&joiner, &minter), (&minter, &joiner)] {
+            let entries = fixture.trace.entries();
+            assert!(entries.contains(&RouteTrace::Timeout));
+            assert!(entries.iter().any(|entry| matches!(
+                entry,
+                RouteTrace::Transmit {
+                    protocol: Protocol::Udp,
+                    source,
+                    destination,
+                    ..
+                } if *source == fixture.handle.local_address()
+                    && *destination == peer.handle.local_address()
+            )));
+            assert!(entries.iter().any(|entry| matches!(
+                entry,
+                RouteTrace::Receive {
+                    protocol: Protocol::Udp,
+                    source,
+                    destination,
+                } if *source == peer.handle.local_address()
+                    && *destination == fixture.handle.local_address()
+            )));
+        }
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn fifo_mute_commands_publish_ordered_peer_transitions() {
+        let joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        minter.handle.drain_events();
+
+        joiner.handle.set_muted(true).unwrap();
+        joiner.handle.set_muted(false).unwrap();
+        joiner.handle.set_muted(true).unwrap();
+        let mut transitions = Vec::new();
+        wait_for(|| {
+            transitions.extend(
+                minter
+                    .handle
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|event| {
+                        if let WorkerEvent::PeerMuted { muted, .. } = event {
+                            Some(muted)
+                        } else {
+                            None
+                        }
+                    }),
+            );
+            transitions.len() == 3
+        });
+
+        assert_eq!(transitions, [true, false, true]);
+        assert!(joiner.handle.muted());
+        assert!(minter.handle.peer_muted());
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn attempt_generations_tag_events_and_reject_stale_signalling_without_mutation() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        assert_eq!(joiner.handle.attempt_id(), 0);
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        assert_eq!(joiner.handle.attempt_id(), 1);
+        let (sender, receiver) = sync_channel(1);
+        joiner
+            .handle
+            .send(Command::CreateOffer {
+                attempt_id: 0,
+                reply: sender,
+            })
+            .unwrap();
+        let stale_reply = receive_reply(receiver).unwrap();
+        assert_eq!(stale_reply.attempt_id, 0);
+        assert_eq!(
+            stale_reply.result.unwrap_err().category,
+            WorkerErrorCategory::Protocol
+        );
+        joiner.handle.barrier().unwrap();
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        assert_eq!(joiner.handle.worker_error(), None);
+
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let events = joiner.handle.drain_events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 0, .. }))
+        );
+        assert!(events.contains(&WorkerEvent::Waiting { attempt_id: 1 }));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
+        );
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn invalid_signalling_fails_only_the_attempt_and_replacement_exchanges_fresh_media() {
+        let mut minter = spawn_worker(Role::Minter);
+        let signalling_error = minter
+            .handle
+            .accept_offer("not SDP".to_owned())
+            .unwrap_err();
+        assert_eq!(signalling_error.category, WorkerErrorCategory::Signalling);
+        wait_for(|| minter.handle.connection() == ConnectionState::Failed);
+        assert_eq!(minter.handle.worker_error(), Some(signalling_error));
+
+        minter.handle.replace_attempt().unwrap();
+        let mut joiner = spawn_worker(Role::Joiner);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let frame = pcm_frame(3);
+        let expected = expected_ahead(&frame);
+        joiner.handle.push_samples(&frame).unwrap();
+        joiner.handle.finish().unwrap();
+        let playout = minter.playout.as_mut().unwrap();
+        wait_for(|| playout.occupied_len() == expected.len());
+        assert_eq!(
+            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
+            expected
+        );
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn engine_attempt_error_can_be_replaced_without_restarting_the_worker() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let offerer = spawn_worker(Role::Joiner);
+        let offer = offerer.handle.create_offer().unwrap();
+
+        let engine_error = joiner.handle.accept_offer(offer).unwrap_err();
+        assert_eq!(engine_error.category, WorkerErrorCategory::Engine);
+        wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
+        assert_eq!(joiner.handle.create_offer().unwrap_err(), engine_error);
+
+        joiner.handle.replace_attempt().unwrap();
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        shutdown_pair(joiner, minter);
+        offerer.handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn fingerprint_mismatch_fails_and_both_workers_recover_on_the_same_sockets() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        let joiner_address = joiner.handle.local_address();
+        let minter_address = minter.handle.local_address();
+        let offer = substitute_fingerprint(&joiner.handle.create_offer().unwrap());
+        let answer = minter.handle.accept_offer(offer).unwrap();
+        joiner.handle.accept_answer(answer).unwrap();
+
+        wait_for(|| minter.handle.connection() == ConnectionState::Failed);
+        let engine_error = error(WorkerErrorCategory::Engine);
+        assert!(minter.handle.drain_events().contains(&WorkerEvent::Failed {
+            attempt_id: 0,
+            error: engine_error,
+        }));
+        assert_eq!(minter.handle.worker_error(), Some(engine_error));
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        assert_eq!(joiner.handle.local_address(), joiner_address);
+        assert_eq!(minter.handle.local_address(), minter_address);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        let started = Instant::now();
+        shutdown_pair(joiner, minter);
+        assert!(started.elapsed() < Duration::from_millis(750));
+    }
+
+    #[test]
+    fn failed_worker_shutdown_commands_and_joins_within_a_short_deadline() {
+        let minter = spawn_worker(Role::Minter);
+        let signalling_error = minter
+            .handle
+            .accept_offer("not SDP".to_owned())
+            .unwrap_err();
+        wait_for(|| minter.handle.connection() == ConnectionState::Failed);
+        let started = Instant::now();
+
+        assert_eq!(minter.handle.shutdown().unwrap_err(), signalling_error);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn validated_sdp_with_multiple_remote_candidates_can_select_a_reachable_route() {
+        let joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        let offer = add_second_candidate(&joiner.handle.create_offer().unwrap());
+
+        let answer = minter.handle.accept_offer(offer).unwrap();
+        joiner.handle.accept_answer(answer).unwrap();
+        wait_ready(&joiner.handle, &minter.handle);
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn candidate_route_errors_are_ignored_for_stun_or_teardown_only() {
+        let mut stun = [0_u8; 20];
+        stun[0..2].copy_from_slice(&1_u16.to_be_bytes());
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        let close_notify = [21, 0xfe, 0xfd, 0];
+        assert!(is_stun(&stun));
+        assert!(!is_stun(&close_notify));
+        assert!(!is_stun(&stun[..19]));
+
+        for errno in [
+            Errno::CONNREFUSED,
+            Errno::CONNRESET,
+            Errno::HOSTDOWN,
+            Errno::HOSTUNREACH,
+            Errno::NETDOWN,
+            Errno::NETUNREACH,
+        ] {
+            let route_error = || io::Error::from_raw_os_error(errno.raw_os_error());
+            assert_eq!(
+                classify_send_result(SendPhase::Active, &close_notify, Err(route_error()),),
+                Err(error(WorkerErrorCategory::Io))
+            );
+            assert_eq!(
+                classify_send_result(SendPhase::Teardown, &close_notify, Err(route_error()),),
+                Ok(())
+            );
+            assert_eq!(
+                classify_send_result(SendPhase::Active, &stun, Err(route_error())),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn local_send_failures_remain_fatal_in_active_and_teardown() {
+        let close_notify = [21, 0xfe, 0xfd, 0];
+        for phase in [SendPhase::Active, SendPhase::Teardown] {
+            assert_eq!(
+                classify_send_result(
+                    phase,
+                    &close_notify,
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local socket fault",
+                    )),
+                ),
+                Err(error(WorkerErrorCategory::Io))
+            );
+            assert_eq!(
+                classify_send_result(phase, &close_notify, Ok(close_notify.len() - 1)),
+                Err(error(WorkerErrorCategory::Io))
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_udp_is_silently_dropped_before_and_after_negotiation() {
+        let joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        let stranger = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        stranger
+            .send_to(b"pre-SDP stranger", joiner.handle.local_address())
+            .unwrap();
+        joiner.handle.barrier().unwrap();
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        stranger
+            .send_to(b"post-SDP stranger", joiner.handle.local_address())
+            .unwrap();
+        joiner.handle.barrier().unwrap();
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.handle.worker_error(), None);
+
+        shutdown_pair(joiner, minter);
+
+        let local: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        let wrong_protocol = Transmit {
+            proto: Protocol::Tcp,
+            source: local,
+            destination: remote,
+            contents: DatagramSend::from(Vec::new()),
+        };
+        assert_eq!(
+            validate_transmit(&wrong_protocol, &[local], &[remote])
+                .unwrap_err()
+                .category,
+            WorkerErrorCategory::Protocol
+        );
+        let wrong_source = Transmit {
+            proto: Protocol::Udp,
+            source: remote,
+            destination: remote,
+            contents: DatagramSend::from(Vec::new()),
+        };
+        assert_eq!(
+            validate_transmit(&wrong_source, &[local], &[remote])
+                .unwrap_err()
+                .category,
+            WorkerErrorCategory::Routing
+        );
+        let wrong_destination = Transmit {
+            proto: Protocol::Udp,
+            source: local,
+            destination: local,
+            contents: DatagramSend::from(Vec::new()),
+        };
+        assert_eq!(
+            validate_transmit(&wrong_destination, &[local], &[remote])
+                .unwrap_err()
+                .category,
+            WorkerErrorCategory::Routing
+        );
+    }
+
+    #[test]
+    fn replacing_before_negotiation_stays_joinable_without_a_transmit_route() {
+        let mut joiner = spawn_worker(Role::Joiner);
+
+        joiner.handle.replace_attempt().unwrap();
+
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        joiner.handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn replacement_ignores_close_notify_route_loss_and_builds_one_fresh_attempt() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let trace = joiner.trace.clone();
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+
+        joiner.handle.replace_attempt().unwrap();
+
+        assert!(!trace.teardown_close_notify_error_pending());
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        assert_eq!(joiner.handle.worker_error(), None);
+        assert_eq!(joiner.handle.attempt_id(), 1);
+        assert!(trace.entries().iter().any(|entry| matches!(
+            entry,
+            RouteTrace::Transmit {
+                close_notify: true,
+                ..
+            }
+        )));
+        assert_eq!(
+            trace
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, RouteTrace::EngineConstructed))
+                .count(),
+            1
+        );
+        joiner.handle.create_offer().unwrap();
+        joiner.handle.shutdown().unwrap();
+        let _ = minter.handle.shutdown();
+    }
+
+    #[test]
+    fn fresh_post_replacement_media_matches_the_exact_render_oracle() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        joiner.handle.push_samples(&pcm_frame(0)).unwrap();
+        joiner.handle.finish().unwrap();
+        let playout = minter.playout.as_mut().unwrap();
+        wait_for(|| !playout.is_empty());
+        while playout.try_pop().is_some() {}
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let fresh = pcm_frame(4);
+        let expected = expected_ahead(&fresh);
+        joiner.handle.push_samples(&fresh).unwrap();
+        joiner.handle.finish().unwrap();
+        wait_for(|| playout.occupied_len() == expected.len());
+
+        assert_eq!(
+            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
+            expected
+        );
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn replacing_both_attempts_drops_stale_media_control_and_capture_state() {
+        let mut joiner = spawn_worker_with_live_renderer(Role::Joiner, true);
+        let mut minter = spawn_worker_with_live_renderer(Role::Minter, true);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let joiner_address = joiner.handle.local_address();
+        let minter_address = minter.handle.local_address();
+
+        joiner.handle.push_samples(&pcm_frame(0)).unwrap();
+        joiner.handle.push_samples(&pcm_frame(1)[..137]).unwrap();
+        joiner.handle.barrier().unwrap();
+        minter.handle.set_muted(true).unwrap();
+        wait_for(|| joiner.handle.peer_muted());
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+
+        assert_eq!(joiner.handle.local_address(), joiner_address);
+        assert_eq!(minter.handle.local_address(), minter_address);
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+        assert_eq!(minter.handle.connection(), ConnectionState::Waiting);
+        assert!(!joiner.handle.muted());
+        assert!(!joiner.handle.peer_muted());
+        assert!(!minter.handle.muted());
+        assert!(!minter.handle.peer_muted());
+        assert_eq!(joiner.handle.gaps(), 0);
+        let mut stale_output = [1.0; 960];
+        minter.renderer.as_mut().unwrap().render(&mut stale_output);
+        assert_eq!(stale_output, [0.0; 960]);
+
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        joiner.handle.push_samples(&pcm_frame(2)).unwrap();
+        joiner.handle.barrier().unwrap();
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn same_socket_late_attempt_datagrams_are_authenticated_or_dropped() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        minter.handle.push_samples(&pcm_frame(6)).unwrap();
+        minter.handle.barrier().unwrap();
+        let late_datagram = minter
+            .trace
+            .entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                RouteTrace::Transmit { contents, .. }
+                    if contents.len() >= 12
+                        && contents[0] >> 6 == 2
+                        && contents[1] & 0x7f == 111 =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .expect("old attempt must transmit encrypted RTP");
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        minter.handle.send_raw(late_datagram.to_vec()).unwrap();
+        joiner.handle.barrier().unwrap();
+
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.handle.worker_error(), None);
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn stale_old_remote_datagrams_are_dropped_after_replacement() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let old_minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &old_minter.handle);
+        wait_ready(&joiner.handle, &old_minter.handle);
+        let old_remote = old_minter.handle.local_address();
+
+        joiner.handle.replace_attempt().unwrap();
+        let _ = old_minter.handle.shutdown();
+        let stale_sender = StdUdpSocket::bind(old_remote).unwrap();
+        let new_minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &new_minter.handle);
+        wait_ready(&joiner.handle, &new_minter.handle);
+        stale_sender
+            .send_to(b"stale old attempt", joiner.handle.local_address())
+            .unwrap();
+        joiner.handle.barrier().unwrap();
+
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.handle.worker_error(), None);
+        shutdown_pair(joiner, new_minter);
+    }
+
+    #[test]
+    fn muted_capture_is_discarded_and_sender_resets_at_both_boundaries() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let stale = pcm_frame(0);
+        let muted = pcm_frame(1);
+        let fresh = pcm_frame(2);
+        let expected = expected_ahead(&fresh);
+
+        joiner.handle.push_samples(&stale[..137]).unwrap();
+        joiner.handle.set_muted(true).unwrap();
+        joiner.handle.push_samples(&muted).unwrap();
+        joiner.handle.set_muted(false).unwrap();
+        joiner.handle.push_samples(&fresh).unwrap();
+        joiner.handle.finish().unwrap();
+
+        let playout = minter.playout.as_mut().unwrap();
+        wait_for(|| playout.occupied_len() == expected.len());
+        assert_eq!(
+            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
+            expected
+        );
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn shutdown_drains_close_notify_and_joins_within_a_short_deadline() {
+        let joiner = spawn_worker(Role::Joiner);
+        let minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let trace = joiner.trace.clone();
+        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+        let started = Instant::now();
+
+        joiner.handle.shutdown().unwrap();
+
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!trace.teardown_close_notify_error_pending());
+        assert!(trace.entries().iter().any(|entry| matches!(
+            entry,
+            RouteTrace::Transmit {
+                close_notify: true,
+                ..
+            }
+        )));
+        minter.handle.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(750));
+    }
+}

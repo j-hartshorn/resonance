@@ -167,7 +167,7 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
+        "At most five --input-file arguments are allowed.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 }
 
@@ -189,7 +189,7 @@ fn network_flags_conflict_with_input_file_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
+        "Network mode cannot be combined with --input-file or --render-to.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
 }
 
@@ -204,8 +204,58 @@ fn headless_without_source_is_a_usage_error_before_audio_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n"
+        "--headless requires --source.\nUsage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --port PORT --peer ADDR:PORT [--seat N]\n       resonance --port PORT --peer ADDR:PORT --headless --source FILE [--sink FILE] [--events FILE] [--seat N]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)\n"
     );
+}
+
+#[test]
+fn direct_headless_conflict_is_a_usage_error_before_setup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .args([
+            "--headless",
+            "--source",
+            "in.wav",
+            "--mint-link",
+            "mint.link",
+            "--join-link",
+            "join.link",
+        ])
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("--mint-link and --join-link are mutually exclusive.\n"));
+}
+
+#[test]
+fn direct_join_missing_link_exits_one_without_audio_hardware() {
+    let dir = temp_dir("direct_missing_link");
+    let source = dir.join("source.wav");
+    let missing = dir.join("missing.link");
+    write_noise_wav(&source, 0.0, 0.01, 0.01);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+        .arg("--headless")
+        .arg("--source")
+        .arg(&source)
+        .arg("--join-link")
+        .arg(&missing)
+        .output()
+        .expect("failed to run resonance");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not join the direct link"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("device"),
+        "direct mode touched audio hardware: {stderr}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

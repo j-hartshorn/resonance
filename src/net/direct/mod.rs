@@ -1,0 +1,46 @@
+#[allow(dead_code)]
+mod bootstrap;
+#[allow(dead_code)]
+mod capability;
+#[allow(dead_code)]
+mod control;
+#[allow(dead_code)]
+mod engine;
+#[allow(dead_code)]
+mod runtime;
+
+#[allow(unused_imports)]
+pub(crate) use bootstrap::RejectReason;
+#[allow(unused_imports)]
+pub(crate) use capability::{Cleanup, FileError};
+#[allow(unused_imports)]
+pub(crate) use runtime::{
+    ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,
+    SessionInput, WorkerError, WorkerErrorCategory, WorkerEvent, discover_ipv4_addresses, join,
+    join_file, join_loopback, join_loopback_file, mint_loopback, prepare_mint,
+    prepare_mint_loopback,
+};
+#[allow(dead_code)]
+mod sdp;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    Minter,
+    Joiner,
+}
+
+impl Role {
+    fn local_seat(self) -> u8 {
+        match self {
+            Self::Minter => 0,
+            Self::Joiner => 1,
+        }
+    }
+
+    fn expected_peer_seat(self) -> u8 {
+        match self {
+            Self::Minter => 1,
+            Self::Joiner => 0,
+        }
+    }
+}
