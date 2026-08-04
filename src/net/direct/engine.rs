@@ -81,6 +81,7 @@ pub(super) enum EngineEvent {
         local_seat: u8,
         peer_seat: u8,
         peer_muted: bool,
+        peer_address: SocketAddr,
     },
     PeerMuted(bool),
     Media {
@@ -105,6 +106,7 @@ pub(super) struct Engine {
     transport_connected: bool,
     local_initial_written: bool,
     peer_initial_received: bool,
+    authenticated_peer_address: Option<SocketAddr>,
     local_muted: bool,
     peer_muted: bool,
     ready: bool,
@@ -163,6 +165,7 @@ impl Engine {
             transport_connected: false,
             local_initial_written: false,
             peer_initial_received: false,
+            authenticated_peer_address: None,
             local_muted: false,
             peer_muted: false,
             ready: false,
@@ -236,7 +239,7 @@ impl Engine {
         let close_notify = contents.starts_with(&[21, 0xfe, 0xfd]);
         let result = self.rtc.handle_input(Input::Receive(now, receive));
         self.receiving_close_notify = close_notify && result.is_ok();
-        let drained = self.drain();
+        let drained = self.drain_from(Some(source));
         self.receiving_close_notify = false;
         match result {
             Ok(()) => drained,
@@ -255,6 +258,11 @@ impl Engine {
 
     pub(super) fn advance_now(&mut self, now: Instant) {
         self.now = self.now.max(now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_audio_sender(&mut self) {
+        self.audio_mid = None;
     }
 
     pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
@@ -358,12 +366,16 @@ impl Engine {
     }
 
     fn drain(&mut self) -> Result<(), Error> {
+        self.drain_from(None)
+    }
+
+    fn drain_from(&mut self, receive_source: Option<SocketAddr>) -> Result<(), Error> {
         let mut queued = VecDeque::new();
         loop {
             self.poll_to_timeout(&mut queued)?;
             let mut rtc_mutation = None;
             while let Some(event) = queued.pop_front() {
-                match self.apply_event(event)? {
+                match self.apply_event_from(event, receive_source)? {
                     EventEffect::None => {}
                     EventEffect::RtcMutation(result) => {
                         rtc_mutation = Some(result);
@@ -398,7 +410,16 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn apply_event(&mut self, event: Event) -> Result<EventEffect, Error> {
+        self.apply_event_from(event, None)
+    }
+
+    fn apply_event_from(
+        &mut self,
+        event: Event,
+        receive_source: Option<SocketAddr>,
+    ) -> Result<EventEffect, Error> {
         match event {
             Event::Connected => {
                 if self.rtc.direct_api().dtls_protocol_version() != Some(ProtocolVersion::DTLS1_2) {
@@ -413,7 +434,7 @@ impl Engine {
             }
             Event::ChannelOpen(channel_id, label) => self.open_control(channel_id, label),
             Event::ChannelData(data) => {
-                self.read_control(data)?;
+                self.read_control_from(data, receive_source)?;
                 Ok(EventEffect::None)
             }
             Event::ChannelClose(_) if self.closing => Ok(EventEffect::None),
@@ -491,7 +512,16 @@ impl Engine {
         Ok(EventEffect::RtcMutation(result))
     }
 
+    #[cfg(test)]
     fn read_control(&mut self, data: ChannelData) -> Result<(), Error> {
+        self.read_control_from(data, None)
+    }
+
+    fn read_control_from(
+        &mut self,
+        data: ChannelData,
+        receive_source: Option<SocketAddr>,
+    ) -> Result<(), Error> {
         if self.control_channel != Some(data.id) || !data.binary {
             return Err(Error::Control);
         }
@@ -501,7 +531,9 @@ impl Engine {
                     && !self.peer_initial_received
                     && seat == self.role.expected_peer_seat() =>
             {
+                let peer_address = receive_source.ok_or(Error::Control)?;
                 self.peer_initial_received = true;
+                self.authenticated_peer_address = Some(peer_address);
                 self.peer_muted = muted;
                 self.maybe_ready();
                 Ok(())
@@ -524,12 +556,16 @@ impl Engine {
             && self.control_channel.is_some()
             && self.local_initial_written
             && self.peer_initial_received
+            && self.authenticated_peer_address.is_some()
         {
             self.ready = true;
             self.events.push(EngineEvent::SecureReady {
                 local_seat: self.role.local_seat(),
                 peer_seat: self.role.expected_peer_seat(),
                 peer_muted: self.peer_muted,
+                peer_address: self
+                    .authenticated_peer_address
+                    .expect("authenticated source checked above"),
             });
         }
     }
@@ -928,11 +964,13 @@ mod tests {
             local_seat: 1,
             peer_seat: 0,
             peer_muted: false,
+            peer_address: pair.right_address,
         }));
         assert!(pair.right_events.contains(&EngineEvent::SecureReady {
             local_seat: 0,
             peer_seat: 1,
             peer_muted: false,
+            peer_address: pair.left_address,
         }));
         assert!(matches!(pair.left.create_offer(), Err(Error::Control)));
         assert_eq!(
@@ -961,11 +999,13 @@ mod tests {
             local_seat: 1,
             peer_seat: 0,
             peer_muted: false,
+            peer_address: pair.right_address,
         }));
         assert!(pair.right_events.contains(&EngineEvent::SecureReady {
             local_seat: 0,
             peer_seat: 1,
             peer_muted: true,
+            peer_address: pair.left_address,
         }));
     }
 
@@ -1431,11 +1471,13 @@ mod tests {
             local_seat: 1,
             peer_seat: 0,
             peer_muted: false,
+            peer_address: fresh.right_address,
         }));
         assert!(fresh.right_events.contains(&EngineEvent::SecureReady {
             local_seat: 0,
             peer_seat: 1,
             peer_muted: false,
+            peer_address: fresh.left_address,
         }));
         assert!(peer_mutes(&fresh.left_events).is_empty());
         assert!(peer_mutes(&fresh.right_events).is_empty());

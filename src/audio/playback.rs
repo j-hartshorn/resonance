@@ -9,7 +9,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use super::batch::{BatchMeta, Feed, META_RING_CAPACITY, MetaConsumer};
-use super::brir::{Brirs, Seat};
+use super::brir::Brirs;
 use super::clip::{ClipError, PreparedClip};
 use super::spatial::{self, ModeBuffers};
 use crate::tuning::{
@@ -212,7 +212,6 @@ pub(crate) struct LivePlayback {
     pub(crate) playback: Playback,
     pub(crate) playout: PlayoutProducer,
     pub(crate) reset: ResetControl,
-    pub(crate) underruns: Arc<AtomicU64>,
 }
 
 /// The hardware-free live render core: the callback plus the seams that feed and observe it.
@@ -225,35 +224,6 @@ pub(crate) struct LiveCore {
 }
 
 impl Playback {
-    pub(crate) fn start(paths: &[PathBuf]) -> Result<Playback, PlaybackError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(PlaybackError::NoDefaultDevice)?;
-        let output_device = device
-            .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        let supported = device
-            .default_output_config()
-            .map_err(PlaybackError::DefaultOutputConfig)?;
-
-        let format = supported.sample_format();
-        ensure_supported_format(format)?;
-        let device_rate = supported.sample_rate();
-        let device_channels = supported.channels().max(1) as usize;
-        let config = supported.config();
-
-        let source = load_source(paths, device_rate)?;
-        let (renderer, handle) =
-            prepare_playback(source, device_rate, device_channels, output_device)?;
-
-        let stream = build_stream(&device, config, format, renderer, handle.shared.clone())?;
-        stream.play().map_err(PlaybackError::PlayStream)?;
-
-        Ok(Playback { stream, handle })
-    }
-
     pub(crate) fn start_live() -> Result<LivePlayback, PlaybackError> {
         let host = cpal::default_host();
         let device = host
@@ -278,7 +248,7 @@ impl Playback {
             renderer,
             playout,
             reset,
-            underruns,
+            ..
         } = prepare_live(
             device_rate,
             device_channels,
@@ -295,7 +265,6 @@ impl Playback {
             playback: Playback { stream, handle },
             playout,
             reset,
-            underruns,
         })
     }
 }
@@ -337,35 +306,22 @@ fn prepare_playback(
     let (reference_meta_producer, reference_meta) =
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let feed = Feed::new(reference_producer, reference_meta_producer);
-    let (renderer, file_name, voices, seat_labels) = match source {
-        Source::Stereo { samples, file_name } => (
-            Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed),
-            file_name,
-            Vec::new(),
-            Vec::new(),
-        ),
-        Source::Voices {
-            buffers,
-            voices,
-            file_name,
-        } => {
+    let renderer = match source {
+        Source::Stereo { samples, .. } => {
+            Renderer::legacy(samples, 2, device_channels, shared.clone(), producer, feed)
+        }
+        Source::Voices { buffers, .. } => {
             let brirs = Brirs::prepare(device_rate).map_err(PlaybackError::Brir)?;
             let assigned = brirs.assign(buffers.len());
             let seat_irs: Vec<&[f32]> = assigned.iter().map(|s| s.ir()).collect();
-            let seat_labels: Vec<&'static str> = assigned.iter().map(Seat::label).collect();
             let modes = spatial::render(&buffers, &seat_irs, brirs.centre().ir());
-            (
-                Renderer::modes(
-                    modes,
-                    device_channels,
-                    device_rate,
-                    shared.clone(),
-                    producer,
-                    feed,
-                ),
-                file_name,
-                voices,
-                seat_labels,
+            Renderer::modes(
+                modes,
+                device_channels,
+                device_rate,
+                shared.clone(),
+                producer,
+                feed,
             )
         }
     };
@@ -377,9 +333,6 @@ fn prepare_playback(
         reference_channels: device_channels.min(2),
         output_rate: device_rate,
         output_device,
-        file_name,
-        voices,
-        seat_labels,
     };
     Ok((renderer, handle))
 }
@@ -425,9 +378,6 @@ fn prepare_live(
         reference_channels: device_channels.min(2),
         output_rate,
         output_device,
-        file_name: String::new(),
-        voices: Vec::new(),
-        seat_labels: Vec::new(),
     };
     LiveCore {
         handle,
@@ -459,11 +409,12 @@ pub(crate) fn live_core(
 enum Source {
     Stereo {
         samples: Vec<f32>,
-        file_name: String,
     },
     Voices {
         buffers: Vec<Vec<f32>>,
+        #[cfg(test)]
         voices: Vec<String>,
+        #[cfg(test)]
         file_name: String,
     },
 }
@@ -480,17 +431,17 @@ fn load_source(paths: &[PathBuf], target_rate: u32) -> Result<Source, PlaybackEr
         }
         clips.push(clip);
     }
-    let file_name = basename(&paths[0]);
     if paths.len() == 1 && clips[0].channels() == 2 {
         let samples = clips.into_iter().next().unwrap().into_samples();
-        return Ok(Source::Stereo { samples, file_name });
+        return Ok(Source::Stereo { samples });
     }
-    let voices = paths.iter().map(|path| stem(path)).collect();
     let buffers: Vec<Vec<f32>> = clips.into_iter().map(PreparedClip::into_samples).collect();
     Ok(Source::Voices {
         buffers,
-        voices,
-        file_name,
+        #[cfg(test)]
+        voices: paths.iter().map(|path| stem(path)).collect(),
+        #[cfg(test)]
+        file_name: basename(&paths[0]),
     })
 }
 
@@ -502,9 +453,6 @@ pub(crate) struct PlaybackHandle {
     reference_channels: usize,
     output_rate: u32,
     output_device: String,
-    file_name: String,
-    voices: Vec<String>,
-    seat_labels: Vec<&'static str>,
 }
 
 impl PlaybackHandle {
@@ -553,18 +501,6 @@ impl PlaybackHandle {
 
     pub(crate) fn output_device(&self) -> &str {
         &self.output_device
-    }
-
-    pub(crate) fn file_name(&self) -> &str {
-        &self.file_name
-    }
-
-    pub(crate) fn voices(&self) -> &[String] {
-        &self.voices
-    }
-
-    pub(crate) fn seat_labels(&self) -> &[&'static str] {
-        &self.seat_labels
     }
 
     pub(crate) fn drain_visual(&mut self, out: &mut [f32]) -> usize {
@@ -1094,12 +1030,14 @@ fn ring_capacity(sample_rate: u32) -> usize {
     MIN_RING_CAPACITY.max(fft_length(sample_rate))
 }
 
+#[cfg(test)]
 fn basename(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[cfg(test)]
 fn stem(path: &Path) -> String {
     path.file_stem()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1107,7 +1045,6 @@ fn stem(path: &Path) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn test_playback(
     samples: Vec<f32>,
     file_channels: usize,
@@ -1116,35 +1053,6 @@ pub(crate) fn test_playback(
     visual_capacity: usize,
     reference_capacity: usize,
     output_device: &str,
-    file_name: &str,
-) -> (PlaybackHandle, Renderer) {
-    test_playback_with_voices(
-        samples,
-        file_channels,
-        device_channels,
-        output_rate,
-        visual_capacity,
-        reference_capacity,
-        output_device,
-        file_name,
-        Vec::new(),
-        Vec::new(),
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn test_playback_with_voices(
-    samples: Vec<f32>,
-    file_channels: usize,
-    device_channels: usize,
-    output_rate: u32,
-    visual_capacity: usize,
-    reference_capacity: usize,
-    output_device: &str,
-    file_name: &str,
-    voices: Vec<String>,
-    seat_labels: Vec<&'static str>,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
@@ -1174,9 +1082,6 @@ pub(crate) fn test_playback_with_voices(
         reference_channels: device_channels.min(2),
         output_rate,
         output_device: output_device.to_string(),
-        file_name: file_name.to_string(),
-        voices,
-        seat_labels,
     };
     (handle, renderer)
 }
@@ -1192,9 +1097,6 @@ pub(crate) fn test_playback_with_modes(
     visual_capacity: usize,
     reference_capacity: usize,
     output_device: &str,
-    file_name: &str,
-    voices: Vec<String>,
-    seat_labels: Vec<&'static str>,
 ) -> (PlaybackHandle, Renderer) {
     let shared = Arc::new(Shared::new());
     let (producer, consumer): (VisualProducer, _) = HeapRb::<f32>::new(visual_capacity).split();
@@ -1228,9 +1130,6 @@ pub(crate) fn test_playback_with_modes(
         reference_channels: device_channels.min(2),
         output_rate,
         output_device: output_device.to_string(),
-        file_name: file_name.to_string(),
-        voices,
-        seat_labels,
     };
     (handle, renderer)
 }
@@ -1282,7 +1181,6 @@ mod tests {
             visual_capacity,
             reference_capacity,
             "test output",
-            "test.wav",
         )
     }
 
@@ -1979,9 +1877,6 @@ mod tests {
             4096,
             4096,
             "test output",
-            "test.wav",
-            vec!["alice".to_string(), "bob".to_string()],
-            vec!["R30\u{b0}", "L30\u{b0}"],
         )
     }
 
@@ -2414,9 +2309,6 @@ mod tests {
         let out_frames = longest + IR_FRAMES - 1;
 
         let (handle, mut renderer) = prepared(&[a, b], 2);
-        assert_eq!(handle.voices(), ["alice".to_string(), "bob".to_string()]);
-        assert_eq!(handle.seat_labels(), ["R30\u{b0}", "L30\u{b0}"]);
-        assert_eq!(handle.file_name(), "alice.wav");
         handle.request_mode(RenderMode::Dry);
         handle.request_play();
 
@@ -2476,8 +2368,6 @@ mod tests {
         let path = dir.join("music.wav");
         write_wav(&path, 2, 48_000, &[0.95, -0.5, 0.25, 0.75]);
         let (handle, mut renderer) = prepared(&[path], 2);
-        assert!(handle.voices().is_empty());
-        assert!(handle.seat_labels().is_empty());
         handle.request_mode(RenderMode::Dry);
         handle.request_play();
         let mut out = [9.0f32; 4];

@@ -1,0 +1,13 @@
+---
+source: src/ui/link_modal.rs
+expression: terminal.backend()
+---
+"                                                       "
+"┌ Join ───────────────────────────────────────────────┐"
+"│ resonance://join/                                   │"
+"│                                                     │"
+"│ Link is too long (maximum 512 bytes).               │"
+"│                                                     │"
+"│ [Enter] join  [Esc] cancel                          │"
+"└─────────────────────────────────────────────────────┘"
+"                                                       "

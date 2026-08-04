@@ -1,17 +1,16 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::widgets::{Block, Padding, Paragraph, Widget};
+use ratatui::widgets::{Block, Padding, Paragraph, Widget, Wrap};
 
-use crate::audio::playback::PlaybackState;
+use super::layout::{DirectState, DirectView};
 
 pub struct Controls {
-    playback: Option<PlaybackState>,
-    muted: Option<bool>,
+    direct: Option<DirectView>,
 }
 
 impl Controls {
-    pub fn new(playback: Option<PlaybackState>, muted: Option<bool>) -> Self {
-        Self { playback, muted }
+    pub fn new(direct: Option<DirectView>) -> Self {
+        Self { direct }
     }
 }
 
@@ -20,33 +19,29 @@ impl Widget for Controls {
         let block = Block::bordered()
             .title(" Controls ")
             .padding(Padding::horizontal(1));
-        let text = match self.muted {
-            Some(muted) => {
-                let hint = if muted { "[m] unmute" } else { "[m] mute" };
-                format!("{hint}\n[,] settings\n[q] quit")
+        let text = match self.direct {
+            Some(direct) if direct.state == DirectState::SecurelyConnected => {
+                let mute = if direct.self_muted { "unmute" } else { "mute" };
+                format!(
+                    "[l] link unavailable\n[j] join unavailable\nCalls support 2 people.\n[m] {mute}\n[,] settings\n[q] quit"
+                )
             }
-            None => match self.playback {
-                Some(state) => format!("{}\n[,] settings\n[q] quit", playback_line(state)),
-                None => "[,] settings\n[q] quit".to_string(),
-            },
+            Some(direct) => {
+                let mute = if direct.self_muted { "unmute" } else { "mute" };
+                format!("[l] link\n[j] join\n[m] {mute}\n[,] settings\n[q] quit")
+            }
+            None => "[,] settings\n[q] quit".to_string(),
         };
-        Paragraph::new(text).block(block).render(area, buf);
-    }
-}
-
-fn playback_line(state: PlaybackState) -> &'static str {
-    match state {
-        PlaybackState::Ready => "[p] play",
-        PlaybackState::Playing => "playing",
-        PlaybackState::Ended => "[p] replay",
-        PlaybackState::Error => "output error",
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .render(area, buf);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Controls;
-    use crate::audio::playback::PlaybackState;
+    use super::{Controls, DirectState, DirectView};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::widgets::Widget;
@@ -60,66 +55,84 @@ mod tests {
             .to_string()
     }
 
-    fn render(playback: Option<PlaybackState>, muted: Option<bool>) -> Buffer {
-        let area = Rect::new(0, 0, 18, 6);
+    fn view(state: DirectState, self_muted: bool) -> DirectView {
+        DirectView {
+            state,
+            message: None,
+            peer_muted: false,
+            self_muted,
+            own_seat: None,
+            peer_seat: None,
+            peer_address: None,
+            direction: None,
+        }
+    }
+
+    fn render_at_size(direct: Option<DirectView>, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);
-        Controls::new(playback, muted).render(area, &mut buf);
+        Controls::new(direct).render(area, &mut buf);
         buf
     }
 
-    #[test]
-    fn mic_only_shows_settings_and_quit() {
-        let buf = render(None, None);
-        assert_eq!(line(&buf, 1), "[,] settings");
-        assert_eq!(line(&buf, 2), "[q] quit");
-        assert_eq!(line(&buf, 3), "");
+    fn render(direct: Option<DirectView>) -> Buffer {
+        render_at_size(direct, 54, 9)
+    }
+
+    fn compact_content(buf: &Buffer) -> String {
+        (1..buf.area.height - 1)
+            .flat_map(|y| (2..buf.area.width - 2).map(move |x| buf[(x, y)].symbol()))
+            .flat_map(str::chars)
+            .filter(|character| !character.is_whitespace())
+            .collect()
     }
 
     #[test]
-    fn ready_prepends_play_line() {
-        let buf = render(Some(PlaybackState::Ready), None);
-        assert_eq!(line(&buf, 1), "[p] play");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn every_disconnected_state_exposes_link_join_mute_settings_and_quit() {
+        for state in [
+            DirectState::Idle,
+            DirectState::Listening,
+            DirectState::Connecting,
+            DirectState::Relistening,
+            DirectState::Redialling,
+            DirectState::Unreachable,
+            DirectState::Rejected,
+            DirectState::TimedOut,
+            DirectState::RoomFull,
+        ] {
+            let buf = render(Some(view(state, false)));
+            assert_eq!(line(&buf, 1), "[l] link");
+            assert_eq!(line(&buf, 2), "[j] join");
+            assert_eq!(line(&buf, 3), "[m] mute");
+            assert_eq!(line(&buf, 4), "[,] settings");
+            assert_eq!(line(&buf, 5), "[q] quit");
+        }
     }
 
     #[test]
-    fn playing_prepends_playing_line() {
-        let buf = render(Some(PlaybackState::Playing), None);
-        assert_eq!(line(&buf, 1), "playing");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn desired_mute_changes_the_control() {
+        let buf = render(Some(view(DirectState::Idle, true)));
+        assert_eq!(line(&buf, 3), "[m] unmute");
     }
 
     #[test]
-    fn ended_prepends_replay_line() {
-        let buf = render(Some(PlaybackState::Ended), None);
-        assert_eq!(line(&buf, 1), "[p] replay");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn narrow_connected_controls_wrap_the_complete_two_person_explanation() {
+        let buf = render_at_size(Some(view(DirectState::SecurelyConnected, false)), 16, 14);
+
+        assert_eq!(
+            compact_content(&buf),
+            "[l]linkunavailable[j]joinunavailableCallssupport2people.[m]mute[,]settings[q]quit"
+        );
     }
 
     #[test]
-    fn error_prepends_output_error_line() {
-        let buf = render(Some(PlaybackState::Error), None);
-        assert_eq!(line(&buf, 1), "output error");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
-    }
-
-    #[test]
-    fn network_unmuted_shows_mute_hint_without_play() {
-        let buf = render(Some(PlaybackState::Ready), Some(false));
-        assert_eq!(line(&buf, 1), "[m] mute");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
-    }
-
-    #[test]
-    fn network_muted_shows_unmute_hint() {
-        let buf = render(Some(PlaybackState::Ready), Some(true));
-        assert_eq!(line(&buf, 1), "[m] unmute");
-        assert_eq!(line(&buf, 2), "[,] settings");
-        assert_eq!(line(&buf, 3), "[q] quit");
+    fn connected_link_and_join_are_unavailable_with_the_two_person_limit() {
+        let buf = render(Some(view(DirectState::SecurelyConnected, false)));
+        assert_eq!(line(&buf, 1), "[l] link unavailable");
+        assert_eq!(line(&buf, 2), "[j] join unavailable");
+        assert_eq!(line(&buf, 3), "Calls support 2 people.");
+        assert_eq!(line(&buf, 4), "[m] mute");
+        assert_eq!(line(&buf, 5), "[,] settings");
+        assert_eq!(line(&buf, 6), "[q] quit");
     }
 }

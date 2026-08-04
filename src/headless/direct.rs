@@ -924,7 +924,7 @@ mod tests {
 
             while !observer.contains(b"\"peer_lost\"") {
                 match join_loopback(session_input(), &uri) {
-                    Err(JoinError::Full | JoinError::Setup) => {}
+                    Err(JoinError::Full | JoinError::Unreachable | JoinError::Setup) => {}
                     Err(error) => panic!("replacement join failed unexpectedly: {error}"),
                     Ok(replacement) => {
                         let _ = replacement.shutdown();

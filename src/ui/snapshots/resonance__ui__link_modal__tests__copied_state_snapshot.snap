@@ -1,0 +1,15 @@
+---
+source: src/ui/link_modal.rs
+assertion_line: 98
+expression: "draw(72, 10, CopyState::Copied).backend()"
+---
+"                                                                        "
+"┌ Link ────────────────────────────────────────────────────────────────┐"
+"│ resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhc │"
+"│ YGRobHB0eHw                                                          │"
+"│                                                                      │"
+"│ Copied                                                               │"
+"│                                                                      │"
+"│ [Esc] close                                                          │"
+"└──────────────────────────────────────────────────────────────────────┘"
+"                                                                        "

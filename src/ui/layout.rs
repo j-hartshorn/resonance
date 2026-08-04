@@ -1,27 +1,26 @@
+use std::net::SocketAddr;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::Block;
 
+use super::LinkModalView;
 use super::controls::Controls;
 use super::participants::Participants;
 use super::settings::Settings;
 use super::visual::Visual;
-use crate::audio::playback::{PlaybackState, RenderMode};
+use crate::audio::playback::RenderMode;
 use crate::dsp::VisualMode;
-use crate::net::session::Connection;
 use crate::tuning::VISUAL_CONTENT_CAP;
 
 const BORDERED_VISUAL_CAP: u16 = VISUAL_CONTENT_CAP as u16 + 2;
 
 #[derive(Clone, Copy)]
-pub struct PlaybackView<'a> {
-    pub state: PlaybackState,
+pub struct OutputView<'a> {
     pub output_device: &'a str,
-    pub file_name: &'a str,
-    pub output_levels: &'a [f32],
-    pub voices: &'a [String],
+    pub levels: &'a [f32],
     pub mode: RenderMode,
-    pub seat_labels: &'a [&'static str],
+    pub error: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -30,17 +29,30 @@ pub struct LatencyView {
     pub output: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub struct NetworkView<'a> {
-    pub peer: &'a str,
-    pub announced: bool,
-    pub connection: Connection,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectState {
+    Idle,
+    Listening,
+    Connecting,
+    SecurelyConnected,
+    Relistening,
+    Redialling,
+    Unreachable,
+    Rejected,
+    TimedOut,
+    RoomFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectView {
+    pub state: DirectState,
+    pub message: Option<&'static str>,
     pub peer_muted: bool,
     pub self_muted: bool,
     pub own_seat: Option<u8>,
     pub peer_seat: Option<u8>,
+    pub peer_address: Option<SocketAddr>,
     pub direction: Option<&'static str>,
-    pub conflict: bool,
 }
 
 pub struct Panels {
@@ -128,53 +140,52 @@ pub fn render(
     device: &str,
     mic_error: bool,
     show_settings: bool,
-    playback: Option<PlaybackView>,
-    network: Option<NetworkView>,
+    output: Option<OutputView>,
+    direct: Option<DirectView>,
     latency: LatencyView,
     aec: bool,
+    link_modal: Option<LinkModalView<'_>>,
 ) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
     }
     let p = panels(area);
-    let output = playback.map(|v| v.output_levels);
-    let output_error = playback.is_some_and(|v| v.state == PlaybackState::Error);
     frame.render_widget(
-        Visual::new(levels, output, mode, mic_error, output_error),
+        Visual::new(
+            levels,
+            output.map(|view| view.levels),
+            mode,
+            mic_error,
+            output.is_some_and(|view| view.error),
+        ),
         p.visual,
     );
-    let voices = playback.map(|v| v.voices).unwrap_or(&[]);
-    let seat_labels = playback.map(|v| v.seat_labels).unwrap_or(&[]);
-    frame.render_widget(
-        Participants::new(latency, voices, seat_labels, network),
-        p.participants,
-    );
+    frame.render_widget(Participants::new(latency, direct), p.participants);
     if show_settings {
-        frame.render_widget(
-            Settings::new(device, mode, playback, aec, network.is_some()),
-            p.right,
-        );
+        frame.render_widget(Settings::new(device, mode, output, aec), p.right);
     } else {
-        frame.render_widget(
-            Controls::new(playback.map(|v| v.state), network.map(|v| v.self_muted)),
-            p.right,
-        );
+        frame.render_widget(Controls::new(direct), p.right);
+    }
+    if let Some(link_modal) = link_modal {
+        frame.render_widget(link_modal, area);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LatencyView, NetworkView, PlaybackView, RenderMode, VisualMode, is_wide, panels, render,
-        visual_content,
+        DirectState, DirectView, LatencyView, LinkModalView, OutputView, RenderMode, VisualMode,
+        is_wide, panels, render, visual_content,
     };
-    use crate::audio::playback::PlaybackState;
-    use crate::net::session::Connection;
+    use crate::clipboard::CopyState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::widgets::Block;
+
+    const LINK: &str =
+        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
 
     fn input_levels() -> Vec<f32> {
         (0..900)
@@ -204,45 +215,40 @@ mod tests {
         mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
-        playback: Option<PlaybackState>,
+        output_error: Option<bool>,
     ) -> Terminal<TestBackend> {
-        draw_with_voices(
+        draw_with_modal(
             width,
             height,
             mode,
             mic_error,
             show_settings,
-            playback,
-            &[],
-            &[],
+            output_error,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_with_voices(
+    fn draw_with_modal(
         width: u16,
         height: u16,
         mode: VisualMode,
         mic_error: bool,
         show_settings: bool,
-        playback: Option<PlaybackState>,
-        voices: &[String],
-        seat_labels: &[&'static str],
+        output_error: Option<bool>,
+        link_modal: Option<LinkModalView<'_>>,
     ) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
             input: Some(8),
-            output: playback.map(|_| 12),
+            output: output_error.map(|_| 12),
         };
-        let view = playback.map(|state| PlaybackView {
-            state,
+        let view = output_error.map(|error| OutputView {
             output_device: "Test Speakers",
-            file_name: "song.wav",
-            output_levels: &output,
-            voices,
+            levels: &output,
             mode: RenderMode::Spatial,
-            seat_labels,
+            error,
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -258,111 +264,39 @@ mod tests {
                     None,
                     latency,
                     false,
+                    link_modal,
                 )
             })
             .unwrap();
         terminal
     }
 
-    fn draw_with_network(
-        width: u16,
-        height: u16,
-        announced: bool,
-        connection: Connection,
-        peer_muted: bool,
-        self_muted: bool,
-    ) -> Terminal<TestBackend> {
-        draw_network_view(
-            width, height, announced, connection, peer_muted, self_muted, false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_network_view(
-        width: u16,
-        height: u16,
-        announced: bool,
-        connection: Connection,
-        peer_muted: bool,
-        self_muted: bool,
-        show_settings: bool,
-    ) -> Terminal<TestBackend> {
-        let levels = input_levels();
-        let output = output_levels();
-        let latency = LatencyView {
-            input: Some(8),
-            output: Some(12),
-        };
-        let view = PlaybackView {
-            state: PlaybackState::Ready,
-            output_device: "Test Speakers",
-            file_name: "",
-            output_levels: &output,
-            voices: &[],
-            mode: RenderMode::Spatial,
-            seat_labels: &[],
-        };
-        let network = NetworkView {
-            peer: "127.0.0.1:7002",
-            announced,
-            connection,
+    fn direct_view(state: DirectState, self_muted: bool, peer_muted: bool) -> DirectView {
+        let connected = state == DirectState::SecurelyConnected;
+        DirectView {
+            state,
+            message: None,
             peer_muted,
             self_muted,
-            own_seat: None,
-            peer_seat: None,
-            direction: None,
-            conflict: false,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                render(
-                    frame,
-                    &levels,
-                    VisualMode::Spectrum,
-                    "Test Microphone",
-                    false,
-                    show_settings,
-                    Some(view),
-                    Some(network),
-                    latency,
-                    false,
-                )
-            })
-            .unwrap();
-        terminal
+            own_seat: connected.then_some(0),
+            peer_seat: connected.then_some(1),
+            peer_address: connected.then(|| "127.0.0.1:7000".parse().unwrap()),
+            direction: connected.then_some("0°"),
+        }
     }
 
-    fn draw_network_seats(
-        own_seat: Option<u8>,
-        peer_seat: Option<u8>,
-        direction: Option<&'static str>,
-    ) -> Terminal<TestBackend> {
+    fn draw_direct(direct: DirectView, show_settings: bool) -> Terminal<TestBackend> {
         let levels = input_levels();
         let output = output_levels();
         let latency = LatencyView {
             input: Some(8),
             output: Some(12),
         };
-        let view = PlaybackView {
-            state: PlaybackState::Ready,
+        let output = OutputView {
             output_device: "Test Speakers",
-            file_name: "",
-            output_levels: &output,
-            voices: &[],
+            levels: &output,
             mode: RenderMode::Spatial,
-            seat_labels: &[],
-        };
-        let network = NetworkView {
-            peer: "127.0.0.1:7002",
-            announced: true,
-            connection: Connection::Connected,
-            peer_muted: false,
-            self_muted: false,
-            own_seat,
-            peer_seat,
-            direction,
-            conflict: false,
+            error: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
         terminal
@@ -373,11 +307,12 @@ mod tests {
                     VisualMode::Spectrum,
                     "Test Microphone",
                     false,
-                    false,
-                    Some(view),
-                    Some(network),
+                    show_settings,
+                    Some(output),
+                    Some(direct),
                     latency,
                     false,
+                    None,
                 )
             })
             .unwrap();
@@ -447,6 +382,45 @@ mod tests {
     }
 
     #[test]
+    fn wide_link_modal_layout() {
+        insta::assert_snapshot!(
+            draw_with_modal(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                None,
+                Some(LinkModalView::ReadOnly {
+                    link: LINK,
+                    copy: CopyState::Copying,
+                }),
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_join_editor_layout() {
+        insta::assert_snapshot!(
+            draw_with_modal(
+                100,
+                30,
+                VisualMode::Spectrum,
+                false,
+                false,
+                None,
+                Some(LinkModalView::JoinEditor {
+                    input: "resonance://join/invalid link",
+                    cursor: 17,
+                    error: Some("Enter a valid direct link."),
+                }),
+            )
+            .backend()
+        );
+    }
+
+    #[test]
     fn wide_controls_mic_error_layout() {
         insta::assert_snapshot!(draw(100, 30, VisualMode::Spectrum, true, false).backend());
     }
@@ -472,215 +446,80 @@ mod tests {
     }
 
     #[test]
-    fn wide_playback_controls_layout() {
+    fn wide_output_controls_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_settings_layout() {
-        let voices = ["alice".to_string(), "bob".to_string()];
+    fn wide_output_settings_layout() {
         insta::assert_snapshot!(
-            draw_with_voices(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                true,
-                Some(PlaybackState::Ready),
-                &voices,
-                &["R30\u{b0}", "L30\u{b0}"]
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, true, Some(false)).backend()
         );
     }
 
     #[test]
-    fn render_lists_voices_and_files_count_across_panels() {
-        let voices = ["alice".to_string(), "bob".to_string()];
-        let terminal = draw_with_voices(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            true,
-            Some(PlaybackState::Ready),
-            &voices,
-            &["R30\u{b0}", "L30\u{b0}"],
-        );
+    fn output_settings_omit_file_presentation() {
+        let terminal = draw_with(125, 30, VisualMode::Spectrum, false, true, Some(false));
         let rendered = format!("{}", terminal.backend());
-        let lines: Vec<&str> = rendered.lines().collect();
-        let alice = lines
-            .iter()
-            .position(|l| l.contains("\u{25cb} alice"))
-            .expect("alice stem in the participants panel");
-        let bob = lines
-            .iter()
-            .position(|l| l.contains("\u{25cb} bob"))
-            .expect("bob stem in the participants panel");
-        assert!(alice < bob, "voices appear in CLI order");
-        assert!(
-            rendered.contains("files: 2"),
-            "settings shows the voice count"
-        );
-        assert!(
-            !rendered.contains("file: "),
-            "no singular file: line with multiple voices"
-        );
+        assert!(!rendered.contains("file:"));
+        assert!(!rendered.contains("files:"));
+        assert!(rendered.contains("[s] render: spatial"));
     }
 
     #[test]
-    fn wide_voiceful_settings_shows_labels_and_full_render_line() {
-        let voices = ["alice".to_string(), "bob".to_string()];
-        let terminal = draw_with_voices(
-            125,
-            30,
-            VisualMode::Spectrum,
-            false,
-            true,
-            Some(PlaybackState::Ready),
-            &voices,
-            &["R30\u{b0}", "L30\u{b0}"],
-        );
-        let rendered = format!("{}", terminal.backend());
-        assert!(
-            rendered.contains("\u{25cb} alice R30\u{b0}"),
-            "alice carries her seat label"
-        );
-        assert!(
-            rendered.contains("\u{25cb} bob L30\u{b0}"),
-            "bob carries his seat label"
-        );
-        assert!(
-            rendered.contains("[s] render: spatial"),
-            "the full render line fits at 125 columns"
-        );
-    }
-
-    #[test]
-    fn wide_playback_mic_error_layout() {
+    fn wide_output_mic_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                true,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, true, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_output_error_layout() {
+    fn wide_output_output_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                false,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, false, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn wide_playback_both_errors_layout() {
+    fn wide_output_both_errors_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                100,
-                30,
-                VisualMode::Spectrum,
-                true,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(100, 30, VisualMode::Spectrum, true, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_layout() {
+    fn stacked_output_amplitude_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                false,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, false, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_mic_error_layout() {
+    fn stacked_output_amplitude_mic_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                true,
-                false,
-                Some(PlaybackState::Ready)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, true, false, Some(false)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_output_error_layout() {
+    fn stacked_output_amplitude_output_error_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                false,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, false, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn stacked_playback_amplitude_both_errors_layout() {
+    fn stacked_output_amplitude_both_errors_layout() {
         insta::assert_snapshot!(
-            draw_with(
-                81,
-                54,
-                VisualMode::Amplitude,
-                true,
-                false,
-                Some(PlaybackState::Error)
-            )
-            .backend()
+            draw_with(81, 54, VisualMode::Amplitude, true, false, Some(true)).backend()
         );
     }
 
     #[test]
-    fn error_state_drives_both_title_and_controls() {
-        let terminal = draw_with(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Error),
-        );
+    fn output_error_drives_the_visual_title_only() {
+        let terminal = draw_with(100, 30, VisualMode::Spectrum, false, false, Some(true));
         let rendered = format!("{}", terminal.backend());
         let lines: Vec<&str> = rendered.lines().collect();
         assert!(
@@ -688,21 +527,14 @@ mod tests {
             "title must carry the output-error suffix"
         );
         assert!(
-            lines[1..].iter().any(|l| l.contains("output error")),
-            "controls must read `output error` from the same state, not `[p] play`"
+            lines[1..].iter().all(|line| !line.contains("output error")),
+            "controls must not expose playback lifecycle state"
         );
     }
 
     #[test]
     fn latency_lines_render_complete_in_the_wide_layout() {
-        let terminal = draw_with(
-            100,
-            30,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Ready),
-        );
+        let terminal = draw_with(100, 30, VisualMode::Spectrum, false, false, Some(false));
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("in 8 ms"), "in line must not truncate");
         assert!(rendered.contains("out 12 ms"), "out line must not truncate");
@@ -710,64 +542,110 @@ mod tests {
 
     #[test]
     fn latency_lines_render_complete_in_the_stacked_layout() {
-        let terminal = draw_with(
-            81,
-            54,
-            VisualMode::Spectrum,
-            false,
-            false,
-            Some(PlaybackState::Ready),
-        );
+        let terminal = draw_with(81, 54, VisualMode::Spectrum, false, false, Some(false));
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("in 8 ms"), "in line must not truncate");
         assert!(rendered.contains("out 12 ms"), "out line must not truncate");
     }
 
     #[test]
-    fn wide_network_waiting_layout() {
+    fn wide_direct_idle_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, false, Connection::Waiting, false, false).backend()
+            draw_direct(direct_view(DirectState::Idle, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_announced_layout() {
+    fn wide_direct_listening_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, false, false).backend()
+            draw_direct(direct_view(DirectState::Listening, false, false), false,).backend()
         );
     }
 
     #[test]
-    fn wide_network_self_muted_layout() {
+    fn wide_direct_relistening_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, false, true).backend()
+            draw_direct(direct_view(DirectState::Relistening, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_peer_muted_layout() {
+    fn wide_direct_redialling_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Connected, true, false).backend()
+            draw_direct(direct_view(DirectState::Redialling, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_settings_layout() {
+    fn wide_direct_unreachable_layout() {
         insta::assert_snapshot!(
-            draw_network_view(150, 30, true, Connection::Connected, false, false, true).backend()
+            draw_direct(direct_view(DirectState::Unreachable, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_gone_layout() {
+    fn wide_direct_rejected_layout() {
         insta::assert_snapshot!(
-            draw_with_network(150, 30, true, Connection::Gone, false, false).backend()
+            draw_direct(direct_view(DirectState::Rejected, false, false), false).backend()
         );
     }
 
     #[test]
-    fn wide_network_seats_layout() {
-        insta::assert_snapshot!(draw_network_seats(Some(0), Some(2), Some("L60\u{b0}")).backend());
+    fn wide_direct_timed_out_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::TimedOut, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_room_full_layout() {
+        insta::assert_snapshot!(
+            draw_direct(direct_view(DirectState::RoomFull, false, false), false).backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_connected_layout() {
+        insta::assert_snapshot!(
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, false),
+                false,
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_self_muted_layout() {
+        insta::assert_snapshot!(
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, true, false),
+                false,
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_peer_muted_layout() {
+        insta::assert_snapshot!(
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, true),
+                false,
+            )
+            .backend()
+        );
+    }
+
+    #[test]
+    fn wide_direct_settings_layout() {
+        insta::assert_snapshot!(
+            draw_direct(
+                direct_view(DirectState::SecurelyConnected, false, false),
+                true,
+            )
+            .backend()
+        );
     }
 
     #[test]

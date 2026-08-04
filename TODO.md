@@ -4,36 +4,34 @@ Manual list of things to add eventually, so I can keep track.
 
 - [x] New visualisation, scrolling amplitude history
 - [x] Move the output visualisation to the whole device output? IMPOSSIBLE
-- [ ] Mute with "m" toggle (being delivered by docs/2026-07-15_loopback-peer-audio)
+- [x] Mute with "m" toggle
 - [ ] Settings pop over as opposed to replace, better visual indication that a new menu is open
 - [ ] Reset sound in settings on error, to recover from issues
 - [ ] Select mic source and sound out
 - [ ] theme selector
-- [ ] latency display
-- [ ] AEC
+- [x] Input/output device latency display
+- [x] Per-user AEC toggle
 - [ ] intercept and react to signals properly. ([CTRL+C], [CTRL+D])
 - [ ] gain management
 - [ ] noise suppression
 
 Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio/):
 
-- [x] Network: codec choice + implementation (delivered by docs/2026-07-20_opus-voice-codec/ - Opus, mono 48 kHz VOIP at 40 kbps over protocol v3)
-- [ ] Network: encryption + the transport decision (see docs/research/2026-07-15_webrtc-transport.md) - the loopback rung ships a recorded exception to vision pillar 4 (unencrypted audio to any --peer address); encryption removes it
-- [ ] Network: adaptive jitter buffer (fixed prebuffer this rung)
-- [ ] Network: packet loss concealment + per-gap silence insertion (lost packets compact the stream this rung)
-- [ ] Network: NAT binding refresh - ping cadence exists from the loopback rung, but verify it against real NAT timers (RFC 4787) at the real-networks rung
-- [ ] Network: voice activity detection (unmuted sends continuously this rung)
-- [ ] Network: learn peer addresses from incoming packets (symmetric preconfigured addresses this rung; ephemeral/NAT-mapped source ports need it)
-- [ ] Network: more than two peers - full mesh
-- [x] Network: seat assignment + spatialisation of remote voices (delivered by docs/2026-07-20_spatial-peer-voice/)
+- [x] Network: codec choice + implementation (delivered by docs/2026-07-20_opus-voice-codec/ - Opus, mono 48 kHz VOIP at 40 kbps)
+- [x] Network: authenticated encryption + direct transport (delivered by docs/2026-07-24_secure-direct-link-webrtc/ - capability-authenticated signalling, ICE, DTLS-SRTP, and RTP)
+- [ ] Network: adaptive jitter buffer (the current direct link uses one-packet RTP reordering plus the fixed 30 ms playout prebuffer)
+- [ ] Network: packet loss concealment + per-gap silence insertion (the current direct link counts a gap and decodes the following packet immediately, without PLC, FEC, or retransmission)
+- [ ] Network: NAT traversal and relay (the current direct link advertises IPv4 host candidates only; add STUN, mapped candidates, or an E2EE-compatible TURN-style relay when the real-networks rung needs them)
+- [ ] Network: voice activity detection (an unmuted direct link sends continuously)
+- [ ] Network: more than two peers - full mesh, roster, and per-peer connection state
+- [x] Network: seat assignment + spatialisation of remote voices (the current direct pair has authenticated minter seat 0 and joiner seat 1; delivered by docs/2026-07-20_spatial-peer-voice/ and docs/2026-07-24_secure-direct-link-webrtc/)
 - [ ] Network: per-peer volume adjustment
-- [ ] Network: combine a call with --input-file playback (mutually exclusive this rung)
 - [x] Headless: source EOF does not flush the trailing sub-frame remainder to the peer (delivered by docs/2026-07-20_opus-voice-codec/ - stop-sending is flush-then-stop: the remainder is zero-padded into one final frame)
 
 Deferred from the spatial peer voice slice (docs/2026-07-20_spatial-peer-voice/):
 
 - [ ] Audio: adaptive loudness matching across render modes (the slice ships unit-energy IR normalisation plus a fixed 1/√2 dry-lane calibration; signal-following gain was rejected for pumping risk)
-- [ ] Network: join-flow admission control - real deny-and-retry for seat claims (a denied joiner is told to pick again rather than the ordering-key loser exiting) and the seventh-joiner cap; the collision-exit approximation this slice ships is replaced by that handshake
+- [ ] Network: group join-order seat admission, sticky vacancies, and the seventh-joiner cap for the future mesh (the current direct-link admission is complete for one minter and one joiner)
 
 Deferred from the Opus voice codec slice (docs/2026-07-20_opus-voice-codec/):
 

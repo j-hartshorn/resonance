@@ -98,10 +98,6 @@ impl Decoder {
             })?;
         Ok(&self.output[..len])
     }
-
-    pub fn reset(&mut self) -> Result<(), CodecError> {
-        self.opus.reset().map_err(CodecError::Opus)
-    }
 }
 
 fn new_encoder() -> Result<OpusEncoder, CodecError> {
@@ -281,24 +277,6 @@ mod tests {
             cos_sum += sample * phase.cos();
         }
         sin_sum * sin_sum + cos_sum * cos_sum
-    }
-
-    #[test]
-    fn reset_matches_a_virgin_decoder() {
-        let mut encoder = Encoder::new().unwrap();
-        let mut decoder = Decoder::new().unwrap();
-        for frame_index in 0..20 {
-            let frame = speech_mix(frame_index * ENCODE_FRAME_SAMPLES, ENCODE_FRAME_SAMPLES);
-            let packet = encoder.encode(&frame).unwrap();
-            decoder.decode(packet).unwrap();
-        }
-
-        decoder.reset().unwrap();
-        let frame = speech_mix(20 * ENCODE_FRAME_SAMPLES, ENCODE_FRAME_SAMPLES);
-        let packet = encoder.encode(&frame).unwrap().to_vec();
-        let reset_output = decoder.decode(&packet).unwrap().to_vec();
-        let virgin_output = Decoder::new().unwrap().decode(&packet).unwrap().to_vec();
-        assert_eq!(reset_output, virgin_output);
     }
 
     #[test]
