@@ -3181,7 +3181,7 @@ fn classify_send_result(
     match result {
         Ok(sent) if sent == contents.len() => Ok(()),
         Err(io_error)
-            if is_candidate_route_error(&io_error)
+            if is_candidate_send_error(&io_error)
                 && (phase == SendPhase::Teardown || is_stun(contents)) =>
         {
             Ok(())
@@ -3194,6 +3194,10 @@ fn is_stun(contents: &[u8]) -> bool {
     contents.len() >= 20
         && contents[0] & 0b1100_0000 == 0
         && contents[4..8] == [0x21, 0x12, 0xa4, 0x42]
+}
+
+fn is_candidate_send_error(error: &io::Error) -> bool {
+    is_candidate_route_error(error) || error.raw_os_error() == Some(Errno::INVAL.raw_os_error())
 }
 
 fn is_candidate_route_error(error: &io::Error) -> bool {
@@ -5728,12 +5732,16 @@ mod tests {
         assert!(is_stun(&stun));
         assert!(!is_stun(&close_notify));
         assert!(!is_stun(&stun[..19]));
+        assert!(!is_candidate_route_error(&io::Error::from_raw_os_error(
+            Errno::INVAL.raw_os_error()
+        )));
 
         for errno in [
             Errno::CONNREFUSED,
             Errno::CONNRESET,
             Errno::HOSTDOWN,
             Errno::HOSTUNREACH,
+            Errno::INVAL,
             Errno::NETDOWN,
             Errno::NETUNREACH,
         ] {
