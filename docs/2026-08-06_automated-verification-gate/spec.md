@@ -164,13 +164,13 @@ git diff --check
 
 Expected: the stopped verifier is absent and changed files contain no whitespace errors.
 
-### Task 1: Remove the stopped verifier
+### Task 1: Exclude the stopped verifier
 
-**Changes** — Delete the independent verifier crate, its generated lockfile and ignore file, its Docker recipe, and the root Docker ignore file that exists only for the stopped implementation. Preserve no compatibility command or archived implementation in the source tree.
+**Changes** — Keep this fresh branch based on `main` at `f3371a5`, where the stopped implementation, `tools/verify/`, and its root `.dockerignore` are absent by construction. Preserve the stopped implementation only in the history of `automated-software-verification` at `2b55ae8`; do not introduce or delete its files on this branch.
 
-**Tests** — No new behaviour is introduced. Run the native product gate before and after deletion to prove the unused verifier was independent of Resonance.
+**Tests** — No new behaviour is introduced. Run the product suite to prove the fresh branch remains green without the stopped verifier.
 
-**Files** — Delete: `tools/verify/`, `.dockerignore`.
+**Files** — Modify only this embedded Task 1 plan; add, modify, or delete no implementation files.
 
 **Verification** — `test ! -e tools/verify && cargo test` — the stopped verifier is absent and the product suite remains green.
 
