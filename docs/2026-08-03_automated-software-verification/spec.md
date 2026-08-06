@@ -1,3 +1,5 @@
+> **Superseded:** [`../2026-08-06_automated-verification-gate/spec.md`](../2026-08-06_automated-verification-gate/spec.md) replaces this design. This document is retained only as historical reference; do not implement it or treat its requirements as current.
+
 # Spec: Automated software verification
 
 ## Context

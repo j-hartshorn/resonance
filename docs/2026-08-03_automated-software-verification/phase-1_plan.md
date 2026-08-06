@@ -1,3 +1,5 @@
+> **Superseded:** [`../2026-08-06_automated-verification-gate/spec.md`](../2026-08-06_automated-verification-gate/spec.md) replaces this plan. This document is retained only as historical reference; do not implement it or treat its tasks as current.
+
 # Plan: Automated software verification — Phase 1: Isolated-host secure headless gate
 
 ## Source
