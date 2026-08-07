@@ -233,7 +233,7 @@ Expected: the stopped verifier and rejected hosted workflow are absent and chang
 
 **Changes** — Document every `Justfile` recipe and its raw command, the manual-only invocation model, macOS/Just/Docker prerequisites, failure expectations, topology claim, SIGINT residue inspection and cleanup, and optional status of physical LAN diagnostics. Replace the active manual-LAN release requirement without implying a remote or automatic gate.
 
-**Tests** — Run every non-interactive command documented in `docs/testing.md` verbatim. Dry-run the interactive `run` recipe. Audit the active guide for stale language that requires a physical LAN smoke, refers to `tools/verify`, or claims CI/merge enforcement.
+**Tests** — Run every maintained local recipe and raw gate command documented in `docs/testing.md` verbatim. Dry-run the interactive `run` recipe. Audit, rather than execute, the optional two-host diagnostic's command construction. Audit the active guide for stale language that requires a physical LAN smoke, refers to `tools/verify`, or claims CI/merge enforcement.
 
 **Files** — Modify: `docs/testing.md`.
 
