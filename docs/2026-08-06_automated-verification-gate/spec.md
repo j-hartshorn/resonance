@@ -1,27 +1,34 @@
-# Spec: Automated verification gate
+# Spec: Local automated verification
 
 ## Context
 
-Resonance already has strong deterministic and process-level verification. In particular, `tests/direct_link_e2e.rs` drives two release binaries through the public secure headless interface and verifies capability exchange, secure readiness, bidirectional spatial audio, bounded lifecycle, admission failures, redaction, and cleanup. Both processes run in one host network namespace, so the automated suite does not prove that production interface discovery publishes a reachable non-loopback address or that direct TCP/UDP works between isolated hosts.
+Resonance already has strong deterministic and process-level verification. In particular, `tests/direct_link_e2e.rs` drives two release binaries through the public secure headless interface and verifies capability exchange, secure readiness, bidirectional spatial audio, bounded lifecycle, admission failures, redaction, and cleanup. Both processes run in one host network namespace, so the automated suite did not prove that production interface discovery publishes a reachable non-loopback address or that direct TCP/UDP works between isolated hosts.
 
-`docs/testing.md` leaves that single topology claim to a manual two-host IPv4 LAN smoke. The previous automated-verification spec widened this gap into a general verification platform before delivering the scenario itself. Its stopped implementation built substantial environment certification, evidence, redaction, cleanup, and verifier-fault machinery while `run` still had no product oracle.
+`docs/testing.md` left that single topology claim to a manual two-host IPv4 LAN smoke. The previous automated-verification spec widened this gap into a general verification platform before delivering the scenario itself. Its stopped implementation built substantial environment certification, evidence, redaction, cleanup, and verifier-fault machinery while `run` still had no product oracle.
 
-This replacement makes the existing product gate routine in GitHub Actions and adds only the missing topology check: two unmodified Linux release binaries in separate Docker network namespaces connect over a private bridge and exchange audio. It supersedes `docs/2026-08-03_automated-software-verification/spec.md` and its Phase 1 plan.
+The isolated topology scenario is now a root integration test using two unmodified Linux release binaries in separate Docker network namespaces. During implementation it exposed and pinned one real Linux cross-candidate routing bug. The remaining work makes the repository's common development and verification commands discoverable through one `Justfile` and documents them as manually invoked local checks.
+
+GitHub-hosted automation is deliberately excluded. The repository is private, the owner requires no possible metered spend, and hosted jobs consume the account's included allowance before becoming billable. Hard-capped hosted usage, a self-hosted runner, a local hook, and a scheduler were considered and rejected. Verification runs only when a developer invokes it.
+
+This spec supersedes `docs/2026-08-03_automated-software-verification/spec.md` and its Phase 1 plan.
 
 ## Goals
 
-- Run the existing native product gate on a standard GitHub-hosted macOS runner for every pull request and push to `main`.
-- Replace the manual smoke's portable topology claim with one repeatable scenario using two release binaries in separate Linux network namespaces and non-loopback IPv4 addresses.
-- Run the topology scenario after pushes to `main` and on manual workflow dispatch, while retaining an explicit local command.
-- Keep the new test limited to evidence not already supplied by `tests/direct_link_e2e.rs`.
+- Provide one documented `Justfile` for routine build, run, format, lint, test, and verification commands.
+- Keep the established native product gate available as one local `just verify` command on macOS.
+- Replace the manual smoke's portable topology claim with one repeatable `just verify-topology` scenario using separate Linux network namespaces and non-loopback IPv4 addresses.
+- Provide `just verify-all` as the explicit complete local software gate.
+- Keep the topology test limited to evidence not already supplied by `tests/direct_link_e2e.rs`.
 - Remove the stopped general-purpose verifier so the maintained verification surface stays small.
 
 ## Non-goals
 
+- Running verification automatically, blocking pushes or merges, publishing a GitHub check, or retaining remotely visible results.
+- Adding GitHub Actions, another hosted CI provider, a self-hosted runner, git hook, scheduler, daemon, or billing configuration.
 - Building a verification framework, provider abstraction, scenario language, `doctor` command, evidence schema, result taxonomy, or artefact-retention system.
 - Reimplementing the existing exact event, audio, lifecycle, admission, redaction, or failure oracles in a second crate.
-- Certifying reproducible builds, dependency provenance, container hardening, CPU isolation, realtime performance, or zero overflow under CI contention.
-- Adding controlled network faults, PTY-driven TUI tests, virtual audio devices, native macOS composition tests, or scheduled soak infrastructure.
+- Certifying reproducible builds, dependency provenance, container hardening, CPU isolation, realtime performance, or zero overflow under contention.
+- Adding controlled network faults, PTY-driven TUI tests, virtual audio devices, native macOS composition tests, or soak infrastructure.
 - Proving Darwin interface discovery, physical LAN compatibility, arbitrary routers, firewalls, VPNs, Wi-Fi policies, NAT traversal, hardware behaviour, or subjective audio quality.
 - Replacing human checks for real devices, arbitrary environments, or the spatial-perception experiment.
 
@@ -31,17 +38,36 @@ This replacement makes the existing product gate routine in GitHub Actions and a
 - That test launches both binaries on the same host through the public secure headless CLI (`tests/direct_link_e2e.rs:316`).
 - Headless production startup discovers real IPv4 interfaces before minting or joining; it does not accept injected test addresses (`src/main.rs:129`).
 - Production discovery enumerates usable interfaces (`src/net/direct/runtime.rs:1271`), and capability publication retains only addresses for which both UDP and TCP binding succeed (`src/net/direct/runtime.rs:3141`).
+- Linux returns `EINVAL` when a loopback-bound UDP candidate socket probes the other container's bridge address. Candidate STUN and teardown sends may ignore that route error, while receive errors and active non-STUN sends remain fatal (`src/net/direct/runtime.rs:3176`).
 - The active testing guide describes the physical two-host run as a directly reachable IPv4 LAN smoke and excludes NAT, relays, IPv6, Internet reachability, and arbitrary topology (`docs/testing.md:39`).
-- The repository has no checked-in workflow under `.github/workflows/`; existing gates are documented commands rather than routine CI.
+- The repository has no checked-in workflow under `.github/workflows/`; existing gates are documented commands rather than an enforced service.
 - The root package already depends on `base64` and `hound`, so the topology test can minimally decode capability endpoints and inspect WAV samples without a second crate (`Cargo.toml:8`, `Cargo.toml:16`).
-- The stopped verifier's `run` path still reports that its product oracle is deferred after completing its adapter preflight (`tools/verify/src/main.rs:153`).
-- Existing container research confirms that headless execution needs no audio device, while Linux compilation still needs CPAL's ALSA build dependencies (`docs/research/2026-07-20_containerised-network-testing.md:9`).
+- Headless execution needs no audio device, while Linux compilation still needs CPAL's ALSA build dependencies (`docs/research/2026-07-20_containerised-network-testing.md:9`).
+- The stopped verifier's `run` path reported that its product oracle was deferred after completing its adapter preflight (`automated-software-verification:tools/verify/src/main.rs`, preserved at `2b55ae8`).
+- GitHub Actions usage is unlimited and free for standard hosted runners only in public repositories. Private repositories consume an included allowance and can incur metered charges; that does not satisfy this repository's zero-spend constraint ([GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)).
 
 ## Proposed approach
 
+### Justfile command surface
+
+Add one root `Justfile`. Running `just` with no recipe lists the available recipes and their descriptions. The file exposes only commands already used by the project:
+
+- `just build` — build the debug binary with `cargo build`.
+- `just run *args` — run the application through `cargo run --`, forwarding optional application arguments.
+- `just fmt` — format Rust sources with `cargo fmt`.
+- `just fmt-check` — check formatting without writing files.
+- `just lint` — run Clippy across all targets and features with warnings denied.
+- `just test *args` — run `cargo test`, forwarding optional test-filter arguments.
+- `just test-direct` — run the serial release direct-link process E2E.
+- `just verify` — run formatting, lint, ordinary tests, the release direct-link E2E, and the selected `str0m` feature audit.
+- `just verify-topology` — run the ignored isolated-host Docker scenario.
+- `just verify-all` — run `verify` followed by `verify-topology`.
+
+Recipes remain thin command aliases. They do not inspect the environment, classify results, retain evidence, hide underlying commands, or install dependencies. `docs/testing.md` documents every recipe and keeps the raw Cargo equivalents for the two verification gates.
+
 ### Native product gate
 
-Add one GitHub Actions workflow. Its required product job runs on a standard macOS runner for pull requests, pushes to `main`, and manual dispatches. It executes the established gate without changing its semantics:
+`just verify` executes the established product gate without changing its semantics:
 
 ```text
 cargo fmt --check
@@ -51,13 +77,13 @@ cargo test --release --test direct_link_e2e -- --test-threads=1
 cargo tree -e features -i str0m
 ```
 
-The workflow references no repository or organisation secrets and uses no paid runner features. It grants the automatic `GITHUB_TOKEN` only `contents: read`, disables checkout credential persistence, and leaves every other token permission unset. Repository protection may mark the product job as a required check; the workflow itself remains useful without encoding repository settings in the codebase.
+It is intended to run on the supported native macOS development platform. Failure of any command fails the recipe. Nothing invokes it automatically.
 
 ### Isolated-host topology scenario
 
-Add one ignored root integration test, `tests/isolated_direct_link_e2e.rs`, and a small multi-stage Linux Dockerfile under `tests/isolated_direct_link/`. The image builds the current checkout with `cargo build --release --locked` and contains the unmodified `resonance` release binary plus only its required runtime libraries. The recipe records no package inventory or provenance evidence and makes no byte-reproducibility claim.
+The ignored root integration test `tests/isolated_direct_link_e2e.rs` and multi-stage Linux Dockerfile under `tests/isolated_direct_link/` build the current checkout with `cargo build --release --locked`. The image contains the unmodified `resonance` release binary plus required runtime libraries. The recipe records no package inventory or provenance evidence and makes no byte-reproducibility claim.
 
-The test owns one private Docker bridge and two containers with unique names. Each container gets a separate network namespace, filesystem mount, and process lifecycle. The test generates deterministic mono WAV sources in separate peer directories, starts the minter through the public headless CLI, waits for capability publication, copies that exact capability into the joiner's separate directory, and starts the joiner through the same public CLI.
+The test owns one private Docker bridge and two containers with unique names. Each container gets a separate network namespace, filesystem mount, and process lifecycle. The test generates deterministic mono WAV sources in separate peer directories, starts the minter through the public headless CLI, waits for capability publication, copies those exact bytes into the joiner's separate directory, and starts the joiner through the same public CLI.
 
 The scenario asserts only the new outside-in claim and a coarse end-to-end success signal:
 
@@ -70,99 +96,108 @@ The scenario asserts only the new outside-in claim and a coarse end-to-end succe
 
 The scenario does not repeat exact event ordering, seat assignment, spectral isolation, channel ratios, duration, tail, overflow, failure, or product-redaction assertions. Those remain owned by `tests/direct_link_e2e.rs` and focused product tests.
 
-The test never includes the capability in an assertion message, command argument, retained log, or ordinary test output. It uses generic capability-parse failures, transfers the file through the mounted peer directories, and deletes transient copies with the test directory after success, ordinary failure, or panic unwind. Container stdout and stderr are reported on failure only after replacing the exact capability URI and encoded payload; existing product tests remain responsible for broader product-redaction behaviour.
+The test never includes the capability in an assertion message, command argument, retained log, or ordinary test output. It uses generic capability-parse failures, transfers the file through private mounted peer directories, and deletes transient copies after success, ordinary failure, or panic unwind. Container stdout and stderr are reported on failure only after replacing the exact capability URI and encoded payload; existing product tests remain responsible for broader product-redaction behaviour.
 
-A scoped cleanup guard removes the two containers, bridge, and peer directory after success, ordinary failure, or panic unwind. It uses one unique invocation prefix so interrupted local resources and files are identifiable and cannot be confused with unrelated resources. It does not add signal handling, panic injection, cleanup reconciliation, or exhaustive cleanup-failure tests. Rust's default SIGINT termination does not run destructors, so an interrupted local run may leave its uniquely named Docker resources and temporary peer directory, including the transient capability; the active testing guide gives the matching cleanup pattern. GitHub-hosted runners are ephemeral and retain none of those files after the job ends.
+A scoped cleanup guard removes the two containers, bridge, and peer directory after success, ordinary failure, or panic unwind. It uses one unique invocation prefix so interrupted local resources and files are identifiable and cannot be confused with unrelated resources. Rust's default SIGINT termination does not run destructors, so an interrupted run may leave its uniquely named Docker resources and private temporary peer directory, including the transient capability. `docs/testing.md` supplies matching inspection and cleanup commands.
 
-The 15-second call deadline starts immediately before the minter container starts and ends when both peer containers have exited; image build and topology setup are outside that realtime bound. The Docker image build has a 15-minute command bound, other Docker control and cleanup commands have a 30-second bound each, and the complete CI topology job has a 20-minute outer bound. These limits use one small child-process wait helper rather than a general command runner.
+The 15-second call deadline starts immediately before the minter container starts and ends when both peer containers have exited; image build and topology setup are outside that realtime bound. The Docker image build has a 15-minute command bound and other Docker control and cleanup commands have a 30-second bound each. These limits use one small child-process wait helper rather than a general command runner.
 
-The explicit local command is:
+The direct commands are:
 
 ```text
+just verify-topology
 cargo test --release --test isolated_direct_link_e2e -- --ignored --test-threads=1
 ```
 
-Docker absence or incompatibility is a clear test failure when this explicit command is invoked, never a passing skip. The ordinary `cargo test` gate does not invoke Docker because the scenario is ignored.
+Docker absence or incompatibility is a clear failure when either explicit command is invoked, never a passing skip. Ordinary `cargo test` and `just test` do not invoke Docker because the scenario is ignored.
 
-### CI cadence
+### Invocation model
 
-The macOS product job runs for every pull request, push to `main`, and manual workflow dispatch. A separate Ubuntu topology job runs only after a push to `main` or manual workflow dispatch. It invokes the same ignored integration-test command used locally. This keeps routine review feedback native to the supported platform while catching topology drift after merge and providing an on-demand pre-release check. Because GitHub activates `workflow_dispatch` only for workflows present on the default branch, the pull request validates the macOS job; the first push to `main` validates both jobs, and manual dispatch is checked after that merge.
+All recipes are manual. The usual complete check before merging or releasing is `just verify-all`; a developer may run `just verify` more frequently and reserve `just verify-topology` for topology-sensitive changes. There is no claimed schedule, branch event, enforcement, or remote status.
 
-A Linux namespace pass replaces only the repeatable software-topology portion of the manual LAN smoke. A physical two-host run remains an optional environment diagnostic, not a release requirement and not evidence duplicated in CI.
+A Linux namespace pass replaces only the repeatable software-topology portion of the manual LAN smoke. A physical two-host run remains an optional environment diagnostic, not a release requirement and not evidence duplicated by the local gate.
 
 ## Key decisions & tradeoffs
 
-- Use an ignored root integration test rather than `tools/verify`: keep orchestration beside the process E2E it widens and avoid a second verification product.
-- Run the required product gate on macOS: exercise the supported native platform even though the topology adapter necessarily runs on Linux.
-- Run topology on `main` and manual dispatch rather than every pull request: accept post-merge detection for the slower, infrastructure-sensitive claim while keeping PR feedback useful.
+- Use a thin `Justfile`: gain discoverable commands without hiding Cargo or creating another verification product.
+- Keep invocation manual: accept human cadence and no merge enforcement to preserve repository privacy and eliminate any metered-service path.
+- Reject hard-capped hosted Actions: even a fail-closed zero-dollar budget consumes a shared allowance and introduces remote configuration that is unnecessary for a personal local gate.
+- Reject self-hosted Actions: avoid granting a repository runner access to a development machine and avoid uptime, upgrade, and cleanup operations.
+- Reject hooks and scheduling: do not run expensive realtime or Docker work implicitly.
+- Use an ignored root integration test rather than `tools/verify`: keep orchestration beside the process E2E it widens and avoid a second verification crate.
 - Assert coarse non-silent peer audio rather than duplicate the exact audio oracle: prove the remote media path completed and leave audio quality to the existing release E2E.
 - Parse only capability version, shape, and endpoint addresses: independently prove production publication selected the minter bridge address without deriving or retaining key material.
+- Treat Linux cross-candidate `EINVAL` as send-specific: let ICE discard an invalid candidate route without concealing receive faults or active media failures.
 - Use ordinary Docker build inputs rather than immutable image and package attestation: test current behaviour, not supply-chain reproducibility.
-- Keep basic scoped cleanup but reject a cleanup framework: handle expected test exits and make interruption leftovers obvious instead of testing every harness failure permutation.
+- Keep basic scoped cleanup but reject a cleanup framework: handle expected exits and make interruption leftovers obvious instead of testing every harness failure permutation.
 - Delete the stopped verifier rather than salvage its modules: retain its platform discoveries in this spec, not its old requirements in code.
 - Keep physical LAN execution optional: Linux namespaces prove non-loopback software routing, not arbitrary user environments or Darwin networking.
 
 ## Risks / unknowns
 
-- Building Resonance and pacing realtime audio inside a hosted Linux runner may be slower or noisier than local execution. The topology oracle deliberately avoids overflow and exact timing assertions, but the process still has bounded lifecycle requirements.
-- The Docker image depends on network access for Rust, Debian, crates.io, and the pinned Git dependency during a cold build. CI caching may improve duration later only if measured build time justifies it.
-- GitHub-hosted runner image changes may break native dependencies or Docker behaviour. A visible failed job is preferable to an environment-unavailable pass; diagnosis remains ordinary command output.
-- The topology job detects a regression after merge rather than blocking the pull request that introduced it. It can be promoted to the PR gate later if duration and stability prove acceptable.
+- Manual verification can be forgotten and produces no shared status. This is an explicit tradeoff, not a gate guarantee.
+- `just` is a local prerequisite not managed by Cargo. The raw commands remain documented when `just` is unavailable.
+- Building Resonance and pacing realtime audio inside Docker may be slower or noisier than native execution. The topology oracle deliberately avoids overflow and exact timing assertions, but the process retains a bounded lifecycle.
+- The Docker image depends on network access for Rust, Debian, crates.io, and the pinned Git dependency during a cold build.
+- Docker or base-image changes may break native dependencies or bridge behaviour. An explicit failure remains visible through ordinary command output.
 - A Linux bridge cannot prove macOS interface discovery or physical network policy. The native product gate and optional real-environment diagnostic retain those separate claims.
-- Local interruption can leave uniquely named Docker resources and a temporary peer directory containing the transient capability because the minimal test does not install signal handlers. The active guide documents removal; this remains an accepted tradeoff unless it becomes a recurring problem.
+- Local interruption can leave uniquely named Docker resources and a private temporary peer directory containing the transient capability because the minimal test does not install signal handlers. The active guide documents removal.
 
 ## Dependencies
 
 - Existing public headless interface and process oracle: `tests/direct_link_e2e.rs` and `docs/testing.md`.
 - Existing production discovery and paired socket binding: `src/main.rs` and `src/net/direct/runtime.rs`.
 - Existing container feasibility findings: `docs/research/2026-07-20_containerised-network-testing.md`.
-- A Docker-compatible daemon for the explicit local topology command.
-- Standard GitHub-hosted macOS and Ubuntu runners. Public-repository usage requires no paid runner plan.
-- Existing root dependencies `base64` and `hound`; no new Rust dependency is expected.
+- A recent `just` command runner for `Justfile` recipes; raw Cargo commands remain supported.
+- A Docker-compatible daemon for `verify-topology`.
+- Existing root dependencies `base64` and `hound`; no new Rust dependency.
 
 ## Plan
 
 ### Acceptance criteria
 
-- Pull requests, pushes to `main`, and manual workflow dispatch run the complete existing product gate on a standard GitHub-hosted macOS runner, with any failed command failing the job.
-- Pushes to `main` and manual workflow dispatch run the isolated-host scenario on a standard GitHub-hosted Ubuntu runner.
-- The explicit local topology command builds the current checkout's release binary with `--locked`, starts unmodified minter and joiner CLIs in separate Docker network namespaces, and exits successfully only after proving distinct non-loopback addresses, minter capability publication for its bridge address, secure readiness, bidirectional non-silent audio, successful process exit, owned-link cleanup, and test-resource cleanup.
-- The topology scenario is ignored by ordinary `cargo test`, gives peer execution a 15-second deadline, bounds Docker commands and the CI job separately, does not silently skip unavailable Docker, never prints the capability, and removes capability files after every destructor-running exit path. The documented SIGINT exception uses uniquely named local resources.
-- Existing exact release E2E and focused tests remain unchanged and green; the new scenario does not duplicate their detailed oracles.
+- Running `just` lists every basic development and verification recipe with a useful description.
+- `just build`, `just fmt`, `just fmt-check`, `just lint`, `just test`, and `just test-direct` invoke the documented Cargo commands and propagate failures.
+- `just run` forwards optional application arguments after Cargo's `--` boundary.
+- `just verify` runs the complete existing native product gate locally, with any failed command failing the recipe.
+- `just verify-topology` builds the current checkout's release binary with `--locked`, starts unmodified minter and joiner CLIs in separate Docker network namespaces, and succeeds only after proving distinct non-loopback addresses, minter capability publication for its bridge address, secure readiness, bidirectional non-silent audio, successful process exit, owned-link cleanup, and test-resource cleanup.
+- `just verify-all` runs `verify` and then `verify-topology` without changing either gate's semantics.
+- The topology scenario is ignored by ordinary `cargo test`, gives peer execution a 15-second deadline, bounds Docker commands separately, does not silently skip unavailable Docker, never prints the capability, and removes capability files after every destructor-running exit path. The documented SIGINT exception uses uniquely named private local resources.
+- Existing exact release E2E and focused tests remain green; the new scenario does not duplicate their detailed oracles.
 - `tools/verify/` and all stopped verifier dependencies, generated files, and commands are absent.
-- `docs/testing.md` names the macOS product job and Linux topology scenario as the automated software gate, limits the Linux claim accurately, and makes physical LAN execution optional.
+- No GitHub workflow, hook, scheduler, or remote verification dependency is added.
+- `docs/testing.md` documents every `Justfile` recipe, raw gate commands, prerequisites, manual invocation model, cleanup procedure, exact software claims, and optional physical LAN diagnostic.
 - Both superseded automated-verification documents point to this spec and state that they are retained only as historical reference.
 
 ### Overall validation
 
-Native product gate:
+Complete local gate:
 
 ```text
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo test --release --test direct_link_e2e -- --test-threads=1
-cargo tree -e features -i str0m
+just verify-all
 ```
 
-Expected: formatting, lint, deterministic tests, release process E2E, and the selected `str0m` feature profile all pass on macOS.
+Expected: the native product gate passes on macOS, then both isolated Linux peers connect through the minter's non-loopback bridge endpoint, exchange non-silent audio, exit successfully within the bound, remove the owned link, and leave no test-owned containers, network, or peer directory.
 
-Isolated-host gate:
+Command-surface audit:
 
 ```text
-cargo test --release --test isolated_direct_link_e2e -- --ignored --test-threads=1
+just --list
+just --dry-run run -- --help
+just --dry-run test direct
 ```
 
-Expected: the Linux image builds from the current lockfile; both isolated peers connect through the minter's non-loopback bridge endpoint, exchange non-silent audio, exit successfully within the bound, remove the owned link, and leave no test-owned containers or network.
+Expected: all documented recipes are listed with descriptions, and variadic application/test arguments are forwarded only to their underlying Cargo commands.
 
 Repository audit:
 
 ```text
 test ! -e tools/verify
+test ! -e .github/workflows/ci.yml
 git diff --check
 ```
 
-Expected: the stopped verifier is absent and changed files contain no whitespace errors.
+Expected: the stopped verifier and rejected hosted workflow are absent and changed files contain no whitespace errors.
 
 ### Task 1: Exclude the stopped verifier
 
@@ -184,22 +219,22 @@ Expected: the stopped verifier is absent and changed files contain no whitespace
 
 **Verification** — `cargo test --test isolated_direct_link_e2e && cargo test --release --test isolated_direct_link_e2e -- --ignored --test-threads=1` — helper tests pass without Docker; the explicit scenario proves the isolated non-loopback call and cleans up its resources.
 
-### Task 3: Run the gates in GitHub Actions
+### Task 3: Add local project commands
 
-**Changes** — Add one workflow with a macOS product job for pull requests, pushes to `main`, and manual dispatch, plus an Ubuntu topology job for pushes to `main` and manual dispatch. Use standard hosted runners, set a 20-minute topology-job limit, grant the automatic token only `contents: read`, disable checkout credential persistence, reference no repository or organisation secrets, and run the exact commands in Overall validation. Keep dependency or build caching out until measured CI duration justifies it.
+**Changes** — Add the lean basic-development and verification recipe set under one root `Justfile`. Keep each recipe a transparent Cargo command or dependency composition, give every recipe a useful list description, make no recipe automatic, and add no install, environment-diagnosis, evidence, or remote-runner behaviour.
 
-**Tests** — No product test logic belongs in workflow YAML. On the branch, require the macOS job to pass for the pull request. After merge, require the push to `main` to run and pass both jobs, then manually dispatch the now-default-branch workflow and require both jobs to pass again. Confirm a deliberately failing pull-request run is reported as failed before restoring it; inspect the workflow to confirm that no named secret is referenced and only read-only contents permission is granted.
+**Tests** (`Justfile`, command interface) — Red first with `just --list` finding no `Justfile`. After adding it, require the exact documented recipe set and descriptions, dry-run variadic forwarding for `run` and `test`, execute the non-interactive basic recipes, and run the complete composed gate. `run` itself is interactive/device-backed and is verified by dry-run command expansion rather than opening hardware during the task.
 
-**Files** — Create: `.github/workflows/ci.yml`.
+**Files** — Create: `Justfile`.
 
-**Verification** — Run the native and isolated-host commands from Overall validation locally; observe a successful macOS pull-request job; after merge, observe both jobs on the push to `main`, then one successful manual dispatch — the event filters select the intended jobs, the new workflow is dispatchable from the default branch, and failures remain visible.
+**Verification** — `just --list && just --dry-run run -- --help && just --dry-run test direct && just build && just fmt && just verify-all` — recipe discovery and argument forwarding are exact; basic build/format work; both local verification gates pass in composition.
 
-### Task 4: Document the automated gate
+### Task 4: Document local verification
 
-**Changes** — Replace the active manual-LAN release requirement with the macOS product gate plus Linux isolated-host command. State the exact claim each supplies, the CI cadence, local Docker prerequisite, failure expectations, and optional status of physical LAN diagnostics. Do not rewrite historical secure-link specs.
+**Changes** — Document every `Justfile` recipe and its raw command, the manual-only invocation model, macOS/Just/Docker prerequisites, failure expectations, topology claim, SIGINT residue inspection and cleanup, and optional status of physical LAN diagnostics. Replace the active manual-LAN release requirement without implying a remote or automatic gate.
 
-**Tests** — Run every command documented in `docs/testing.md` verbatim. Audit the active guide for stale language that requires a physical LAN smoke or refers to `tools/verify`.
+**Tests** — Run every non-interactive command documented in `docs/testing.md` verbatim. Dry-run the interactive `run` recipe. Audit the active guide for stale language that requires a physical LAN smoke, refers to `tools/verify`, or claims CI/merge enforcement.
 
 **Files** — Modify: `docs/testing.md`.
 
-**Verification** — `! rg -n 'tools/verify|required release smoke' docs/testing.md && git diff --check` — the active guide describes only the maintained gates and the documentation diff is clean.
+**Verification** — `! rg -n 'tools/verify|required release smoke|GitHub Actions|required check' docs/testing.md && just --list && git diff --check` — the active guide describes every maintained local command and only the claims supplied by the manual gates.
