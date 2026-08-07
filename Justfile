@@ -29,7 +29,7 @@ test *args:
 test-direct:
     cargo test --release --test direct_link_e2e -- --test-threads=1
 
-# Run the native formatting, lint, test, and feature gate.
+# Run the native checks and feature-tree audit.
 verify: fmt-check lint test test-direct
     cargo tree -e features -i str0m
 
