@@ -183,7 +183,7 @@ Command-surface audit:
 
 ```text
 just --list
-just --dry-run run -- --help
+just --dry-run -- run --help
 just --dry-run test direct
 ```
 
@@ -227,7 +227,7 @@ Expected: the stopped verifier and rejected hosted workflow are absent and chang
 
 **Files** — Create: `Justfile`.
 
-**Verification** — `just --list && just --dry-run run -- --help && just --dry-run test direct && just build && just fmt && just verify-all` — recipe discovery and argument forwarding are exact; basic build/format work; both local verification gates pass in composition.
+**Verification** — `just --list && just --dry-run -- run --help && just --dry-run test direct && just build && just fmt && just verify-all` — recipe discovery and argument forwarding are exact; basic build/format work; both local verification gates pass in composition.
 
 ### Task 4: Document local verification
 
