@@ -356,7 +356,7 @@ impl<'a> Scenario<'a> {
     }
 
     fn run(&mut self) -> Result<(), String> {
-        build_image()?;
+        let image = build_image()?;
         run_docker(
             &[
                 "network",
@@ -378,7 +378,7 @@ impl<'a> Scenario<'a> {
             &self.guard.names.network,
             "--mount",
             &minter_mount,
-            IMAGE,
+            &image,
             "--headless",
             "--source",
             "/peer/source.wav",
@@ -416,7 +416,7 @@ impl<'a> Scenario<'a> {
             &self.guard.names.network,
             "--mount",
             &joiner_mount,
-            IMAGE,
+            &image,
             "--headless",
             "--source",
             "/peer/source.wav",
@@ -493,8 +493,29 @@ impl<'a> Scenario<'a> {
     }
 }
 
-fn build_image() -> Result<(), String> {
-    run_docker(
+#[test]
+fn quiet_build_output_contains_exactly_one_image_reference() {
+    assert_eq!(
+        built_image_reference("sha256:0123456789abcdef\n").unwrap(),
+        "sha256:0123456789abcdef"
+    );
+    assert!(built_image_reference("").is_err());
+    assert!(built_image_reference("sha256:first sha256:second").is_err());
+}
+
+fn built_image_reference(stdout: &str) -> Result<&str, String> {
+    let mut references = stdout.split_whitespace();
+    let reference = references
+        .next()
+        .ok_or_else(|| "Docker did not report exactly one built image reference".to_owned())?;
+    if references.next().is_some() {
+        return Err("Docker did not report exactly one built image reference".to_owned());
+    }
+    Ok(reference)
+}
+
+fn build_image() -> Result<String, String> {
+    let output = run_docker(
         &[
             "build",
             "--quiet",
@@ -505,8 +526,8 @@ fn build_image() -> Result<(), String> {
             ".",
         ],
         BUILD_TIMEOUT,
-    )
-    .map(|_| ())
+    )?;
+    built_image_reference(&output.stdout).map(str::to_owned)
 }
 
 fn mount_argument(peer_dir: &Path) -> String {
