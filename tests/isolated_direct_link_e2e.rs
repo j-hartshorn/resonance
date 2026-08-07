@@ -142,9 +142,67 @@ fn cleanup_rejects_foreign_resource_names() {
     assert!(!has_owned_prefix(prefix, "unrelated-minter"));
 }
 
+#[test]
+fn cleanup_discovers_only_exact_existing_resource_names() {
+    let owned = "resonance-isolated-direct-link-1-2-3-minter";
+
+    assert!(is_exact_name_listed(
+        &format!("unrelated-minter\n{owned}\n"),
+        owned
+    ));
+    assert!(!is_exact_name_listed(
+        &format!("{owned}-foreign\nunrelated-minter\n"),
+        owned
+    ));
+}
+
 fn has_owned_prefix(prefix: &str, name: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|suffix| suffix.starts_with('-'))
+}
+
+fn is_exact_name_listed(listing: &str, expected: &str) -> bool {
+    listing.lines().any(|name| name == expected)
+}
+
+#[test]
+fn cleanup_failure_fails_successful_scenario() {
+    let result = finish_with_cleanup(
+        Ok(()),
+        [Err("temporary directory cleanup failed".to_owned())],
+    );
+
+    assert_eq!(result.unwrap_err(), "temporary directory cleanup failed");
+}
+
+#[test]
+fn scenario_failure_is_preserved_with_every_cleanup_failure() {
+    let result = finish_with_cleanup(
+        Err("scenario failed".to_owned()),
+        [
+            Err("Docker container cleanup failed".to_owned()),
+            Err("Docker network cleanup failed".to_owned()),
+            Err("temporary directory cleanup failed".to_owned()),
+        ],
+    );
+
+    assert_eq!(
+        result.unwrap_err(),
+        "scenario failed\nDocker container cleanup failed\nDocker network cleanup failed\ntemporary directory cleanup failed"
+    );
+}
+
+fn finish_with_cleanup(
+    outcome: Result<(), String>,
+    cleanup_results: impl IntoIterator<Item = Result<(), String>>,
+) -> Result<(), String> {
+    let mut errors = outcome.err().into_iter().collect::<Vec<_>>();
+    errors.extend(cleanup_results.into_iter().filter_map(Result::err));
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 #[test]
@@ -219,7 +277,23 @@ fn temporary_root_permissions_are_private() {
     );
 }
 
-struct TempDir(PathBuf);
+#[test]
+fn temporary_root_cleanup_is_explicit_and_idempotent() {
+    let mut existing = TempDir::new(&unique_prefix()).unwrap();
+    let existing_path = existing.path().to_owned();
+    existing.cleanup().unwrap();
+    assert!(!existing_path.exists());
+    existing.cleanup().unwrap();
+
+    let mut absent = TempDir::new(&unique_prefix()).unwrap();
+    fs::remove_dir_all(absent.path()).unwrap();
+    absent.cleanup().unwrap();
+}
+
+struct TempDir {
+    path: PathBuf,
+    cleaned: bool,
+}
 
 impl TempDir {
     fn new(prefix: &str) -> Result<Self, String> {
@@ -228,21 +302,41 @@ impl TempDir {
             .mode(0o700)
             .create(&path)
             .map_err(|_| "could not create peer directory".to_owned())?;
-        Ok(Self(path))
+        Ok(Self {
+            path,
+            cleaned: false,
+        })
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.path.join(name)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    fn cleanup(&mut self) -> Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => {
+                self.cleaned = true;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.cleaned = true;
+                Ok(())
+            }
+            Err(_) => Err("could not remove peer directory".to_owned()),
+        }
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = self.cleanup();
     }
 }
 
@@ -269,24 +363,22 @@ fn isolated_containers_exchange_direct_link_audio() {
 
 fn run_isolated_direct_link() -> Result<(), String> {
     let prefix = unique_prefix();
-    let temp = TempDir::new(&prefix)?;
+    let mut temp = TempDir::new(&prefix)?;
     let names = DockerNames::new(prefix);
-    let outcome = {
-        let guard = DockerGuard::new(names.clone());
-        match Scenario::new(&temp, &guard) {
-            Ok(mut scenario) => match scenario.run() {
-                Ok(()) => Ok(()),
-                Err(error) => Err(format!("{error}\n{}", scenario.failure_diagnostics())),
-            },
-            Err(error) => Err(error),
-        }
+    let mut guard = DockerGuard::new(names);
+    let outcome = match Scenario::new(&temp, &guard) {
+        Ok(mut scenario) => match scenario.run() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("{error}\n{}", scenario.failure_diagnostics())),
+        },
+        Err(error) => Err(error),
     };
 
-    outcome?;
-    assert_resources_absent(&names)
+    let docker_cleanup = guard.cleanup();
+    let temp_cleanup = temp.cleanup();
+    finish_with_cleanup(outcome, [docker_cleanup, temp_cleanup])
 }
 
-#[derive(Clone)]
 struct DockerNames {
     prefix: String,
     minter_container: String,
@@ -307,24 +399,88 @@ impl DockerNames {
 
 struct DockerGuard {
     names: DockerNames,
+    cleaned: bool,
 }
 
 impl DockerGuard {
     fn new(names: DockerNames) -> Self {
-        Self { names }
+        Self {
+            names,
+            cleaned: false,
+        }
+    }
+
+    fn cleanup(&mut self) -> Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
+
+        let mut cleanup_results = Vec::new();
+        match run_docker(
+            &["container", "ls", "--all", "--format", "{{.Names}}"],
+            DOCKER_TIMEOUT,
+        ) {
+            Ok(output) => {
+                for container in [&self.names.minter_container, &self.names.joiner_container] {
+                    if !has_owned_prefix(&self.names.prefix, container) {
+                        cleanup_results.push(Err(format!(
+                            "refused to remove unowned Docker container {container}"
+                        )));
+                    } else if is_exact_name_listed(&output.stdout, container) {
+                        cleanup_results.push(
+                            run_docker(
+                                &["container", "rm", "--force", container],
+                                DOCKER_TIMEOUT,
+                            )
+                            .map(|_| ())
+                            .map_err(|error| {
+                                format!(
+                                    "could not remove test-owned Docker container {container}: {error}"
+                                )
+                            }),
+                        );
+                    }
+                }
+            }
+            Err(error) => cleanup_results.push(Err(format!(
+                "could not list test-owned Docker containers: {error}"
+            ))),
+        }
+
+        match run_docker(&["network", "ls", "--format", "{{.Name}}"], DOCKER_TIMEOUT) {
+            Ok(output) => {
+                let network = &self.names.network;
+                if !has_owned_prefix(&self.names.prefix, network) {
+                    cleanup_results.push(Err(format!(
+                        "refused to remove unowned Docker network {network}"
+                    )));
+                } else if is_exact_name_listed(&output.stdout, network) {
+                    cleanup_results.push(
+                        run_docker(&["network", "rm", network], DOCKER_TIMEOUT)
+                            .map(|_| ())
+                            .map_err(|error| {
+                                format!(
+                                    "could not remove test-owned Docker network {network}: {error}"
+                                )
+                            }),
+                    );
+                }
+            }
+            Err(error) => cleanup_results.push(Err(format!(
+                "could not list test-owned Docker networks: {error}"
+            ))),
+        }
+
+        let result = finish_with_cleanup(Ok(()), cleanup_results)
+            .and_then(|()| assert_resources_absent(&self.names));
+        self.cleaned = result.is_ok();
+        result
     }
 }
 
 impl Drop for DockerGuard {
     fn drop(&mut self) {
-        for container in [&self.names.minter_container, &self.names.joiner_container] {
-            if has_owned_prefix(&self.names.prefix, container) {
-                let _ = run_docker(&["container", "rm", "--force", container], DOCKER_TIMEOUT);
-            }
-        }
-        if has_owned_prefix(&self.names.prefix, &self.names.network) {
-            let _ = run_docker(&["network", "rm", &self.names.network], DOCKER_TIMEOUT);
-        }
+        let _ = self.cleanup();
     }
 }
 
@@ -622,23 +778,36 @@ fn write_source(path: &Path, hz: f32) -> Result<(), String> {
 }
 
 fn assert_resources_absent(names: &DockerNames) -> Result<(), String> {
-    let containers = run_docker(
+    let containers_absent = run_docker(
         &["container", "ls", "--all", "--format", "{{.Names}}"],
         DOCKER_TIMEOUT,
-    )?;
-    if containers
-        .stdout
-        .lines()
-        .any(|name| name == names.minter_container || name == names.joiner_container)
-    {
-        return Err("test-owned Docker container remained after cleanup".to_owned());
-    }
+    )
+    .map_err(|error| format!("could not verify test-owned Docker containers were absent: {error}"))
+    .and_then(|containers| {
+        if containers
+            .stdout
+            .lines()
+            .any(|name| name == names.minter_container || name == names.joiner_container)
+        {
+            Err("test-owned Docker container remained after cleanup".to_owned())
+        } else {
+            Ok(())
+        }
+    });
 
-    let networks = run_docker(&["network", "ls", "--format", "{{.Name}}"], DOCKER_TIMEOUT)?;
-    if networks.stdout.lines().any(|name| name == names.network) {
-        return Err("test-owned Docker network remained after cleanup".to_owned());
-    }
-    Ok(())
+    let networks_absent = run_docker(&["network", "ls", "--format", "{{.Name}}"], DOCKER_TIMEOUT)
+        .map_err(|error| {
+            format!("could not verify test-owned Docker networks were absent: {error}")
+        })
+        .and_then(|networks| {
+            if networks.stdout.lines().any(|name| name == names.network) {
+                Err("test-owned Docker network remained after cleanup".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+
+    finish_with_cleanup(Ok(()), [containers_absent, networks_absent])
 }
 
 struct DockerOutput {

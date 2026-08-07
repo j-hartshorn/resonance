@@ -25,7 +25,7 @@ The supported native gate runs on macOS with Rust 1.91 or newer, Cargo, rustfmt,
 | `just test *args` | `cargo test "$@"` | Runs ordinary tests with optional Cargo test arguments and may update Cargo artefacts. |
 | `just test-direct` | `cargo test --release --test direct_link_e2e -- --test-threads=1` | Runs the serial release direct-link process E2E and may update Cargo artefacts. |
 | `just verify` | The native gate below | Checks formatting, lint, ordinary tests, and the release process E2E, then prints the `str0m` feature tree for manual audit. |
-| `just verify-topology` | The raw topology command below | Builds and checks the isolated Linux topology; it creates scoped Docker and temporary resources, cleans them on normal destructor-running exits, and may leave the built image as cache. |
+| `just verify-topology` | The raw topology command below | Builds and checks the isolated Linux topology; it creates scoped Docker and temporary resources, explicitly attempts cleanup on normal success or failure, fails on cleanup errors, and may leave the built image as cache. |
 | `just verify-all` | `just verify`, then `just verify-topology` | Runs the native and topology gates in order. |
 
 Recipe arguments retain the underlying Cargo boundaries. For option-like application arguments, put Just's global separator before the recipe, as in `just -- run --headless ...`; the recipe supplies Cargo's separator before those application arguments. Test filters are forwarded before Cargo's test-harness separator; when harness options are needed, use the shape `just -- test FILTER -- HARNESS_ARGS...`. Inspect the run expansion without opening devices with:
@@ -90,7 +90,7 @@ The image build is bounded to 15 minutes and each other Docker control or cleanu
 
 This layer deliberately does not claim detailed audio, event ordering, timing, admission, redaction, arbitrary physical networks, or general Internet behaviour. Those detailed product contracts remain with `tests/direct_link_e2e.rs` and focused tests; the optional physical-LAN diagnostic below examines the user's actual environment.
 
-Normal success, failure, and panic-unwind paths clean up scoped resources. SIGINT terminates the Rust test process without running destructors, so an interrupted run can leave resources named with the reserved `resonance-isolated-direct-link-*` prefix. Private temporary directories can contain a transient capability. Inspect only matching test containers and networks:
+Normal success and failure paths explicitly attempt all scoped cleanup before returning. Cleanup errors fail the gate while preserving any scenario error. Panic unwind runs best-effort fallback cleanup only. SIGINT terminates the Rust test process without running destructors, so an interrupted run can leave resources named with the reserved `resonance-isolated-direct-link-*` prefix. Private temporary directories can contain a transient capability. Inspect only matching test containers and networks:
 
 ```bash
 docker container ls --all --format '{{.Names}}' |
