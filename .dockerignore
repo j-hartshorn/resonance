@@ -1,0 +1,7 @@
+.git
+target
+tmp
+.firecrawl
+.tasque
+.zed
+**/.DS_Store

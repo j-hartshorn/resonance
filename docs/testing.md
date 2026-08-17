@@ -8,6 +8,52 @@ How we verify the app end to end. This sits on top of, not instead of, unit test
 2. **Secure direct headless mode.** `resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)` exchanges a file capability, authenticates signalling, establishes DTLS-SRTP, and carries Opus audio without the TUI or audio hardware. The source is a mono WAV paced in real time at its native rate. The optional sink is a 48 kHz stereo WAV containing exactly what the output device would have received, including leading silence. This remains a concrete test frontend rather than a general source/sink trait pair.
 3. **Structured event log.** JSON-lines via `--events` records `link_minted`, `seat_assigned`, `peer_connected`, `peer_lost`, `peer_muted`, and per-second `stats`, each with integer milliseconds since process start. `seat_assigned` is emitted immediately before `peer_connected`, with minter seat `0` and joiner seat `1`. Stats contain monotonic underrun, outbound-overflow, playout-overflow, malformed, and stale counters. Capabilities and signalling secrets never enter events or diagnostics.
 
+## Local commands and gates
+
+Every command is manually invoked. Nothing schedules these commands, merge and release operations do not enforce them, and no remote status is published. The recommended complete local command before a merge or release is `just verify-all`; run `just verify` frequently and `just verify-topology` separately when the topology claim matters.
+
+The supported native gate runs on macOS with Rust 1.91 or newer, Cargo, rustfmt, Clippy, CMake, and a system C compiler such as the Xcode Command Line Tools. The `Justfile` requires Just 1.52 or newer because it uses `default-list`; all raw Cargo commands below remain available without Just. A cold native build needs network access for registry and Git dependencies. The topology gate additionally needs the Docker CLI, a reachable Docker-compatible daemon, and network access for a cold image build.
+
+| Recipe | Underlying command or sequence | Behaviour |
+| --- | --- | --- |
+| `just` / `just --list` | Just's built-in recipe listing | Lists every recipe and description without running one or writing files. |
+| `just build` | `cargo build` | Builds the debug binary and may update Cargo artefacts under `target/`. |
+| `just run *args` | `cargo run -- "$@"` | Builds if needed, then runs the application; Cargo artefacts and application-requested outputs may be written. |
+| `just fmt` | `cargo fmt` | Rewrites Rust sources in place. |
+| `just fmt-check` | `cargo fmt --check` | Checks Rust formatting without rewriting sources. |
+| `just lint` | `cargo clippy --all-targets --all-features -- -D warnings` | Checks all targets and features, denies warnings, and may update Cargo artefacts. |
+| `just test *args` | `cargo test "$@"` | Runs ordinary tests with optional Cargo test arguments and may update Cargo artefacts. |
+| `just test-direct` | `cargo test --release --test direct_link_e2e -- --test-threads=1` | Runs the serial release direct-link process E2E and may update Cargo artefacts. |
+| `just verify` | The native gate below | Checks formatting, lint, ordinary tests, and the release process E2E, then prints the `str0m` feature tree for manual audit. |
+| `just verify-topology` | The raw topology command below | Builds and checks the isolated Linux topology; it creates scoped Docker and temporary resources, explicitly attempts cleanup on normal success or failure, fails on cleanup errors, and may leave the built image as cache. |
+| `just verify-all` | `just verify`, then `just verify-topology` | Runs the native and topology gates in order. |
+
+Recipe arguments retain the underlying Cargo boundaries. For option-like application arguments, put Just's global separator before the recipe, as in `just -- run --headless ...`; the recipe supplies Cargo's separator before those application arguments. Test filters are forwarded before Cargo's test-harness separator; when harness options are needed, use the shape `just -- test FILTER -- HARNESS_ARGS...`. Inspect the run expansion without opening devices with:
+
+```bash
+just --dry-run -- run --help
+```
+
+`just fmt` is the source-writing recipe. The check and gate recipes do not intentionally rewrite tracked sources, although Cargo may update `target/`, the application may write explicitly requested output, and the topology gate creates its scoped resources. Any failed underlying command fails its recipe immediately; a composed gate does not continue to later recipes after failure.
+
+The raw native gate is:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo test --release --test direct_link_e2e -- --test-threads=1
+cargo tree -e features -i str0m
+```
+
+The raw topology gate is:
+
+```bash
+cargo test --release --test isolated_direct_link_e2e -- --ignored --test-threads=1
+```
+
+`just verify-all` is those two blocks in order. The final native command is a manual feature-tree audit, not an automated assertion; its expected selection is `str0m feature "aws-lc-rs"`. Explicitly running the raw topology command or `just verify-topology` fails visibly if Docker is absent or incompatible. Ordinary `cargo test` and `just test` skip the ignored topology scenario.
+
 ## Secure direct-link process E2E
 
 `tests/direct_link_e2e.rs` drives the public binary through capability files. The release audio scenario verifies:
@@ -36,9 +82,71 @@ Every pre-readiness failure checks that no seat or peer is announced and no non-
 
 Production discovery advertises up to sixteen usable IPv4 host addresses. The runtime binds a distinct TCP/UDP pair per address, omits an address if either bind fails, and fails setup if none remain. SDP carries every retained host candidate, and the selected transmit source determines the exact socket. This supports loopback and directly reachable LAN routes without wildcard-source ambiguity.
 
-## Manual secure LAN smoke
+## Isolated-host topology E2E
 
-After `cargo build --release`, use valid mono WAV files on two hosts:
+`tests/isolated_direct_link_e2e.rs` builds the current release checkout with `--locked` in Linux, then runs the unmodified headless binary in two separate network namespaces on one private Docker bridge. It verifies distinct non-loopback IPv4 addresses, independently matches the minter's capability endpoint to its bridge address, observes `peer_connected` for both peers, requires bounded clean exits and finite non-silent WAVs in both directions, and cleans the owned link plus test containers, network, and temporary directory.
+
+The image build is bounded to 15 minutes and each other Docker control or cleanup command to 30 seconds. The 15-second call deadline starts immediately before the minter container starts and ends after both peer containers exit; image build and topology setup are outside that call bound.
+
+This layer deliberately does not claim detailed audio, event ordering, timing, admission, redaction, arbitrary physical networks, or general Internet behaviour. Those detailed product contracts remain with `tests/direct_link_e2e.rs` and focused tests; the optional physical-LAN diagnostic below examines the user's actual environment.
+
+Normal success and failure paths explicitly attempt all scoped cleanup before returning. Cleanup errors fail the gate while preserving any scenario error. Panic unwind runs best-effort fallback cleanup only. SIGINT terminates the Rust test process without running destructors, so an interrupted run can leave resources named with the reserved `resonance-isolated-direct-link-*` prefix. Private temporary directories can contain a transient capability. Inspect only matching test containers and networks:
+
+```bash
+docker container ls --all --format '{{.Names}}' |
+while IFS= read -r name; do
+  case "$name" in
+    resonance-isolated-direct-link-*-minter|resonance-isolated-direct-link-*-joiner) printf '%s\n' "$name" ;;
+  esac
+done
+docker network ls --format '{{.Name}}' |
+while IFS= read -r name; do
+  case "$name" in
+    resonance-isolated-direct-link-*-network) printf '%s\n' "$name" ;;
+  esac
+done
+```
+
+Remove only those matching containers and networks with:
+
+```bash
+docker container ls --all --format '{{.Names}}' |
+while IFS= read -r name; do
+  case "$name" in
+    resonance-isolated-direct-link-*-minter|resonance-isolated-direct-link-*-joiner) docker container rm --force "$name" ;;
+  esac
+done
+docker network ls --format '{{.Name}}' |
+while IFS= read -r name; do
+  case "$name" in
+    resonance-isolated-direct-link-*-network) docker network rm "$name" ;;
+  esac
+done
+```
+
+Inspect matching direct children of the temporary root with:
+
+```bash
+for path in "${TMPDIR:-/tmp}"/resonance-isolated-direct-link-*; do
+  [ -d "$path" ] || continue
+  printf '%s\n' "$path"
+done
+```
+
+Remove only those matching direct children with:
+
+```bash
+for path in "${TMPDIR:-/tmp}"/resonance-isolated-direct-link-*; do
+  [ -d "$path" ] || continue
+  rm -rf "$path"
+done
+```
+
+The `resonance-isolated-direct-link-e2e` image may remain as normal Docker build cache.
+
+## Optional physical-LAN diagnostic
+
+This two-host procedure tests the user's physical network environment. It is not a release requirement; the local Docker scenario supplies the repeatable software-topology claim. After `cargo build --release`, use valid mono WAV files on two hosts:
 
 ```bash
 # Host A
@@ -50,11 +158,12 @@ target/release/resonance --headless --source "$SOURCE_B" --sink /tmp/b-out.wav \
   --events /tmp/b-events.jsonl --join-link /tmp/resonance-link
 ```
 
-Both processes should emit `peer_connected`, produce non-silent spatial output, exit `0`, and leave no minter-owned link file. This smoke covers directly reachable IPv4 LAN host candidates only. There is no STUN, TURN, NAT traversal, relay, IPv6, Internet-reachability, or arbitrary-topology claim; host firewalls must permit the ephemeral direct TCP and UDP traffic.
+Both processes should emit `peer_connected`, produce non-silent spatial output, exit `0`, and leave no minter-owned link file. This diagnostic covers directly reachable IPv4 LAN host candidates only. There is no STUN, TURN, NAT traversal, relay, IPv6, Internet-reachability, or arbitrary-topology claim; host firewalls must permit the ephemeral direct TCP and UDP traffic.
 
 ## Current test layers
 
 1. **In-process deterministic tests.** Audio renderer, codec, resampling, convolution, capability, bootstrap, SDP, WebRTC engine, direct worker, recovery policy, application controller, widgets, and snapshots run without external peers or audio hardware. Controlled clocks and deterministic jitter samples pin timing policy; real loopback socket tests cover the direct runtime where the socket boundary matters.
 2. **Process-level E2E.** `tests/cli.rs` verifies the offline binary frontend. `tests/direct_link_e2e.rs` verifies secure capability exchange, process lifecycle, admission failures, redaction, encrypted direct audio, event ordering, and rendered output through real loopback TCP/UDP.
-3. **Degraded-network tests.** Controlled latency, jitter, and loss are deferred. The intended harness is macOS dummynet or Linux `tc netem`; current automated coverage does not claim those conditions.
-4. **Humans and real devices.** LAN smoke, wired-headphone listening, the spatial/centred toggle, and long-running live-device checks cover hardware, perceived quality, and network environments that deterministic tests cannot.
+3. **Isolated-host topology E2E.** `tests/isolated_direct_link_e2e.rs` verifies the coarse non-loopback Linux bridge claim across separate Docker network namespaces without duplicating the detailed process oracle.
+4. **Degraded-network tests.** Controlled latency, jitter, and loss are deferred. The intended harness is macOS dummynet or Linux `tc netem`; current automated coverage does not claim those conditions.
+5. **Humans and real devices.** The optional physical-LAN diagnostic, wired-headphone listening, the spatial/centred toggle, and long-running live-device checks cover hardware, perceived quality, and network environments that deterministic tests cannot.

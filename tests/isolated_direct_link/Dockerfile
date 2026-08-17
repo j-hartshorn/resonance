@@ -1,0 +1,16 @@
+FROM rust:1.92-bookworm AS builder
+
+WORKDIR /build
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends cmake git libasound2-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends libasound2 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/target/release/resonance /usr/local/bin/resonance
+ENTRYPOINT ["/usr/local/bin/resonance"]
