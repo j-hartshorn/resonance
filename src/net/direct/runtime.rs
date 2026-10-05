@@ -3197,7 +3197,10 @@ fn is_stun(contents: &[u8]) -> bool {
 }
 
 fn is_candidate_send_error(error: &io::Error) -> bool {
-    is_candidate_route_error(error) || error.raw_os_error() == Some(Errno::INVAL.raw_os_error())
+    is_candidate_route_error(error)
+        || [Errno::ADDRNOTAVAIL, Errno::INVAL]
+            .iter()
+            .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
 }
 
 fn is_candidate_route_error(error: &io::Error) -> bool {
@@ -5732,11 +5735,14 @@ mod tests {
         assert!(is_stun(&stun));
         assert!(!is_stun(&close_notify));
         assert!(!is_stun(&stun[..19]));
-        assert!(!is_candidate_route_error(&io::Error::from_raw_os_error(
-            Errno::INVAL.raw_os_error()
-        )));
+        for errno in [Errno::ADDRNOTAVAIL, Errno::INVAL] {
+            assert!(!is_candidate_route_error(&io::Error::from_raw_os_error(
+                errno.raw_os_error()
+            )));
+        }
 
         for errno in [
+            Errno::ADDRNOTAVAIL,
             Errno::CONNREFUSED,
             Errno::CONNRESET,
             Errno::HOSTDOWN,
