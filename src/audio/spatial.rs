@@ -134,7 +134,7 @@ fn deinterleave(ir: &[f32]) -> (Vec<f64>, Vec<f64>) {
     let frames = ir.len() / 2;
     let mut left = Vec::with_capacity(frames);
     let mut right = Vec::with_capacity(frames);
-    for frame in ir.chunks_exact(2) {
+    for frame in ir.as_chunks::<2>().0 {
         left.push(f64::from(frame[0]));
         right.push(f64::from(frame[1]));
     }
@@ -186,7 +186,7 @@ mod tests {
         let mut out = vec![0.0f64; out_frames * 2];
         for (voice, ir) in voices.iter().zip(irs) {
             for (i, &s) in voice.iter().enumerate() {
-                for (j, frame) in ir.chunks_exact(2).enumerate() {
+                for (j, frame) in ir.as_chunks::<2>().0.iter().enumerate() {
                     out[2 * (i + j)] += f64::from(s) * f64::from(frame[0]);
                     out[2 * (i + j) + 1] += f64::from(s) * f64::from(frame[1]);
                 }

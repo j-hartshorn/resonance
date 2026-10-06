@@ -50,7 +50,9 @@ fn capability_contains_minter_ip(
     }
 
     Ok(payload[2..2 + endpoint_count * 6]
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .any(|endpoint| {
             Ipv4Addr::new(endpoint[0], endpoint[1], endpoint[2], endpoint[3]) == minter_ip
         }))

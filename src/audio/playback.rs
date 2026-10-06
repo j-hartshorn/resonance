@@ -2632,7 +2632,7 @@ mod tests {
         core.handle.request_mode(RenderMode::Dry);
         let mut out = vec![9.0f32; prebuffer * 2];
         core.renderer.render(&mut out);
-        for (i, pair) in out.chunks_exact(2).enumerate() {
+        for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[0], pair[1], "channels equal at frame {i}");
             assert_eq!(pair[0], dry[i], "the dry lane duplicates to both channels");
         }

@@ -47,7 +47,7 @@ fn deinterleave(ir: &[f32]) -> (Box<[f32]>, Box<[f32]>) {
     let frames = ir.len() / 2;
     let mut left = Vec::with_capacity(frames);
     let mut right = Vec::with_capacity(frames);
-    for frame in ir.chunks_exact(2) {
+    for frame in ir.as_chunks::<2>().0 {
         left.push(frame[0]);
         right.push(frame[1]);
     }

@@ -80,7 +80,7 @@ impl Capability {
         }
 
         let mut endpoints = Vec::with_capacity(endpoint_count);
-        for encoded in payload[2..2 + 6 * endpoint_count].chunks_exact(6) {
+        for encoded in payload[2..2 + 6 * endpoint_count].as_chunks::<6>().0 {
             let address = Ipv4Addr::new(encoded[0], encoded[1], encoded[2], encoded[3]);
             let port = u16::from_be_bytes([encoded[4], encoded[5]]);
             endpoints.push(SocketAddrV4::new(address, port));
@@ -1012,7 +1012,9 @@ mod tests {
     fn hex(value: &str) -> Vec<u8> {
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let pair = std::str::from_utf8(pair).unwrap();
                 u8::from_str_radix(pair, 16).unwrap()

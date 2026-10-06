@@ -556,16 +556,14 @@ impl Engine {
             && self.control_channel.is_some()
             && self.local_initial_written
             && self.peer_initial_received
-            && self.authenticated_peer_address.is_some()
+            && let Some(peer_address) = self.authenticated_peer_address
         {
             self.ready = true;
             self.events.push(EngineEvent::SecureReady {
                 local_seat: self.role.local_seat(),
                 peer_seat: self.role.expected_peer_seat(),
                 peer_muted: self.peer_muted,
-                peer_address: self
-                    .authenticated_peer_address
-                    .expect("authenticated source checked above"),
+                peer_address,
             });
         }
     }

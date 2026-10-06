@@ -437,7 +437,9 @@ impl TestCapability {
         let endpoint_count = usize::from(payload[1]);
         assert_eq!(payload.len(), 2 + endpoint_count * 6 + 32);
         let endpoints = payload[2..2 + endpoint_count * 6]
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|bytes| {
                 SocketAddrV4::new(
                     [bytes[0], bytes[1], bytes[2], bytes[3]].into(),
