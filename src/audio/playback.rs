@@ -212,6 +212,7 @@ pub(crate) struct LivePlayback {
     pub(crate) playback: Playback,
     pub(crate) playout: PlayoutProducer,
     pub(crate) reset: ResetControl,
+    pub(crate) underruns: Arc<AtomicU64>,
 }
 
 /// The hardware-free live render core: the callback plus the seams that feed and observe it.
@@ -248,7 +249,7 @@ impl Playback {
             renderer,
             playout,
             reset,
-            ..
+            underruns,
         } = prepare_live(
             device_rate,
             device_channels,
@@ -265,6 +266,7 @@ impl Playback {
             playback: Playback { stream, handle },
             playout,
             reset,
+            underruns,
         })
     }
 }

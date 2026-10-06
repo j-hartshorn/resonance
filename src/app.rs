@@ -1,9 +1,10 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
+use std::mem::discriminant;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::ExecutableCommand;
@@ -24,7 +25,10 @@ use crate::clipboard::{Clipboard, CopyFailure, CopyState};
 use crate::dsp::amplitude::AmplitudeMeter;
 use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
-use crate::net::direct::{DirectSession, DirectStatus, MintError, SessionJoinError, WorkerError};
+use crate::headless::events::EventWriter;
+use crate::net::direct::{
+    DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError, WorkerError,
+};
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
 use crate::ui;
@@ -32,6 +36,7 @@ use crate::ui;
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const DRAIN_BUF: usize = 1024;
 const JOIN_INPUT_MAX_BYTES: usize = 512;
+const SESSION_LOG_FAILED: &str = "Could not write the session log. Logging stopped.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum View {
@@ -172,6 +177,7 @@ trait DirectPort {
     fn status(&mut self) -> DirectStatus;
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
+    fn counters(&self) -> DirectCounters;
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
 }
 
@@ -200,6 +206,10 @@ impl DirectPort for DirectSession {
         DirectSession::set_muted(self, muted)
     }
 
+    fn counters(&self) -> DirectCounters {
+        DirectSession::counters(self)
+    }
+
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
         (*self).shutdown()
     }
@@ -209,6 +219,105 @@ struct Direct {
     port: Box<dyn DirectPort>,
     status: DirectStatus,
     message: Option<&'static str>,
+    log_failed: bool,
+}
+
+struct SessionLog {
+    events: EventWriter<Box<dyn Write>>,
+    start: Instant,
+    status: Option<DirectStatus>,
+    link: Option<String>,
+    stats_emitted: u64,
+}
+
+impl SessionLog {
+    fn new(start: Instant, events: EventWriter<Box<dyn Write>>) -> Self {
+        Self {
+            events,
+            start,
+            status: None,
+            link: None,
+            stats_emitted: 0,
+        }
+    }
+
+    fn link_minted(&mut self, now: Instant, link: &str) -> io::Result<()> {
+        if self.link.as_deref() == Some(link) {
+            return Ok(());
+        }
+        self.link = Some(link.to_owned());
+        self.events.link_minted(now)?;
+        self.events.flush()
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        status: DirectStatus,
+        counters: DirectCounters,
+    ) -> io::Result<()> {
+        let previous = self.status.replace(status);
+        let mut flush = false;
+        if previous.is_none_or(|previous| discriminant(&previous) != discriminant(&status)) {
+            self.events.status(now, status)?;
+            if let DirectStatus::SecurelyConnected {
+                local_seat,
+                peer_muted,
+                ..
+            } = status
+            {
+                self.events.seat_assigned(now, local_seat.as_u8())?;
+                self.events.peer_connected(now)?;
+                if peer_muted {
+                    self.events.peer_muted(now, true)?;
+                }
+            }
+            if matches!(previous, Some(DirectStatus::SecurelyConnected { .. })) {
+                self.events.peer_lost(now)?;
+            }
+            flush = true;
+        } else if let (
+            Some(DirectStatus::SecurelyConnected {
+                peer_muted: was_muted,
+                ..
+            }),
+            DirectStatus::SecurelyConnected { peer_muted, .. },
+        ) = (previous, status)
+            && was_muted != peer_muted
+        {
+            self.events.peer_muted(now, peer_muted)?;
+        }
+        let elapsed_secs = now.saturating_duration_since(self.start).as_secs();
+        if elapsed_secs > self.stats_emitted {
+            self.stats_emitted = elapsed_secs;
+            self.events.stats(
+                now,
+                counters.underruns,
+                counters.outbound_overflows,
+                counters.playout_overflows,
+                0,
+                0,
+            )?;
+            flush = true;
+        }
+        if flush {
+            self.events.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn record(
+    session_log: &mut Option<SessionLog>,
+    direct: &mut Direct,
+    write: impl FnOnce(&mut SessionLog) -> io::Result<()>,
+) {
+    if let Some(log) = session_log.as_mut()
+        && write(log).is_err()
+    {
+        *session_log = None;
+        direct.log_failed = true;
+    }
 }
 
 struct App {
@@ -229,6 +338,7 @@ struct App {
     output: Option<Output>,
     aec: Option<Aec>,
     direct: Option<Direct>,
+    session_log: Option<SessionLog>,
     link_modal: Option<LinkModal>,
 }
 
@@ -258,6 +368,7 @@ impl App {
             output: None,
             aec: None,
             direct: None,
+            session_log: None,
             link_modal: None,
         }
     }
@@ -281,7 +392,19 @@ impl App {
             port,
             status,
             message: None,
+            log_failed: false,
         });
+    }
+
+    fn attach_session_log(&mut self, start: Instant, log: io::Result<EventWriter<Box<dyn Write>>>) {
+        match log {
+            Ok(events) => self.session_log = Some(SessionLog::new(start, events)),
+            Err(_) => {
+                if let Some(direct) = &mut self.direct {
+                    direct.log_failed = true;
+                }
+            }
+        }
     }
 
     fn adapter(mode: VisualMode, sample_rate: u32) -> Box<dyn Visualiser> {
@@ -312,57 +435,58 @@ impl App {
     }
 
     fn direct_view(&self) -> Option<ui::DirectView> {
-        self.direct.as_ref().map(|direct| match direct.status {
-            DirectStatus::Idle { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::Idle, direct.message, desired_muted)
-            }
-            DirectStatus::Listening { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::Listening, direct.message, desired_muted)
-            }
-            DirectStatus::Connecting { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::Connecting, direct.message, desired_muted)
-            }
-            DirectStatus::SecurelyConnected {
-                desired_muted,
-                peer_muted,
-                local_seat,
-                peer_seat,
-                peer_address,
-            } => {
-                let own_seat = local_seat.as_u8();
-                let peer_seat = peer_seat.as_u8();
-                ui::DirectView {
-                    state: ui::DirectState::SecurelyConnected,
-                    message: direct.message,
-                    peer_muted,
-                    self_muted: desired_muted,
-                    own_seat: Some(own_seat),
-                    peer_seat: Some(peer_seat),
-                    peer_address: Some(peer_address),
-                    direction: heard_direction(Some(own_seat), Some(peer_seat)),
+        self.direct.as_ref().map(|direct| {
+            let message = direct
+                .message
+                .or(direct.log_failed.then_some(SESSION_LOG_FAILED));
+            match direct.status {
+                DirectStatus::Idle { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Idle, message, desired_muted)
                 }
-            }
-            DirectStatus::Relistening { desired_muted } => disconnected_direct_view(
-                ui::DirectState::Relistening,
-                direct.message,
-                desired_muted,
-            ),
-            DirectStatus::Redialling { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::Redialling, direct.message, desired_muted)
-            }
-            DirectStatus::Unreachable { desired_muted } => disconnected_direct_view(
-                ui::DirectState::Unreachable,
-                direct.message,
-                desired_muted,
-            ),
-            DirectStatus::Rejected { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::Rejected, direct.message, desired_muted)
-            }
-            DirectStatus::TimedOut { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::TimedOut, direct.message, desired_muted)
-            }
-            DirectStatus::RoomFull { desired_muted } => {
-                disconnected_direct_view(ui::DirectState::RoomFull, direct.message, desired_muted)
+                DirectStatus::Listening { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Listening, message, desired_muted)
+                }
+                DirectStatus::Connecting { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Connecting, message, desired_muted)
+                }
+                DirectStatus::SecurelyConnected {
+                    desired_muted,
+                    peer_muted,
+                    local_seat,
+                    peer_seat,
+                    peer_address,
+                } => {
+                    let own_seat = local_seat.as_u8();
+                    let peer_seat = peer_seat.as_u8();
+                    ui::DirectView {
+                        state: ui::DirectState::SecurelyConnected,
+                        message,
+                        peer_muted,
+                        self_muted: desired_muted,
+                        own_seat: Some(own_seat),
+                        peer_seat: Some(peer_seat),
+                        peer_address: Some(peer_address),
+                        direction: heard_direction(Some(own_seat), Some(peer_seat)),
+                    }
+                }
+                DirectStatus::Relistening { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Relistening, message, desired_muted)
+                }
+                DirectStatus::Redialling { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Redialling, message, desired_muted)
+                }
+                DirectStatus::Unreachable { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Unreachable, message, desired_muted)
+                }
+                DirectStatus::Rejected { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::Rejected, message, desired_muted)
+                }
+                DirectStatus::TimedOut { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::TimedOut, message, desired_muted)
+                }
+                DirectStatus::RoomFull { desired_muted } => {
+                    disconnected_direct_view(ui::DirectState::RoomFull, message, desired_muted)
+                }
             }
         })
     }
@@ -476,6 +600,9 @@ impl App {
                     Ok(link) => {
                         direct.status = direct.port.status();
                         direct.message = None;
+                        record(&mut self.session_log, direct, |log| {
+                            log.link_minted(Instant::now(), &link)
+                        });
                         self.link_modal = Some(LinkModal::ReadOnly(link.clone()));
                         result.action = Some(AppAction::Copy(link));
                     }
@@ -633,7 +760,7 @@ impl App {
     fn frame(&mut self, bucket_width: usize) {
         self.frozen = self.frozen || self.error.get().is_some();
         self.latch_output();
-        self.refresh_direct();
+        self.refresh_direct(Instant::now());
         self.drain_reference();
         if self.frozen {
             self.input_latency = None;
@@ -644,13 +771,17 @@ impl App {
         self.drain_output_visual(bucket_width);
     }
 
-    fn refresh_direct(&mut self) {
+    fn refresh_direct(&mut self, now: Instant) {
         if let Some(direct) = &mut self.direct {
             let status = direct.port.status();
             if status != direct.status {
                 direct.message = None;
             }
             direct.status = status;
+            let counters = direct.port.counters();
+            record(&mut self.session_log, direct, |log| {
+                log.observe(now, status, counters)
+            });
         }
     }
 
@@ -863,6 +994,9 @@ async fn finish(
     clipboard: &mut impl ClipboardPort,
 ) -> Result<()> {
     let clipboard_cleanup = clipboard.cancel().await;
+    if let Some(log) = app.session_log.as_mut() {
+        let _ = log.events.flush();
+    }
     let shutdown = app
         .direct
         .take()
@@ -885,6 +1019,8 @@ pub async fn run(
     capture: Capture,
     playback: Playback,
     direct: DirectSession,
+    start: Instant,
+    session_log: io::Result<EventWriter<Box<dyn Write>>>,
 ) -> Result<()> {
     let Capture {
         stream: _stream,
@@ -901,6 +1037,7 @@ pub async fn run(
     let mut app = App::new(consumer, meta, sample_rate, error);
     app.attach_playback(playback_handle);
     app.attach_direct(Box::new(direct));
+    app.attach_session_log(start, session_log);
     let mut clipboard = Clipboard::new();
     let _bracketed_paste = match BracketedPasteGuard::new(io::stdout()) {
         Ok(guard) => guard,
@@ -974,9 +1111,10 @@ mod tests {
     use crate::clipboard::{CopyFailure, CopyState};
     use crate::dsp::spectrum::{SpectrumAnalyser, effective_buckets};
     use crate::dsp::{VisualMode, Visualiser};
+    use crate::headless::events::EventWriter;
     use crate::net::direct::{
-        DirectError, DirectSeat, DirectStatus, JoinError, MintError, SessionJoinError, WorkerError,
-        WorkerErrorCategory,
+        DirectCounters, DirectError, DirectSeat, DirectStatus, JoinError, MintError,
+        SessionJoinError, WorkerError, WorkerErrorCategory,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
@@ -2703,6 +2841,7 @@ mod tests {
         push_error: Option<WorkerError>,
         mute_error: Option<WorkerError>,
         shutdown_error: Option<WorkerError>,
+        counters: DirectCounters,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -2751,6 +2890,10 @@ mod tests {
 
         fn fail_shutdown(&self, error: WorkerError) {
             self.0.lock().unwrap().shutdown_error = Some(error);
+        }
+
+        fn set_counters(&self, counters: DirectCounters) {
+            self.0.lock().unwrap().counters = counters;
         }
     }
 
@@ -2874,6 +3017,10 @@ mod tests {
             Ok(())
         }
 
+        fn counters(&self) -> DirectCounters {
+            self.0.lock().unwrap().counters
+        }
+
         fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
             let state = self.0.lock().unwrap();
             state.order.lock().unwrap().push("direct shutdown");
@@ -2899,6 +3046,7 @@ mod tests {
             push_error: None,
             mute_error: None,
             shutdown_error: None,
+            counters: DirectCounters::default(),
             order,
         }));
         (
@@ -3743,7 +3891,7 @@ mod tests {
         fake.set_status(DirectStatus::Listening {
             desired_muted: false,
         });
-        app.refresh_direct();
+        app.refresh_direct(Instant::now());
         let repeated = app.on_key(press(KeyCode::Char('l')));
         assert_eq!(repeated.action, Some(AppAction::Copy(old_link.to_owned())));
         assert_eq!(fake.activations(), 1);
@@ -3860,11 +4008,11 @@ mod tests {
             peer_seat: DirectSeat::One,
             peer_address: PEER_ADDRESS,
         });
-        app.refresh_direct();
+        app.refresh_direct(Instant::now());
         fake.set_status(DirectStatus::Relistening {
             desired_muted: false,
         });
-        app.refresh_direct();
+        app.refresh_direct(Instant::now());
 
         let repeated = app.on_key(press(KeyCode::Char('l'))).action.unwrap();
         assert_eq!(repeated, AppAction::Copy(link.to_owned()));
@@ -3913,6 +4061,224 @@ mod tests {
                 "direct shutdown",
             ]
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLog(Arc<Mutex<(Vec<u8>, usize)>>);
+
+    impl SharedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().0.clone()).unwrap()
+        }
+
+        fn flushes(&self) -> usize {
+            self.0.lock().unwrap().1
+        }
+    }
+
+    impl Write for SharedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().1 += 1;
+            Ok(())
+        }
+    }
+
+    struct FailingLog;
+
+    impl Write for FailingLog {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected session log failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("injected session log failure"))
+        }
+    }
+
+    fn attach_shared_log(app: &mut App, start: Instant) -> SharedLog {
+        let log = SharedLog::default();
+        app.attach_session_log(start, Ok(EventWriter::new(start, Box::new(log.clone()))));
+        log
+    }
+
+    fn secure(peer_muted: bool) -> DirectStatus {
+        DirectStatus::SecurelyConnected {
+            desired_muted: false,
+            peer_muted,
+            local_seat: DirectSeat::One,
+            peer_seat: DirectSeat::Zero,
+            peer_address: PEER_ADDRESS,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_log_records_status_transitions_lifecycle_stats_and_final_flush() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        let log = attach_shared_log(&mut app, start);
+
+        app.refresh_direct(at(10));
+        fake.set_status(DirectStatus::Connecting {
+            desired_muted: false,
+        });
+        app.refresh_direct(at(20));
+        fake.set_status(DirectStatus::Connecting {
+            desired_muted: true,
+        });
+        app.refresh_direct(at(30));
+        fake.set_status(secure(false));
+        app.refresh_direct(at(40));
+        fake.set_status(secure(true));
+        app.refresh_direct(at(50));
+        fake.set_counters(DirectCounters {
+            underruns: 1,
+            outbound_overflows: 2,
+            playout_overflows: 3,
+        });
+        app.refresh_direct(at(1000));
+        app.refresh_direct(at(1500));
+        fake.set_status(DirectStatus::Relistening {
+            desired_muted: false,
+        });
+        app.refresh_direct(at(1600));
+
+        assert_eq!(
+            log.text(),
+            "{\"event\":\"status\",\"t\":10,\"status\":\"idle\"}\n\
+             {\"event\":\"status\",\"t\":20,\"status\":\"connecting\"}\n\
+             {\"event\":\"status\",\"t\":40,\"status\":\"securely_connected\"}\n\
+             {\"event\":\"seat_assigned\",\"t\":40,\"seat\":1}\n\
+             {\"event\":\"peer_connected\",\"t\":40}\n\
+             {\"event\":\"peer_muted\",\"t\":50,\"muted\":true}\n\
+             {\"event\":\"stats\",\"t\":1000,\"underruns\":1,\"outbound_overflows\":2,\
+             \"playout_overflows\":3,\"malformed\":0,\"stale\":0}\n\
+             {\"event\":\"status\",\"t\":1600,\"status\":\"relistening\"}\n\
+             {\"event\":\"peer_lost\",\"t\":1600}\n"
+        );
+        assert_eq!(log.flushes(), 5);
+
+        let mut clipboard = FakeClipboard {
+            active: false,
+            cancel_result: Ok(()),
+            order: Arc::new(Mutex::new(Vec::new())),
+        };
+        super::finish(Ok(()), &mut app, &mut clipboard)
+            .await
+            .unwrap();
+        assert_eq!(log.flushes(), 6);
+    }
+
+    #[test]
+    fn session_log_records_each_newly_minted_link_once() {
+        let start = Instant::now();
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/full-private-test-link".to_owned())),
+        );
+        let log = attach_shared_log(&mut app, start);
+        app.refresh_direct(start);
+
+        app.on_key(press(KeyCode::Char('l')));
+        app.on_key(press(KeyCode::Char('l')));
+        app.refresh_direct(start);
+
+        let text = log.text();
+        let names: Vec<&str> = text
+            .lines()
+            .map(|line| line.split('"').nth(3).unwrap())
+            .collect();
+        assert_eq!(names, ["status", "link_minted", "status"]);
+        assert!(log.text().ends_with("\"status\":\"listening\"}\n"));
+        assert!(!log.text().contains("resonance://"));
+    }
+
+    #[test]
+    fn session_log_write_failure_shows_one_message_and_the_app_keeps_running() {
+        let start = Instant::now();
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        app.attach_session_log(start, Ok(EventWriter::new(start, Box::new(FailingLog))));
+
+        app.frame(WIDTH);
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some(super::SESSION_LOG_FAILED)
+        );
+        assert!(app.session_log.is_none());
+
+        fake.set_status(DirectStatus::Listening {
+            desired_muted: false,
+        });
+        app.frame(WIDTH);
+        app.frame(WIDTH);
+        let view = app.direct_view().unwrap();
+        assert_eq!(view.state, ui::DirectState::Listening);
+        assert_eq!(view.message, Some(super::SESSION_LOG_FAILED));
+    }
+
+    #[test]
+    fn session_log_writes_one_stats_line_after_a_multi_second_gap() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+        let log = attach_shared_log(&mut app, start);
+
+        app.refresh_direct(at(3500));
+        app.refresh_direct(at(3600));
+        app.refresh_direct(at(3700));
+        app.refresh_direct(at(4100));
+
+        let text = log.text();
+        let stats: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("{\"event\":\"stats\""))
+            .map(|line| line.split(',').nth(1).unwrap())
+            .collect();
+        assert_eq!(stats, ["\"t\":3500", "\"t\":4100"]);
+    }
+
+    #[test]
+    fn session_log_creation_failure_is_shown_in_the_tui() {
+        let (mut app, _fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            None,
+        );
+
+        app.attach_session_log(
+            Instant::now(),
+            Err(io::Error::other("injected creation failure")),
+        );
+        app.frame(WIDTH);
+
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some(super::SESSION_LOG_FAILED)
+        );
+        assert!(app.session_log.is_none());
     }
 
     #[derive(Clone)]

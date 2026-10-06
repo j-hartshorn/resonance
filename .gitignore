@@ -2,3 +2,4 @@
 .firecrawl/*
 /target
 tmp/
+resonance-*.jsonl

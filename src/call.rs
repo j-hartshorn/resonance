@@ -41,6 +41,8 @@ impl CallError {
     }
 }
 
+type LiveMedia = (PlayoutProducer, ResetControl, Arc<AtomicU64>);
+
 struct LiveStart<P, M> {
     playback: P,
     output_rate: u32,
@@ -83,12 +85,12 @@ pub(crate) fn start() -> Result<Call, CallError> {
                         playback,
                         playout,
                         reset,
-                        ..
+                        underruns,
                     } = live;
                     LiveStart {
                         output_rate: playback.handle.output_rate(),
                         playback,
-                        media: (playout, reset),
+                        media: (playout, reset, underruns),
                     }
                 })
                 .map_err(CallError::Playback)
@@ -103,18 +105,21 @@ pub(crate) fn start() -> Result<Call, CallError> {
             u32,
             Brirs,
             Vec<std::net::Ipv4Addr>,
-            (PlayoutProducer, ResetControl),
+            LiveMedia,
         )| {
-            let (playout, reset) = media;
-            DirectSession::new(SessionInput {
-                local_addresses,
-                capture_rate,
-                output_rate,
-                brirs,
-                playout,
-                reset,
-                playout_overflows: Arc::new(AtomicU64::new(0)),
-            })
+            let (playout, reset, underruns) = media;
+            DirectSession::new(
+                SessionInput {
+                    local_addresses,
+                    capture_rate,
+                    output_rate,
+                    brirs,
+                    playout,
+                    reset,
+                    playout_overflows: Arc::new(AtomicU64::new(0)),
+                },
+                underruns,
+            )
             .map_err(CallError::DirectSession)
         },
     )?;

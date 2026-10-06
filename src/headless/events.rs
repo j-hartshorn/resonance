@@ -1,5 +1,105 @@
-use std::io;
-use std::time::Instant;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, BufWriter};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::net::direct::DirectStatus;
+
+pub(crate) const GIT_COMMIT: Option<&str> = option_env!("RESONANCE_GIT_COMMIT");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionMode {
+    Tui,
+    Headless,
+}
+
+impl SessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tui => "tui",
+            Self::Headless => "headless",
+        }
+    }
+}
+
+pub(crate) fn create_log(path: &Path) -> io::Result<BufWriter<File>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    Ok(BufWriter::new(file))
+}
+
+pub(crate) fn create_default_log(dir: &Path) -> io::Result<BufWriter<File>> {
+    let name = format!(
+        "resonance-{}-{}.jsonl",
+        unix_duration(SystemTime::now()).as_secs(),
+        std::process::id()
+    );
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(name))
+        .map(BufWriter::new)
+}
+
+pub(crate) fn open_best_effort<F: FnMut(&io::Error)>(
+    dir: &Path,
+    mut warn: F,
+) -> BestEffort<BufWriter<File>, F> {
+    match create_default_log(dir) {
+        Ok(out) => BestEffort::new(out, warn),
+        Err(error) => {
+            warn(&error);
+            BestEffort { out: None, warn }
+        }
+    }
+}
+
+fn unix_duration(wall_clock: SystemTime) -> Duration {
+    wall_clock.duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+pub(crate) struct BestEffort<W, F> {
+    out: Option<W>,
+    warn: F,
+}
+
+impl<W: io::Write, F: FnMut(&io::Error)> BestEffort<W, F> {
+    pub(crate) fn new(out: W, warn: F) -> Self {
+        Self {
+            out: Some(out),
+            warn,
+        }
+    }
+}
+
+impl<W: io::Write, F: FnMut(&io::Error)> io::Write for BestEffort<W, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(out) = self.out.as_mut()
+            && let Err(error) = out.write_all(bytes)
+        {
+            self.out = None;
+            (self.warn)(&error);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(out) = self.out.as_mut()
+            && let Err(error) = out.flush()
+        {
+            self.out = None;
+            (self.warn)(&error);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct EventWriter<W: io::Write> {
     start: Instant,
@@ -9,6 +109,36 @@ pub(crate) struct EventWriter<W: io::Write> {
 impl<W: io::Write> EventWriter<W> {
     pub(crate) fn new(start: Instant, out: W) -> Self {
         Self { start, out }
+    }
+
+    pub(crate) fn session_start(
+        &mut self,
+        now: Instant,
+        wall_clock: SystemTime,
+        mode: SessionMode,
+        commit: Option<&str>,
+    ) -> io::Result<()> {
+        let commit = commit
+            .map(|commit| format!(",\"commit\":\"{commit}\""))
+            .unwrap_or_default();
+        writeln!(
+            self.out,
+            "{{\"event\":\"session_start\",\"t\":{},\"unix_ms\":{},\"version\":\"{}\"{commit},\"os\":\"{}\",\"mode\":\"{}\"}}",
+            self.millis(now),
+            unix_duration(wall_clock).as_millis(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            mode.as_str()
+        )
+    }
+
+    pub(crate) fn status(&mut self, now: Instant, status: DirectStatus) -> io::Result<()> {
+        writeln!(
+            self.out,
+            "{{\"event\":\"status\",\"t\":{},\"status\":\"{}\"}}",
+            self.millis(now),
+            status_name(status)
+        )
     }
 
     pub(crate) fn link_minted(&mut self, now: Instant) -> io::Result<()> {
@@ -81,10 +211,43 @@ impl<W: io::Write> EventWriter<W> {
     }
 }
 
+fn status_name(status: DirectStatus) -> &'static str {
+    match status {
+        DirectStatus::Idle { .. } => "idle",
+        DirectStatus::Listening { .. } => "listening",
+        DirectStatus::Connecting { .. } => "connecting",
+        DirectStatus::SecurelyConnected { .. } => "securely_connected",
+        DirectStatus::Relistening { .. } => "relistening",
+        DirectStatus::Redialling { .. } => "redialling",
+        DirectStatus::Unreachable { .. } => "unreachable",
+        DirectStatus::Rejected { .. } => "rejected",
+        DirectStatus::TimedOut { .. } => "timed_out",
+        DirectStatus::RoomFull { .. } => "room_full",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::cell::Cell;
+    use std::fs;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use crate::net::direct::DirectSeat;
+
+    const SECURE: DirectStatus = DirectStatus::SecurelyConnected {
+        desired_muted: false,
+        peer_muted: true,
+        local_seat: DirectSeat::One,
+        peer_seat: DirectSeat::Zero,
+        peer_address: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7000)),
+    };
 
     #[derive(Default)]
     struct RecordingWriter {
@@ -234,6 +397,95 @@ mod tests {
     }
 
     #[test]
+    fn session_start_line_is_byte_exact_with_and_without_commit() {
+        let start = Instant::now();
+        let wall_clock = UNIX_EPOCH + Duration::from_millis(1_759_000_000_123);
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            writer
+                .session_start(
+                    start + Duration::from_millis(3),
+                    wall_clock,
+                    SessionMode::Tui,
+                    Some("8492241"),
+                )
+                .unwrap();
+            writer
+                .session_start(start, wall_clock, SessionMode::Headless, None)
+                .unwrap();
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        let os = std::env::consts::OS;
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            format!(
+                "{{\"event\":\"session_start\",\"t\":3,\"unix_ms\":1759000000123,\"version\":\"{version}\",\"commit\":\"8492241\",\"os\":\"{os}\",\"mode\":\"tui\"}}\n\
+                 {{\"event\":\"session_start\",\"t\":0,\"unix_ms\":1759000000123,\"version\":\"{version}\",\"os\":\"{os}\",\"mode\":\"headless\"}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn status_lines_are_byte_exact_snake_case_variant_names() {
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            for status in [
+                DirectStatus::Idle {
+                    desired_muted: true,
+                },
+                DirectStatus::Listening {
+                    desired_muted: false,
+                },
+                DirectStatus::Connecting {
+                    desired_muted: false,
+                },
+                SECURE,
+                DirectStatus::Relistening {
+                    desired_muted: false,
+                },
+                DirectStatus::Redialling {
+                    desired_muted: false,
+                },
+                DirectStatus::Unreachable {
+                    desired_muted: false,
+                },
+                DirectStatus::Rejected {
+                    desired_muted: false,
+                },
+                DirectStatus::TimedOut {
+                    desired_muted: false,
+                },
+                DirectStatus::RoomFull {
+                    desired_muted: false,
+                },
+            ] {
+                writer
+                    .status(start + Duration::from_millis(5), status)
+                    .unwrap();
+            }
+        }
+        let expected: String = [
+            "idle",
+            "listening",
+            "connecting",
+            "securely_connected",
+            "relistening",
+            "redialling",
+            "unreachable",
+            "rejected",
+            "timed_out",
+            "room_full",
+        ]
+        .iter()
+        .map(|name| format!("{{\"event\":\"status\",\"t\":5,\"status\":\"{name}\"}}\n"))
+        .collect();
+        assert_eq!(String::from_utf8(buf).unwrap(), expected);
+    }
+
+    #[test]
     fn timestamp_is_elapsed_millis_from_injected_instant() {
         let start = Instant::now();
         let mut buf = Vec::new();
@@ -252,6 +504,13 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
+            writer
+                .session_start(start, SystemTime::now(), SessionMode::Tui, Some("8492241"))
+                .unwrap();
+            writer
+                .session_start(start, SystemTime::now(), SessionMode::Headless, GIT_COMMIT)
+                .unwrap();
+            writer.status(start, SECURE).unwrap();
             writer.link_minted(start).unwrap();
             writer.seat_assigned(start, 1).unwrap();
             writer.peer_connected(start).unwrap();
@@ -260,7 +519,7 @@ mod tests {
             writer.stats(start, 1, 2, 3, 4, 5).unwrap();
         }
         let lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 9);
         for line in lines {
             assert_json_line(line);
         }
@@ -284,5 +543,212 @@ mod tests {
             writer.flush().unwrap();
         }
         assert_eq!(rec.flushes, 2);
+    }
+
+    #[test]
+    fn default_log_is_named_by_unix_seconds_and_pid_and_owner_only() {
+        let dir = TempDir::new("default");
+        let before = unix_seconds();
+        let mut out = create_default_log(dir.path()).unwrap();
+        let after = unix_seconds();
+        out.write_all(b"line\n").unwrap();
+        out.flush().unwrap();
+
+        let entries: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let name = entries[0].file_name().unwrap().to_str().unwrap();
+        let (seconds, pid) = name
+            .strip_prefix("resonance-")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .and_then(|rest| rest.split_once('-'))
+            .unwrap_or_else(|| panic!("unexpected log name {name}"));
+        assert!((before..=after).contains(&seconds.parse().unwrap()));
+        assert_eq!(pid, std::process::id().to_string());
+        assert_eq!(mode(&entries[0]), 0o600);
+        assert_eq!(fs::read(&entries[0]).unwrap(), b"line\n");
+    }
+
+    #[test]
+    fn explicit_log_is_created_owner_only_and_truncates_at_its_path() {
+        let dir = TempDir::new("explicit");
+        let fresh = dir.path().join("fresh.jsonl");
+        create_log(&fresh).unwrap().flush().unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+
+        let existing = dir.path().join("existing.jsonl");
+        fs::write(&existing, b"stale contents\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut out = create_log(&existing).unwrap();
+        out.write_all(b"new\n").unwrap();
+        out.flush().unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"new\n");
+        assert_eq!(mode(&existing), 0o600);
+
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["existing.jsonl", "fresh.jsonl"]);
+    }
+
+    #[test]
+    fn best_effort_log_warns_once_then_drops_writes_while_explicit_log_errors() {
+        let warnings = Rc::new(Cell::new(0));
+        let counted = warnings.clone();
+        let start = Instant::now();
+        let mut writer = EventWriter::new(
+            start,
+            BestEffort::new(FailAfter::new(1), move |_: &io::Error| {
+                counted.set(counted.get() + 1)
+            }),
+        );
+
+        writer.peer_connected(start).unwrap();
+        writer.peer_lost(start).unwrap();
+        writer.flush().unwrap();
+        writer.stats(start, 1, 2, 3, 4, 5).unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(warnings.get(), 1);
+        let inner = writer.into_inner();
+        assert!(inner.out.is_none());
+
+        let mut explicit = EventWriter::new(start, FailAfter::new(0));
+        assert!(explicit.peer_connected(start).is_err());
+        let mut explicit = EventWriter::new(start, FailingFlush);
+        explicit.peer_connected(start).unwrap();
+        assert!(explicit.flush().is_err());
+    }
+
+    #[test]
+    fn best_effort_flush_failure_warns_once_and_disables() {
+        let warnings = Rc::new(Cell::new(0));
+        let counted = warnings.clone();
+        let mut log = BestEffort::new(FailingFlush, move |_: &io::Error| {
+            counted.set(counted.get() + 1)
+        });
+
+        log.write_all(b"line\n").unwrap();
+        log.flush().unwrap();
+        log.write_all(b"line\n").unwrap();
+        log.flush().unwrap();
+
+        assert_eq!(warnings.get(), 1);
+        assert!(log.out.is_none());
+    }
+
+    #[test]
+    fn default_log_creation_failure_warns_once_and_continues_without_a_file() {
+        let dir = TempDir::new("missing");
+        let missing = dir.path().join("missing");
+        let warnings = Rc::new(Cell::new(0));
+        let counted = warnings.clone();
+
+        let mut writer = EventWriter::new(
+            Instant::now(),
+            open_best_effort(&missing, move |_: &io::Error| {
+                counted.set(counted.get() + 1)
+            }),
+        );
+        writer.peer_connected(Instant::now()).unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(warnings.get(), 1);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn default_log_open_writes_through_to_the_created_file() {
+        let dir = TempDir::new("open");
+        let mut log = open_best_effort(dir.path(), |error: &io::Error| {
+            panic!("unexpected warning: {error}")
+        });
+        log.write_all(b"line\n").unwrap();
+        log.flush().unwrap();
+
+        let entries: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(fs::read(&entries[0]).unwrap(), b"line\n");
+    }
+
+    struct FailAfter {
+        remaining: usize,
+    }
+
+    impl FailAfter {
+        fn new(successful_writes: usize) -> Self {
+            Self {
+                remaining: successful_writes,
+            }
+        }
+    }
+
+    impl io::Write for FailAfter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::other("injected write failure"));
+            }
+            self.remaining -= 1;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingFlush;
+
+    impl io::Write for FailingFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("injected flush failure"))
+        }
+    }
+
+    fn unix_seconds() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "resonance-events-{}-{name}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }

@@ -1,5 +1,7 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::capability::Capability;
@@ -111,6 +113,13 @@ pub(crate) enum DirectStatus {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectCounters {
+    pub(crate) underruns: u64,
+    pub(crate) outbound_overflows: u64,
+    pub(crate) playout_overflows: u64,
+}
+
 impl DirectStatus {
     pub(crate) fn mint_enabled(self) -> bool {
         !matches!(self, Self::SecurelyConnected { .. })
@@ -145,6 +154,8 @@ trait WorkerPort {
     fn attempt_id(&self) -> u64;
     fn attempt_reached_secure(&self, attempt_id: u64) -> bool;
     fn worker_error(&self) -> Option<WorkerError>;
+    fn outbound_overflows(&self) -> u64;
+    fn playout_overflows(&self) -> u64;
     fn drain_events(&mut self);
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
 }
@@ -207,6 +218,14 @@ impl WorkerPort for RuntimeWorker {
 
     fn worker_error(&self) -> Option<WorkerError> {
         self.0.worker_error()
+    }
+
+    fn outbound_overflows(&self) -> u64 {
+        self.0.outbound_overflows()
+    }
+
+    fn playout_overflows(&self) -> u64 {
+        self.0.playout_overflows()
     }
 
     fn drain_events(&mut self) {
@@ -374,12 +393,16 @@ pub(crate) struct DirectSession {
     recovery: Box<dyn RecoveryContext>,
     role: ApplicationRole,
     cached_uri: Option<String>,
+    underruns: Arc<AtomicU64>,
 }
 
 impl DirectSession {
-    pub(crate) fn new(input: SessionInput) -> Result<Self, DirectError> {
+    pub(crate) fn new(input: SessionInput, underruns: Arc<AtomicU64>) -> Result<Self, DirectError> {
         let worker = start_idle(input)?;
-        Ok(Self::with_worker(Box::new(RuntimeWorker(worker))))
+        Ok(Self {
+            underruns,
+            ..Self::with_worker(Box::new(RuntimeWorker(worker)))
+        })
     }
 
     fn with_worker(worker: Box<dyn WorkerPort>) -> Self {
@@ -395,6 +418,7 @@ impl DirectSession {
             recovery,
             role: ApplicationRole::Idle,
             cached_uri: None,
+            underruns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -511,6 +535,15 @@ impl DirectSession {
             joiner.apply_activation(activation, true, self.recovery.as_mut());
         }
         project_status(&self.role, worker.status())
+    }
+
+    pub(crate) fn counters(&self) -> DirectCounters {
+        let worker = self.worker.as_ref().expect("session worker remains owned");
+        DirectCounters {
+            underruns: self.underruns.load(Ordering::Relaxed),
+            outbound_overflows: worker.outbound_overflows(),
+            playout_overflows: worker.playout_overflows(),
+        }
     }
 
     pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
@@ -690,6 +723,8 @@ mod tests {
         mute_error: Option<WorkerError>,
         shutdowns: usize,
         shutdown_result: Result<(), WorkerError>,
+        outbound_overflows: u64,
+        playout_overflows: u64,
     }
 
     impl Default for FakeState {
@@ -715,6 +750,8 @@ mod tests {
                 mute_error: None,
                 shutdowns: 0,
                 shutdown_result: Ok(()),
+                outbound_overflows: 0,
+                playout_overflows: 0,
             }
         }
     }
@@ -899,6 +936,14 @@ mod tests {
             self.0.lock().unwrap().worker_error
         }
 
+        fn outbound_overflows(&self) -> u64 {
+            self.0.lock().unwrap().outbound_overflows
+        }
+
+        fn playout_overflows(&self) -> u64 {
+            self.0.lock().unwrap().playout_overflows
+        }
+
         fn drain_events(&mut self) {
             self.0.lock().unwrap().drains += 1;
         }
@@ -977,6 +1022,28 @@ mod tests {
             FakeControl(state),
             FakeRecoveryControl(recovery),
         )
+    }
+
+    #[test]
+    fn counters_report_playback_underruns_and_worker_overflows() {
+        let (mut session, fake) = fake_session([]);
+        let underruns = Arc::new(AtomicU64::new(3));
+        session.underruns = underruns.clone();
+        {
+            let mut state = fake.0.lock().unwrap();
+            state.outbound_overflows = 5;
+            state.playout_overflows = 7;
+        }
+        underruns.fetch_add(1, Ordering::Relaxed);
+
+        assert_eq!(
+            session.counters(),
+            DirectCounters {
+                underruns: 4,
+                outbound_overflows: 5,
+                playout_overflows: 7,
+            }
+        );
     }
 
     #[test]
@@ -1640,7 +1707,7 @@ mod tests {
 
     #[test]
     fn real_loopback_minter_reuses_one_listener_across_connection_and_peer_loss() {
-        let mut session = DirectSession::new(session_input()).unwrap();
+        let mut session = DirectSession::new(session_input(), Arc::new(AtomicU64::new(0))).unwrap();
         assert_eq!(
             session.status(),
             DirectStatus::Idle {

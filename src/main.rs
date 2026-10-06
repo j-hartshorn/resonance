@@ -11,17 +11,19 @@ mod seat;
 mod tuning;
 mod ui;
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use audio::brir::Brirs;
 use audio::playback::{LiveCore, PlaybackError, live_core};
 use cli::{DirectMode, Launch};
-use headless::events::EventWriter;
+use headless::direct::HeadlessDirectError;
+use headless::events::{
+    EventWriter, GIT_COMMIT, SessionMode, create_default_log, create_log, open_best_effort,
+};
 use headless::sink::Sink;
 use headless::source::Source;
 use tuning::{PLAYOUT_RING_MS, fft_length, samples_at_rate};
@@ -71,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
             }
         },
     }
+    let session_log = open_tui_log(start);
     let call = match call::start() {
         Ok(call) => call,
         Err(error) => {
@@ -80,13 +83,42 @@ async fn main() -> anyhow::Result<()> {
     };
     let (capture, playback, direct) = call.into_parts();
     let terminal = ratatui::init();
-    let result = app::run(terminal, capture, playback, direct).await;
+    let result = app::run(terminal, capture, playback, direct, start, session_log).await;
     ratatui::restore();
     if let Err(err) = result {
         eprintln!("{err}");
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn open_tui_log(start: Instant) -> io::Result<EventWriter<Box<dyn io::Write>>> {
+    let out: Box<dyn io::Write> = Box::new(create_default_log(Path::new("."))?);
+    let mut events = EventWriter::new(start, out);
+    events.session_start(
+        Instant::now(),
+        SystemTime::now(),
+        SessionMode::Tui,
+        GIT_COMMIT,
+    )?;
+    events.flush()?;
+    Ok(events)
+}
+
+fn open_headless_log(events_path: Option<&Path>) -> Result<Box<dyn io::Write>, String> {
+    match events_path {
+        Some(path) => match create_log(path) {
+            Ok(out) => Ok(Box::new(out)),
+            Err(error) => Err(format!(
+                "Could not create the event log '{}': {error}.",
+                path.to_string_lossy()
+            )),
+        },
+        None => Ok(Box::new(open_best_effort(
+            Path::new("."),
+            |error: &io::Error| eprintln!("Session log disabled: {error}."),
+        ))),
+    }
 }
 
 async fn run_direct_headless(
@@ -96,6 +128,17 @@ async fn run_direct_headless(
     events_path: Option<&Path>,
     mode: &DirectMode,
 ) -> Result<(), String> {
+    let mut events = EventWriter::new(start, open_headless_log(events_path)?);
+    events
+        .session_start(
+            Instant::now(),
+            SystemTime::now(),
+            SessionMode::Headless,
+            GIT_COMMIT,
+        )
+        .and_then(|()| events.flush())
+        .map_err(|error| HeadlessDirectError::Events(error).message())?;
+    let events = Some(events);
     let source = Source::load(source_path).map_err(|error| error.message(source_path))?;
     let tap_capacity = tuning::MIN_RING_CAPACITY.max(fft_length(48_000));
     let LiveCore {
@@ -114,18 +157,6 @@ async fn run_direct_headless(
     let brirs = Brirs::prepare(48_000).map_err(|error| PlaybackError::Brir(error).message())?;
     let sink =
         Sink::new(renderer, start, Instant::now(), sink_path).map_err(|error| error.message())?;
-    let events: Option<EventWriter<BufWriter<File>>> = match events_path {
-        Some(path) => Some(EventWriter::new(
-            start,
-            BufWriter::new(File::create(path).map_err(|error| {
-                format!(
-                    "Could not create the event log '{}': {error}.",
-                    path.to_string_lossy()
-                )
-            })?),
-        )),
-        None => None,
-    };
     let local_addresses = match net::direct::discover_ipv4_addresses() {
         Ok(addresses) => addresses,
         Err(error) => {

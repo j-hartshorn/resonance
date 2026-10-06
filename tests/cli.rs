@@ -9,6 +9,24 @@ fn temp_dir(test: &str) -> PathBuf {
     dir
 }
 
+fn resonance(cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_resonance"));
+    command.current_dir(cwd);
+    command
+}
+
+fn session_logs(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("resonance-") && name.ends_with(".jsonl"))
+        })
+        .collect()
+}
+
 fn write_noise_wav(path: &Path, silence_s: f32, burst_s: f32, total_s: f32) {
     const RATE: u32 = 48_000;
     let spec = hound::WavSpec {
@@ -60,7 +78,7 @@ fn render_to_spatialises_voices_without_a_device() {
     write_noise_wav(&alice, 0.0, 0.2, 0.2);
     write_noise_wav(&bob, 0.6, 0.2, 0.8);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let output = resonance(&dir)
         .args([
             "--input-file",
             alice.to_str().unwrap(),
@@ -97,6 +115,7 @@ fn render_to_spatialises_voices_without_a_device() {
         bob_left > 2.0 * bob_right,
         "the second voice sits at L30\u{b0}: left {bob_left}, right {bob_right}"
     );
+    assert_eq!(session_logs(&dir), Vec::<PathBuf>::new());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -107,7 +126,7 @@ fn render_to_reports_a_missing_input_file_with_exit_one() {
     let missing = dir.join("missing.wav");
     let out = dir.join("out.wav");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let output = resonance(&dir)
         .args([
             "--input-file",
             missing.to_str().unwrap(),
@@ -126,6 +145,7 @@ fn render_to_reports_a_missing_input_file_with_exit_one() {
         "unexpected stderr: {stderr}"
     );
     assert!(!out.exists());
+    assert_eq!(session_logs(&dir), Vec::<PathBuf>::new());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -134,7 +154,7 @@ fn render_to_reports_a_missing_input_file_with_exit_one() {
 fn input_file_without_render_to_is_a_usage_error_before_audio_startup() {
     let dir = temp_dir("input_requires_render");
     let missing = dir.join("missing.wav");
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let output = resonance(&dir)
         .arg("--input-file")
         .arg(&missing)
         .output()
@@ -152,7 +172,8 @@ fn input_file_without_render_to_is_a_usage_error_before_audio_startup() {
 
 #[test]
 fn adjacent_input_file_flag_is_a_usage_error_before_audio_startup() {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let dir = temp_dir("adjacent_input_file");
+    let output = resonance(&dir)
         .args(["--input-file", "--input-file"])
         .output()
         .expect("failed to run resonance");
@@ -163,11 +184,14 @@ fn adjacent_input_file_flag_is_a_usage_error_before_audio_startup() {
         stderr.contains("Missing value for --input-file."),
         "unexpected stderr: {stderr}"
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let dir = temp_dir("sixth_input_file");
+    let output = resonance(&dir)
         .args([
             "--input-file",
             "a.wav",
@@ -191,11 +215,14 @@ fn sixth_input_file_flag_is_a_usage_error_before_audio_startup() {
         stderr,
         format!("At most five --input-file arguments are allowed.\n{USAGE}\n")
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn headless_without_secure_mode_is_a_usage_error_before_startup() {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let dir = temp_dir("headless_without_mode");
+    let output = resonance(&dir)
         .args(["--headless", "--source", "in.wav"])
         .output()
         .expect("failed to run resonance");
@@ -205,11 +232,14 @@ fn headless_without_secure_mode_is_a_usage_error_before_startup() {
         String::from_utf8_lossy(&output.stderr),
         format!("--headless requires --mint-link or --join-link.\n{USAGE}\n")
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn headless_without_source_is_a_usage_error_before_audio_startup() {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let dir = temp_dir("headless_without_source");
+    let output = resonance(&dir)
         .args(["--headless", "--mint-link", "link"])
         .output()
         .expect("failed to run resonance");
@@ -219,11 +249,14 @@ fn headless_without_source_is_a_usage_error_before_audio_startup() {
         String::from_utf8_lossy(&output.stderr),
         format!("--headless requires --source.\n{USAGE}\n")
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn direct_headless_conflict_is_a_usage_error_before_setup() {
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let dir = temp_dir("direct_headless_conflict");
+    let output = resonance(&dir)
         .args([
             "--headless",
             "--source",
@@ -239,6 +272,8 @@ fn direct_headless_conflict_is_a_usage_error_before_setup() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("--mint-link and --join-link are mutually exclusive.\n"));
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -248,7 +283,7 @@ fn direct_join_missing_link_exits_one_without_audio_hardware() {
     let missing = dir.join("missing.link");
     write_noise_wav(&source, 0.0, 0.01, 0.01);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let output = resonance(&dir)
         .arg("--headless")
         .arg("--source")
         .arg(&source)
@@ -267,14 +302,24 @@ fn direct_join_missing_link_exits_one_without_audio_hardware() {
         !stderr.contains("device"),
         "direct mode touched audio hardware: {stderr}"
     );
+    let logs = session_logs(&dir);
+    assert_eq!(logs.len(), 1, "expected one session log: {logs:?}");
+    let log = std::fs::read_to_string(&logs[0]).unwrap();
+    let first = log.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("{\"event\":\"session_start\",\"t\":")
+            && first.ends_with(",\"mode\":\"headless\"}"),
+        "unexpected first session log line: {first}"
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn secure_headless_missing_source_file_exits_one_before_network_setup() {
+    let dir = temp_dir("secure_headless_missing_source");
     let missing = "/nonexistent/resonance-headless-source.wav";
-    let output = Command::new(env!("CARGO_BIN_EXE_resonance"))
+    let output = resonance(&dir)
         .args([
             "--headless",
             "--source",
@@ -295,4 +340,6 @@ fn secure_headless_missing_source_file_exits_one_before_network_setup() {
         !stderr.contains("socket") && !stderr.contains("bind") && !stderr.contains("device"),
         "the source error must precede any socket or device: {stderr}"
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

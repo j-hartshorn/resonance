@@ -295,14 +295,16 @@ async fn run<W: io::Write>(
 
         if step.stats_due
             && let Some(writer) = events.as_mut()
-            && let Err(error) = writer.stats(
-                now,
-                underruns.load(Ordering::Relaxed),
-                handle.outbound_overflows(),
-                handle.playout_overflows(),
-                0,
-                0,
-            )
+            && let Err(error) = writer
+                .stats(
+                    now,
+                    underruns.load(Ordering::Relaxed),
+                    handle.outbound_overflows(),
+                    handle.playout_overflows(),
+                    0,
+                    0,
+                )
+                .and_then(|()| writer.flush())
         {
             return finish(
                 Err(HeadlessDirectError::Events(error)),

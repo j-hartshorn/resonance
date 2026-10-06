@@ -363,9 +363,13 @@ fn assert_pre_ready_failure(
         );
         assert_redacted(&format!("{label} {channel}"), output, secrets);
     }
+    let events = parse_events(&event_log);
+    assert_session_start_first(&events, label);
     assert!(
-        event_log.is_empty(),
-        "{label} emitted pre-readiness events: {event_log}"
+        events
+            .iter()
+            .all(|event| !LIFECYCLE_EVENTS.contains(&event.name.as_str())),
+        "{label} emitted pre-readiness lifecycle events: {event_log}"
     );
     assert_silent_sink(sink, label);
 }
@@ -707,19 +711,46 @@ fn field<'a>(line: &'a str, name: &str) -> &'a str {
     rest.split([',', '}']).next().unwrap()
 }
 
+const LIFECYCLE_EVENTS: [&str; 5] = [
+    "link_minted",
+    "seat_assigned",
+    "peer_connected",
+    "peer_lost",
+    "peer_muted",
+];
+
+fn assert_session_start_first(events: &[Event], label: &str) {
+    let first = events.first().map(|event| event.raw.as_str());
+    assert!(
+        first.is_some_and(|raw| raw.starts_with("{\"event\":\"session_start\",")
+            && raw.ends_with(",\"mode\":\"headless\"}")),
+        "{label} session log does not start with session_start: {first:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.name == "session_start")
+            .count(),
+        1,
+        "{label} wrote more than one session_start"
+    );
+}
+
 fn assert_minter_events(events: &[Event]) {
+    assert_session_start_first(events, "minter");
     let minted = events
         .iter()
-        .find(|event| event.name == "link_minted")
+        .find(|event| LIFECYCLE_EVENTS.contains(&event.name.as_str()))
         .unwrap();
+    assert_eq!(minted.name, "link_minted");
     assert_eq!(
         minted.raw,
         format!("{{\"event\":\"link_minted\",\"t\":{}}}", minted.t)
     );
-    assert_eq!(events[0].name, "link_minted");
 }
 
 fn assert_ready_events(events: &[Event], seat: u8) {
+    assert_session_start_first(events, "ready peer");
     let connected = events
         .iter()
         .position(|event| event.name == "peer_connected")
