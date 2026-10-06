@@ -39,6 +39,7 @@ use super::bootstrap::{
     ReservationLease,
 };
 use super::capability::{Capability, Cleanup, FileError, MAX_URI_LEN};
+use super::diagnostic::{Diagnosed, Diagnostic, SocketKind};
 use super::engine::{DatagramErrorClass, Engine, EngineEvent};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 
@@ -372,6 +373,7 @@ pub(crate) struct DirectHandle {
     worker: Option<Handle>,
     signalling: Option<SignallingThread>,
     capability: Option<Capability>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl DirectHandle {
@@ -449,6 +451,10 @@ impl DirectHandle {
             .map_or_else(Vec::new, Handle::drain_events)
     }
 
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
+
     pub(crate) fn stop_signalling(&mut self) -> Result<(), WorkerError> {
         self.signalling
             .take()
@@ -459,9 +465,12 @@ impl DirectHandle {
         if !self.retire_role_for_switch().map_err(DirectError::Worker)? {
             return Err(DirectError::SecurelyConnected);
         }
-        let pairs =
-            bind_socket_pairs(self.worker().map_err(DirectError::Worker)?.bind_addresses())?;
-        let (sockets, listeners): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let Diagnosed {
+            value: pairs,
+            diagnostics,
+        } = bind_socket_pairs(self.worker().map_err(DirectError::Worker)?.bind_addresses());
+        self.diagnostics.extend(diagnostics);
+        let (sockets, listeners): (Vec<_>, Vec<_>) = pairs?.into_iter().unzip();
         let endpoints = listener_endpoints(&listeners)?;
         let capability = Capability::mint(endpoints).map_err(|_| DirectError::Configuration)?;
         self.worker_mut()
@@ -477,6 +486,8 @@ impl DirectHandle {
             Ok(signalling) => {
                 self.signalling = Some(signalling);
                 self.capability = Some(capability.clone());
+                self.diagnostics
+                    .push(Diagnostic::LinkEndpoints(capability.endpoints().to_vec()));
                 Ok(MintedCapability { capability })
             }
             Err(error) => {
@@ -497,12 +508,18 @@ impl DirectHandle {
         {
             return Err(JoinError::SecurelyConnected);
         }
-        let sockets = bind_udp_sockets(
+        self.diagnostics
+            .push(Diagnostic::JoinStarted(capability.endpoints().to_vec()));
+        let Diagnosed {
+            value: sockets,
+            diagnostics,
+        } = bind_udp_sockets(
             self.worker()
                 .map_err(|_| JoinError::Setup)?
                 .bind_addresses(),
-        )
-        .map_err(|_| JoinError::Setup)?;
+        );
+        self.diagnostics.extend(diagnostics);
+        let sockets = sockets.map_err(|_| JoinError::Setup)?;
         if self
             .worker_mut()
             .map_err(|_| JoinError::Setup)?
@@ -512,10 +529,15 @@ impl DirectHandle {
             let _ = self.worker_mut().and_then(Handle::retire_role);
             return Err(JoinError::Setup);
         }
-        if let Err(join_error) = bootstrap_and_apply_answer(
+        let Diagnosed {
+            value: joined,
+            diagnostics,
+        } = bootstrap_and_apply_answer(
             self.worker().map_err(|_| JoinError::Setup)?,
             capability.clone(),
-        ) {
+        );
+        self.diagnostics.extend(diagnostics);
+        if let Err(join_error) = joined {
             let _ = self.worker_mut().and_then(Handle::retire_role);
             return Err(join_error);
         }
@@ -1141,7 +1163,7 @@ fn start_dormant_minter(
 
 #[cfg(test)]
 fn start_dormant_traced(input: WorkerInput, trace: Trace) -> Result<Handle, WorkerError> {
-    let sockets = bind_udp_sockets(&input.local_addresses)?;
+    let sockets = bind_udp_sockets(&input.local_addresses).value?;
     start_role(
         input,
         Role::Minter,
@@ -1224,17 +1246,45 @@ pub(crate) struct PreparedMinter {
     worker: Handle,
     listeners: Vec<StdTcpListener>,
     capability: Capability,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl PreparedMinter {
+    fn start(
+        worker_input: WorkerInput,
+        pairs: Vec<(StdUdpSocket, StdTcpListener)>,
+    ) -> Result<Self, DirectError> {
+        let (sockets, listeners): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let endpoints = listener_endpoints(&listeners)?;
+        let worker = start_dormant_minter(worker_input, sockets).map_err(DirectError::Worker)?;
+        let capability = match Capability::mint(endpoints) {
+            Ok(capability) => capability,
+            Err(_) => {
+                let _ = worker.shutdown();
+                return Err(DirectError::Configuration);
+            }
+        };
+        Ok(Self {
+            worker,
+            listeners,
+            capability,
+            diagnostics: Vec::new(),
+        })
+    }
+
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
+
     pub(crate) fn activate(self) -> Result<DirectHandle, DirectError> {
         let Self {
             worker,
             listeners,
             capability,
+            diagnostics,
         } = self;
         let signalling = SignallingThread::spawn(listeners, capability.clone(), worker.control());
-        Self::finish_activation(worker, capability, signalling)
+        Self::finish_activation(worker, capability, diagnostics, signalling)
     }
 
     pub(crate) fn activate_one_session(self) -> Result<DirectHandle, DirectError> {
@@ -1243,15 +1293,17 @@ impl PreparedMinter {
             worker,
             listeners,
             capability,
+            diagnostics,
         } = self;
         let signalling =
             SignallingThread::spawn_one_session(listeners, capability.clone(), control);
-        Self::finish_activation(worker, capability, signalling)
+        Self::finish_activation(worker, capability, diagnostics, signalling)
     }
 
     fn finish_activation(
         worker: Handle,
         capability: Capability,
+        diagnostics: Vec<Diagnostic>,
         signalling: Result<SignallingThread, DirectError>,
     ) -> Result<DirectHandle, DirectError> {
         match signalling {
@@ -1259,6 +1311,7 @@ impl PreparedMinter {
                 worker: Some(worker),
                 signalling: Some(signalling),
                 capability: Some(capability),
+                diagnostics,
             }),
             Err(error) => {
                 let _ = worker.shutdown();
@@ -1294,6 +1347,7 @@ pub(crate) fn start_idle(input: SessionInput) -> Result<DirectHandle, DirectErro
         worker: Some(worker),
         signalling: None,
         capability: None,
+        diagnostics: Vec::new(),
     })
 }
 
@@ -1315,52 +1369,49 @@ fn listener_endpoints(
 
 pub(crate) fn prepare_mint(
     input: SessionInput,
-) -> Result<(PreparedMinter, MintedCapability), DirectError> {
+) -> Result<(PreparedMinter, MintedCapability), Diagnosed<DirectError>> {
     let worker_input = input.into_worker();
-    let pairs = bind_socket_pairs(&worker_input.local_addresses)?;
-    let (sockets, listeners): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-    let endpoints = listener_endpoints(&listeners)?;
-    let worker = start_dormant_minter(worker_input, sockets).map_err(DirectError::Worker)?;
-    let capability = match Capability::mint(endpoints) {
-        Ok(capability) => capability,
-        Err(_) => {
-            let _ = worker.shutdown();
-            return Err(DirectError::Configuration);
-        }
+    let Diagnosed {
+        value: pairs,
+        mut diagnostics,
+    } = bind_socket_pairs(&worker_input.local_addresses);
+    let mut prepared = match pairs.and_then(|pairs| PreparedMinter::start(worker_input, pairs)) {
+        Ok(prepared) => prepared,
+        Err(value) => return Err(Diagnosed { value, diagnostics }),
     };
+    diagnostics.push(Diagnostic::LinkEndpoints(
+        prepared.capability.endpoints().to_vec(),
+    ));
+    prepared.diagnostics = diagnostics;
     let minted = MintedCapability {
-        capability: capability.clone(),
+        capability: prepared.capability.clone(),
     };
-    Ok((
-        PreparedMinter {
-            worker,
-            listeners,
-            capability,
-        },
-        minted,
-    ))
+    Ok((prepared, minted))
 }
 
 pub(crate) fn prepare_mint_loopback(
     input: SessionInput,
 ) -> Result<(PreparedMinter, MintedCapability), DirectError> {
-    prepare_mint(input)
+    prepare_mint(input).map_err(|error| error.value)
 }
 
 pub(crate) fn mint_loopback(
     input: SessionInput,
 ) -> Result<(DirectHandle, MintedCapability), DirectError> {
-    let (prepared, minted) = prepare_mint(input)?;
+    let (prepared, minted) = prepare_mint_loopback(input)?;
     Ok((prepared.activate()?, minted))
 }
 
-pub(crate) fn join_file(input: SessionInput, path: &Path) -> Result<DirectHandle, JoinError> {
+pub(crate) fn join_file(
+    input: SessionInput,
+    path: &Path,
+) -> Result<DirectHandle, Diagnosed<JoinError>> {
     let mut bytes = Vec::with_capacity(MAX_URI_LEN + 1);
     File::open(path)
         .and_then(|file| file.take((MAX_URI_LEN + 1) as u64).read_to_end(&mut bytes))
         .map_err(|_| JoinError::InvalidCapability)?;
     if bytes.len() > MAX_URI_LEN {
-        return Err(JoinError::InvalidCapability);
+        return Err(JoinError::InvalidCapability.into());
     }
     let uri = std::str::from_utf8(&bytes).map_err(|_| JoinError::InvalidCapability)?;
     join(input, uri)
@@ -1370,28 +1421,49 @@ pub(crate) fn join_loopback_file(
     input: SessionInput,
     path: &Path,
 ) -> Result<DirectHandle, JoinError> {
-    join_file(input, path)
+    join_file(input, path).map_err(|error| error.value)
 }
 
-pub(crate) fn join(input: SessionInput, uri: &str) -> Result<DirectHandle, JoinError> {
+pub(crate) fn join(input: SessionInput, uri: &str) -> Result<DirectHandle, Diagnosed<JoinError>> {
     let mut handle = start_idle(input).map_err(|_| JoinError::Setup)?;
-    handle.activate_joiner(uri)?;
-    Ok(handle)
+    match handle.activate_joiner(uri) {
+        Ok(()) => Ok(handle),
+        Err(value) => Err(Diagnosed {
+            value,
+            diagnostics: handle.drain_diagnostics(),
+        }),
+    }
 }
 
 pub(crate) fn join_loopback(input: SessionInput, uri: &str) -> Result<DirectHandle, JoinError> {
-    join(input, uri)
+    join(input, uri).map_err(|error| error.value)
 }
 
-fn bootstrap_and_apply_answer(worker: &Handle, capability: Capability) -> Result<(), JoinError> {
+fn bootstrap_and_apply_answer(
+    worker: &Handle,
+    capability: Capability,
+) -> Diagnosed<Result<(), JoinError>> {
     bootstrap_and_apply_answer_with(worker, BootstrapJoiner::new(capability))
 }
 
 fn bootstrap_and_apply_answer_with(
     worker: &Handle,
     bootstrap: BootstrapJoiner,
-) -> Result<(), JoinError> {
-    let offer = worker.create_offer().map_err(|_| JoinError::Setup)?;
+) -> Diagnosed<Result<(), JoinError>> {
+    let Diagnosed { value, diagnostics } = run_bootstrap(worker, bootstrap);
+    Diagnosed {
+        value: value.and_then(|outcome| apply_join_outcome(worker, outcome)),
+        diagnostics,
+    }
+}
+
+fn run_bootstrap(
+    worker: &Handle,
+    bootstrap: BootstrapJoiner,
+) -> Diagnosed<Result<JoinOutcome, JoinError>> {
+    let Ok(offer) = worker.create_offer() else {
+        return Err(JoinError::Setup).into();
+    };
     let join = std::thread::Builder::new()
         .name("resonance-direct-join".to_owned())
         .spawn(move || {
@@ -1399,12 +1471,18 @@ fn bootstrap_and_apply_answer_with(
                 .enable_io()
                 .enable_time()
                 .build()
-                .map_err(|_| JoinError::Setup)?
-                .block_on(bootstrap.offer(offer))
-                .map_err(map_bootstrap_error)
-        })
-        .map_err(|_| JoinError::Setup)?;
-    let outcome = join.join().map_err(|_| JoinError::Setup)??;
+                .map(|runtime| runtime.block_on(bootstrap.offer(offer)))
+        });
+    match join.map(JoinHandle::join) {
+        Ok(Ok(Ok(Diagnosed { value, diagnostics }))) => Diagnosed {
+            value: value.map_err(map_bootstrap_error),
+            diagnostics,
+        },
+        _ => Err(JoinError::Setup).into(),
+    }
+}
+
+fn apply_join_outcome(worker: &Handle, outcome: JoinOutcome) -> Result<(), JoinError> {
     let answer = match outcome {
         JoinOutcome::Answer(answer) => answer,
         JoinOutcome::Busy => return Err(JoinError::Busy),
@@ -3115,42 +3193,74 @@ fn usable_interface_ipv4(address: &Ifv4Addr) -> bool {
     address.prefixlen >= 31 || network != u32::from(address.ip)
 }
 
-fn bind_udp_sockets(addresses: &[Ipv4Addr]) -> Result<Vec<StdUdpSocket>, WorkerError> {
-    let addresses = normalise_addresses(addresses)?;
-    let sockets = addresses
-        .into_iter()
-        .filter_map(|address| {
-            let socket = StdUdpSocket::bind((address, 0)).ok()?;
-            socket.set_nonblocking(true).ok()?;
-            Some(socket)
-        })
-        .collect::<Vec<_>>();
-    if sockets.is_empty() {
-        Err(error(WorkerErrorCategory::Configuration))
-    } else {
-        Ok(sockets)
+fn bind_udp_sockets(addresses: &[Ipv4Addr]) -> Diagnosed<Result<Vec<StdUdpSocket>, WorkerError>> {
+    let addresses = match normalise_addresses(addresses) {
+        Ok(addresses) => addresses,
+        Err(worker_error) => return Err(worker_error).into(),
+    };
+    let (sockets, diagnostics) = bind_each(addresses, |address| {
+        bind_udp(address).map_err(|error| (SocketKind::Udp, error))
+    });
+    Diagnosed {
+        value: if sockets.is_empty() {
+            Err(error(WorkerErrorCategory::Configuration))
+        } else {
+            Ok(sockets)
+        },
+        diagnostics,
     }
 }
 
 fn bind_socket_pairs(
     addresses: &[Ipv4Addr],
-) -> Result<Vec<(StdUdpSocket, StdTcpListener)>, DirectError> {
-    let addresses = normalise_addresses(addresses).map_err(|_| DirectError::Configuration)?;
-    let pairs = addresses
-        .into_iter()
-        .filter_map(|address| {
-            let socket = StdUdpSocket::bind((address, 0)).ok()?;
-            socket.set_nonblocking(true).ok()?;
-            let listener = StdTcpListener::bind((address, 0)).ok()?;
-            listener.set_nonblocking(true).ok()?;
-            Some((socket, listener))
-        })
-        .collect::<Vec<_>>();
-    if pairs.is_empty() {
-        Err(DirectError::Configuration)
-    } else {
-        Ok(pairs)
+) -> Diagnosed<Result<Vec<(StdUdpSocket, StdTcpListener)>, DirectError>> {
+    let Ok(addresses) = normalise_addresses(addresses) else {
+        return Err(DirectError::Configuration).into();
+    };
+    let (pairs, diagnostics) = bind_each(addresses, |address| {
+        let socket = bind_udp(address).map_err(|error| (SocketKind::Udp, error))?;
+        let listener = bind_tcp(address).map_err(|error| (SocketKind::Tcp, error))?;
+        Ok((socket, listener))
+    });
+    Diagnosed {
+        value: if pairs.is_empty() {
+            Err(DirectError::Configuration)
+        } else {
+            Ok(pairs)
+        },
+        diagnostics,
     }
+}
+
+fn bind_each<T>(
+    addresses: Vec<Ipv4Addr>,
+    bind: impl Fn(Ipv4Addr) -> Result<T, (SocketKind, io::Error)>,
+) -> (Vec<T>, Vec<Diagnostic>) {
+    let mut diagnostics = vec![Diagnostic::Addresses(addresses.clone())];
+    let mut bound = Vec::new();
+    for address in addresses {
+        match bind(address) {
+            Ok(item) => bound.push(item),
+            Err((socket, error)) => diagnostics.push(Diagnostic::BindFailed {
+                address,
+                socket,
+                errno: error.raw_os_error(),
+            }),
+        }
+    }
+    (bound, diagnostics)
+}
+
+fn bind_udp(address: Ipv4Addr) -> io::Result<StdUdpSocket> {
+    let socket = StdUdpSocket::bind((address, 0))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn bind_tcp(address: Ipv4Addr) -> io::Result<StdTcpListener> {
+    let listener = StdTcpListener::bind((address, 0))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 fn reject_sdp(error: sdp::Error) -> RejectReason {
@@ -3336,6 +3446,7 @@ mod tests {
     use crate::seat::Direction;
     use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
 
+    use super::super::diagnostic::{BootstrapResult, EndpointOutcome};
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(3);
@@ -3360,7 +3471,7 @@ mod tests {
         local_addresses: Vec<Ipv4Addr>,
         retain_renderer: bool,
     ) -> Fixture {
-        let sockets = bind_udp_sockets(&local_addresses).unwrap();
+        let sockets = bind_udp_sockets(&local_addresses).value.unwrap();
         spawn_worker_with_sockets(role, local_addresses, sockets, retain_renderer)
     }
 
@@ -3551,6 +3662,7 @@ mod tests {
                 worker: Some(worker),
                 signalling: Some(signalling),
                 capability: Some(capability.clone()),
+                diagnostics: Vec::new(),
             },
             MintedCapability { capability },
         )
@@ -3576,6 +3688,7 @@ mod tests {
                 worker: Some(worker),
                 signalling: Some(signalling),
                 capability: Some(capability.clone()),
+                diagnostics: Vec::new(),
             },
             MintedCapability { capability },
         )
@@ -4085,13 +4198,93 @@ mod tests {
     }
 
     #[test]
-    fn minter_fails_setup_when_no_address_can_bind_both_sockets() {
+    fn minter_fails_setup_with_its_bind_diagnostics_when_no_address_can_bind() {
+        let address: Ipv4Addr = "192.0.2.1".parse().unwrap();
         let (mut input, _) = direct_worker_input();
-        input.local_addresses = vec!["192.0.2.1".parse().unwrap()];
+        input.local_addresses = vec![address];
 
-        let result = prepare_mint(input);
+        let Err(Diagnosed { value, diagnostics }) = prepare_mint(input) else {
+            panic!("a non-local address must fail setup")
+        };
 
-        assert!(matches!(result, Err(DirectError::Configuration)));
+        assert_eq!(value, DirectError::Configuration);
+        assert_eq!(
+            diagnostics,
+            [
+                Diagnostic::Addresses(vec![address]),
+                Diagnostic::BindFailed {
+                    address,
+                    socket: SocketKind::Udp,
+                    errno: Some(Errno::ADDRNOTAVAIL.raw_os_error()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn join_that_cannot_bind_records_its_target_endpoints_and_bind_diagnostics() {
+        let address: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let capability = Capability::mint([SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)]).unwrap();
+        let (mut input, _) = direct_worker_input();
+        input.local_addresses = vec![address];
+
+        let Err(Diagnosed { value, diagnostics }) = join(input, &capability.to_uri()) else {
+            panic!("a join without a bindable address must fail")
+        };
+
+        assert_eq!(value, JoinError::Setup);
+        assert_eq!(
+            diagnostics,
+            [
+                Diagnostic::JoinStarted(capability.endpoints().to_vec()),
+                Diagnostic::Addresses(vec![address]),
+                Diagnostic::BindFailed {
+                    address,
+                    socket: SocketKind::Udp,
+                    errno: Some(Errno::ADDRNOTAVAIL.raw_os_error()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn join_to_refused_endpoints_returns_unreachable_with_its_endpoint_outcomes() {
+        let listeners = [(); 2].map(|()| StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let capability = Capability::mint(listeners.iter().map(|listener| {
+            let SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
+                panic!("IPv4 expected")
+            };
+            endpoint
+        }))
+        .unwrap();
+        drop(listeners);
+        let (input, _) = direct_worker_input();
+
+        let Err(Diagnosed { value, diagnostics }) = join(input, &capability.to_uri()) else {
+            panic!("a refused join must fail")
+        };
+
+        assert_eq!(value, JoinError::Unreachable);
+        let endpoints = capability.endpoints();
+        assert_eq!(
+            diagnostics[..2],
+            [
+                Diagnostic::JoinStarted(endpoints.to_vec()),
+                Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST]),
+            ]
+        );
+        let outcomes = &diagnostics[2..diagnostics.len() - 1];
+        assert_eq!(outcomes.len(), endpoints.len());
+        for endpoint in endpoints {
+            assert!(outcomes.contains(&Diagnostic::JoinEndpoint {
+                endpoint: *endpoint,
+                outcome: EndpointOutcome::Refused,
+            }));
+        }
+        assert_eq!(
+            diagnostics.last(),
+            Some(&Diagnostic::BootstrapResult(BootstrapResult::Unreachable))
+        );
     }
 
     #[test]
@@ -4099,7 +4292,7 @@ mod tests {
         let (mut oversized, _) = direct_worker_input();
         oversized.local_addresses = (1..=17).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect();
         assert!(matches!(
-            prepare_mint(oversized),
+            prepare_mint_loopback(oversized),
             Err(DirectError::Configuration)
         ));
 
@@ -4119,7 +4312,9 @@ mod tests {
         let bootstrap = BootstrapJoiner::with_reservation_timeout(capability, timeout);
         let started = Instant::now();
 
-        bootstrap_and_apply_answer_with(&joiner.handle, bootstrap).unwrap();
+        bootstrap_and_apply_answer_with(&joiner.handle, bootstrap)
+            .value
+            .unwrap();
         let minter = server.join().unwrap();
         assert_eq!(
             minter.handle.shutdown().unwrap_err(),
@@ -4181,6 +4376,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(BootstrapJoiner::new(capability).offer(offer))
+            .value
             .unwrap()
     }
 
@@ -4269,6 +4465,7 @@ mod tests {
             .block_on(
                 BootstrapJoiner::new(capability.capability.clone()).offer("not SDP".to_owned()),
             )
+            .value
             .unwrap();
         assert!(matches!(
             malformed,
@@ -4289,6 +4486,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(BootstrapJoiner::new(capability.capability.clone()).offer(unsupported))
+            .value
             .unwrap();
         assert!(matches!(
             unsupported,
@@ -4397,7 +4595,7 @@ mod tests {
             let (server_outcome, joiner_outcome) =
                 tokio::join!(server_task, third.offer("third offer".to_owned()));
             assert!(matches!(server_outcome, MinterOutcome::Full));
-            joiner_outcome.unwrap()
+            joiner_outcome.value.unwrap()
         });
         assert!(matches!(third, JoinOutcome::Full));
 
@@ -5253,7 +5451,7 @@ mod tests {
             let (capability, invalid_server) = spawn_authenticated_answer_server(answer_fixture);
 
             assert_eq!(
-                bootstrap_and_apply_answer(&joiner.handle, capability),
+                bootstrap_and_apply_answer(&joiner.handle, capability).value,
                 Err(JoinError::Rejected(expected))
             );
             let invalid_minter = invalid_server.join().unwrap();
@@ -5265,7 +5463,9 @@ mod tests {
             joiner.handle.replace_attempt().unwrap();
             let (capability, valid_server) =
                 spawn_authenticated_answer_server(AnswerFixture::Valid);
-            bootstrap_and_apply_answer(&joiner.handle, capability).unwrap();
+            bootstrap_and_apply_answer(&joiner.handle, capability)
+                .value
+                .unwrap();
             let valid_minter = valid_server.join().unwrap();
             wait_ready(&joiner.handle, &valid_minter.handle);
             assert_eq!(

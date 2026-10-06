@@ -73,6 +73,13 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
         &secrets,
         Instant::now() + Duration::from_secs(5),
     );
+    assert_failed_bootstrap_events(
+        &read_events(&wrong_events),
+        &wrong_capability,
+        "wrong-secret join",
+        "failed_io",
+        "failed",
+    );
     assert_eq!(std::fs::read_to_string(&link).unwrap(), uri);
     assert!(minter.try_wait().unwrap().is_none());
 
@@ -88,6 +95,13 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
         Some("direct-link seat is provisionally reserved"),
         &secrets,
         Instant::now() + Duration::from_secs(5),
+    );
+    assert_failed_bootstrap_events(
+        &read_events(&busy_events),
+        &capability,
+        "provisionally busy join",
+        "busy",
+        "busy",
     );
     drop(holder);
     sleep(Duration::from_millis(100));
@@ -114,6 +128,13 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
         Some("direct-link room is full"),
         &secrets,
         Instant::now() + Duration::from_secs(5),
+    );
+    assert_failed_bootstrap_events(
+        &read_events(&full_events),
+        &capability,
+        "full direct link",
+        "full",
+        "full",
     );
 
     let (minter_status, joiner_status) = wait_pair(
@@ -145,6 +166,8 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
     assert_redacted("joiner events", &joiner_log, &secrets);
     assert_ready_events(&parse_events(&minter_log), 0);
     assert_ready_events(&parse_events(&joiner_log), 1);
+    assert_minter_setup_events(&parse_events(&minter_log), &capability);
+    assert_joined_events(&parse_events(&joiner_log), &capability);
 
     assert!(!link.exists(), "the minter left its owned link behind");
     assert_eq!(std::fs::read_to_string(&stale_link).unwrap(), uri);
@@ -172,6 +195,13 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
         &secrets,
         Instant::now() + Duration::from_secs(5),
     );
+    assert_failed_bootstrap_events(
+        &read_events(&stale_events),
+        &capability,
+        "stale join",
+        "refused",
+        "unreachable",
+    );
 }
 
 #[test]
@@ -198,6 +228,7 @@ fn loopback_link_exchanges_spatial_tones_tail_and_cleans_up() {
         std::fs::metadata(&link).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let capability = TestCapability::parse(&std::fs::read_to_string(&link).unwrap());
     let mut joiner = spawn(&source_b, &sink_b, &events_b, "--join-link", &link);
     let ready = wait_for_ready(
         &mut minter,
@@ -233,6 +264,8 @@ fn loopback_link_exchanges_spatial_tones_tail_and_cleans_up() {
     assert_minter_events(&log_a);
     assert_ready_events(&log_a, 0);
     assert_ready_events(&log_b, 1);
+    assert_minter_setup_events(&log_a, &capability);
+    assert_joined_events(&log_b, &capability);
     assert_zero_overflows(&log_a, "minter");
     assert_zero_overflows(&log_b, "joiner");
 
@@ -784,6 +817,143 @@ fn assert_ready_events(events: &[Event], seat: u8) {
     for pair in events.windows(2) {
         assert!(pair[0].t <= pair[1].t, "event time moved backwards");
     }
+}
+
+fn read_events(path: &Path) -> Vec<Event> {
+    parse_events(&std::fs::read_to_string(path).unwrap())
+}
+
+fn position(events: &[Event], name: &str, label: &str) -> usize {
+    events
+        .iter()
+        .position(|event| event.name == name)
+        .unwrap_or_else(|| panic!("{label} log has no {name}: {events:?}"))
+}
+
+fn json_endpoints(endpoints: &[SocketAddrV4]) -> String {
+    let quoted: Vec<String> = endpoints
+        .iter()
+        .map(|endpoint| format!("\"{endpoint}\""))
+        .collect();
+    format!("[{}]", quoted.join(","))
+}
+
+fn assert_minter_setup_events(events: &[Event], capability: &TestCapability) {
+    let addresses = position(events, "addresses", "minter");
+    let link_endpoints = position(events, "link_endpoints", "minter");
+    let minted = position(events, "link_minted", "minter");
+    assert!(addresses < link_endpoints && link_endpoints < minted);
+    let line = &events[link_endpoints];
+    assert_eq!(
+        line.raw,
+        format!(
+            "{{\"event\":\"link_endpoints\",\"t\":{},\"endpoints\":{}}}",
+            line.t,
+            json_endpoints(&capability.endpoints)
+        )
+    );
+}
+
+fn assert_join_started(events: &[Event], capability: &TestCapability, label: &str) {
+    let started = position(events, "join_started", label);
+    let addresses = position(events, "addresses", label);
+    let first_bootstrap_line = events
+        .iter()
+        .position(|event| matches!(event.name.as_str(), "join_endpoint" | "bootstrap_result"))
+        .unwrap_or_else(|| panic!("{label} log has no bootstrap lines: {events:?}"));
+    assert!(
+        started < addresses && addresses < first_bootstrap_line,
+        "{label} join setup is out of order: {events:?}"
+    );
+    let line = &events[started];
+    assert_eq!(
+        line.raw,
+        format!(
+            "{{\"event\":\"join_started\",\"t\":{},\"endpoints\":{}}}",
+            line.t,
+            json_endpoints(&capability.endpoints)
+        )
+    );
+}
+
+fn bootstrap_lines<'a>(events: &'a [Event], label: &str) -> (Vec<&'a Event>, &'a Event) {
+    let outcomes = events
+        .iter()
+        .filter(|event| event.name == "join_endpoint")
+        .collect();
+    let results: Vec<&Event> = events
+        .iter()
+        .filter(|event| event.name == "bootstrap_result")
+        .collect();
+    assert_eq!(results.len(), 1, "{label} bootstrap results: {events:?}");
+    (outcomes, results[0])
+}
+
+fn assert_joined_events(events: &[Event], capability: &TestCapability) {
+    assert_join_started(events, capability, "joiner");
+    let (outcomes, result) = bootstrap_lines(events, "joiner");
+    let winner = field(&result.raw, "endpoint").trim_matches('"');
+    assert_eq!(
+        result.raw,
+        format!(
+            "{{\"event\":\"bootstrap_result\",\"t\":{},\"result\":\"answer\",\"endpoint\":\"{winner}\"}}",
+            result.t
+        )
+    );
+    assert!(
+        capability
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.to_string() == winner),
+        "winner {winner} is not a link endpoint"
+    );
+    assert!(outcomes.len() < capability.endpoints.len());
+    for outcome in outcomes {
+        let endpoint = field(&outcome.raw, "endpoint").trim_matches('"');
+        assert_ne!(endpoint, winner, "the winner also has an outcome line");
+        assert!(
+            capability
+                .endpoints
+                .iter()
+                .any(|link_endpoint| link_endpoint.to_string() == endpoint)
+        );
+    }
+    let result_at = events
+        .iter()
+        .position(|event| event.name == "bootstrap_result")
+        .unwrap();
+    assert!(result_at < position(events, "seat_assigned", "joiner"));
+}
+
+fn assert_failed_bootstrap_events(
+    events: &[Event],
+    capability: &TestCapability,
+    label: &str,
+    outcome: &str,
+    result: &str,
+) {
+    assert_join_started(events, capability, label);
+    let (outcomes, bootstrap_result) = bootstrap_lines(events, label);
+    assert_eq!(
+        outcomes.len(),
+        capability.endpoints.len(),
+        "{label} has an endpoint without an outcome: {events:?}"
+    );
+    for line in outcomes {
+        assert_eq!(
+            field(&line.raw, "outcome"),
+            format!("\"{outcome}\""),
+            "{label}: {}",
+            line.raw
+        );
+    }
+    assert_eq!(
+        bootstrap_result.raw,
+        format!(
+            "{{\"event\":\"bootstrap_result\",\"t\":{},\"result\":\"{result}\"}}",
+            bootstrap_result.t
+        )
+    );
 }
 
 fn connected_t(events: &[Event]) -> u64 {

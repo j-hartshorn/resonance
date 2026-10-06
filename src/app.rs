@@ -27,7 +27,8 @@ use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::headless::events::EventWriter;
 use crate::net::direct::{
-    DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError, WorkerError,
+    Diagnostic, DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError,
+    WorkerError,
 };
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
@@ -178,6 +179,7 @@ trait DirectPort {
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
     fn counters(&self) -> DirectCounters;
+    fn drain_diagnostics(&mut self) -> Vec<Diagnostic>;
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
 }
 
@@ -208,6 +210,10 @@ impl DirectPort for DirectSession {
 
     fn counters(&self) -> DirectCounters {
         DirectSession::counters(self)
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        DirectSession::drain_diagnostics(self)
     }
 
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
@@ -247,6 +253,14 @@ impl SessionLog {
         }
         self.link = Some(link.to_owned());
         self.events.link_minted(now)?;
+        self.events.flush()
+    }
+
+    fn diagnostics(&mut self, now: Instant, diagnostics: &[Diagnostic]) -> io::Result<()> {
+        if diagnostics.is_empty() {
+            return Ok(());
+        }
+        self.events.diagnostics(now, diagnostics)?;
         self.events.flush()
     }
 
@@ -318,6 +332,13 @@ fn record(
         *session_log = None;
         direct.log_failed = true;
     }
+}
+
+fn record_diagnostics(session_log: &mut Option<SessionLog>, direct: &mut Direct, now: Instant) {
+    let diagnostics = direct.port.drain_diagnostics();
+    record(session_log, direct, |log| {
+        log.diagnostics(now, &diagnostics)
+    });
 }
 
 struct App {
@@ -596,9 +617,11 @@ impl App {
                     );
                     return result;
                 }
-                match direct.port.mint() {
+                let minted = direct.port.mint();
+                direct.status = direct.port.status();
+                record_diagnostics(&mut self.session_log, direct, Instant::now());
+                match minted {
                     Ok(link) => {
-                        direct.status = direct.port.status();
                         direct.message = None;
                         record(&mut self.session_log, direct, |log| {
                             log.link_minted(Instant::now(), &link)
@@ -607,11 +630,9 @@ impl App {
                         result.action = Some(AppAction::Copy(link));
                     }
                     Err(MintError::Activation(_)) => {
-                        direct.status = direct.port.status();
                         direct.message = Some("Could not start direct-link listening.");
                     }
                     Err(MintError::SecurelyConnected) => {
-                        direct.status = direct.port.status();
                         direct.message = Some(
                             "A link is unavailable while securely connected. Calls support 2 people.",
                         );
@@ -729,6 +750,7 @@ impl App {
         };
         let result = direct.port.join(uri);
         direct.status = direct.port.status();
+        record_diagnostics(&mut self.session_log, direct, Instant::now());
         direct.message = match result {
             Ok(()) => None,
             Err(SessionJoinError::InvalidCapability) => Some("The direct link is invalid."),
@@ -778,6 +800,7 @@ impl App {
                 direct.message = None;
             }
             direct.status = status;
+            record_diagnostics(&mut self.session_log, direct, now);
             let counters = direct.port.counters();
             record(&mut self.session_log, direct, |log| {
                 log.observe(now, status, counters)
@@ -1113,8 +1136,8 @@ mod tests {
     use crate::dsp::{VisualMode, Visualiser};
     use crate::headless::events::EventWriter;
     use crate::net::direct::{
-        DirectCounters, DirectError, DirectSeat, DirectStatus, JoinError, MintError,
-        SessionJoinError, WorkerError, WorkerErrorCategory,
+        BootstrapResult, Diagnostic, DirectCounters, DirectError, DirectSeat, DirectStatus,
+        JoinError, MintError, SessionJoinError, WorkerError, WorkerErrorCategory,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
@@ -2842,6 +2865,7 @@ mod tests {
         mute_error: Option<WorkerError>,
         shutdown_error: Option<WorkerError>,
         counters: DirectCounters,
+        diagnostics: Vec<Diagnostic>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -2894,6 +2918,10 @@ mod tests {
 
         fn set_counters(&self, counters: DirectCounters) {
             self.0.lock().unwrap().counters = counters;
+        }
+
+        fn push_diagnostic(&self, diagnostic: Diagnostic) {
+            self.0.lock().unwrap().diagnostics.push(diagnostic);
         }
     }
 
@@ -3021,6 +3049,10 @@ mod tests {
             self.0.lock().unwrap().counters
         }
 
+        fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+            std::mem::take(&mut self.0.lock().unwrap().diagnostics)
+        }
+
         fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
             let state = self.0.lock().unwrap();
             state.order.lock().unwrap().push("direct shutdown");
@@ -3047,6 +3079,7 @@ mod tests {
             mute_error: None,
             shutdown_error: None,
             counters: DirectCounters::default(),
+            diagnostics: Vec::new(),
             order,
         }));
         (
@@ -4203,6 +4236,33 @@ mod tests {
         assert_eq!(names, ["status", "link_minted", "status"]);
         assert!(log.text().ends_with("\"status\":\"listening\"}\n"));
         assert!(!log.text().contains("resonance://"));
+    }
+
+    #[test]
+    fn session_log_writes_drained_diagnostics_before_link_minted_and_status_lines() {
+        let start = Instant::now();
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Idle {
+                desired_muted: false,
+            },
+            Some(Ok("resonance://join/full-private-test-link".to_owned())),
+        );
+        let log = attach_shared_log(&mut app, start);
+
+        fake.push_diagnostic(Diagnostic::Addresses(vec![std::net::Ipv4Addr::LOCALHOST]));
+        app.on_key(press(KeyCode::Char('l')));
+        fake.push_diagnostic(Diagnostic::BootstrapResult(BootstrapResult::Unreachable));
+        app.refresh_direct(start);
+
+        let text = log.text();
+        let names: Vec<&str> = text
+            .lines()
+            .map(|line| line.split('"').nth(3).unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["addresses", "link_minted", "bootstrap_result", "status"]
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod bootstrap;
 mod capability;
 #[allow(dead_code)]
 mod control;
+mod diagnostic;
 #[allow(dead_code)]
 mod engine;
 #[allow(dead_code)]
@@ -12,9 +13,11 @@ mod runtime;
 mod session;
 
 #[allow(unused_imports)]
-pub(crate) use bootstrap::RejectReason;
+pub(crate) use bootstrap::{Error as BootstrapError, RejectReason};
 #[allow(unused_imports)]
 pub(crate) use capability::{Cleanup, FileError};
+#[allow(unused_imports)]
+pub(crate) use diagnostic::{BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome, SocketKind};
 #[allow(unused_imports)]
 pub(crate) use runtime::{
     ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,

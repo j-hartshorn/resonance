@@ -1,13 +1,12 @@
 use super::capability::Capability;
+use super::diagnostic::{BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-#[cfg(test)]
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -903,16 +902,83 @@ impl Joiner {
         }
     }
 
-    pub(super) async fn offer(&self, offer: String) -> Result<JoinOutcome, Error> {
+    pub(super) async fn offer(&self, offer: String) -> Diagnosed<Result<JoinOutcome, Error>> {
+        let mut diagnostics = Vec::new();
+        let (value, result) = 'race: {
+            let mut attempts = match self.attempts(offer) {
+                Ok(attempts) => attempts,
+                Err(error) => break 'race (Err(error), failed_result(error)),
+            };
+            let mut busy = false;
+            let mut full = false;
+            let mut failure = Error::Connect;
+            let mut ready_failure = None;
+            while let Some((endpoint, attempt)) = attempts.next().await {
+                let outcome = match attempt {
+                    Attempt::Unconnected(outcome, error) => {
+                        failure = preferred_error(failure, error);
+                        outcome
+                    }
+                    Attempt::Conversed(_, Ok(JoinOutcome::Answer(answer))) => {
+                        break 'race (
+                            Ok(JoinOutcome::Answer(answer)),
+                            BootstrapResult::Answer(endpoint),
+                        );
+                    }
+                    Attempt::Conversed(_, Ok(JoinOutcome::Rejected(reason))) => {
+                        break 'race (
+                            Ok(JoinOutcome::Rejected(reason)),
+                            BootstrapResult::Rejected(endpoint, reason),
+                        );
+                    }
+                    Attempt::Conversed(_, Ok(JoinOutcome::Busy)) => {
+                        busy = true;
+                        EndpointOutcome::Busy
+                    }
+                    Attempt::Conversed(_, Ok(JoinOutcome::Full)) => {
+                        full = true;
+                        EndpointOutcome::Full
+                    }
+                    Attempt::Conversed(true, Err(error)) => {
+                        ready_failure = Some(
+                            ready_failure.map_or(error, |current| preferred_error(current, error)),
+                        );
+                        EndpointOutcome::Failed(error)
+                    }
+                    Attempt::Conversed(false, Err(error)) => {
+                        failure = preferred_error(failure, error);
+                        EndpointOutcome::Failed(error)
+                    }
+                };
+                diagnostics.push(Diagnostic::JoinEndpoint { endpoint, outcome });
+            }
+            if let Some(error) = ready_failure {
+                (Err(error), failed_result(error))
+            } else if full {
+                (Ok(JoinOutcome::Full), BootstrapResult::Full)
+            } else if busy {
+                (Ok(JoinOutcome::Busy), BootstrapResult::Busy)
+            } else {
+                (Err(failure), failed_result(failure))
+            }
+        };
+        // Endpoints without a join_endpoint line were cancelled when the winner answered.
+        diagnostics.push(Diagnostic::BootstrapResult(result));
+        Diagnosed { value, diagnostics }
+    }
+
+    fn attempts(
+        &self,
+        offer: String,
+    ) -> Result<FuturesUnordered<impl Future<Output = (SocketAddrV4, Attempt)>>, Error> {
         if offer.is_empty() || offer.len() > MAX_PAYLOAD_LEN {
             return Err(Error::Malformed);
         }
         let connect_deadline = tokio::time::Instant::now() + self.settings.connect_timeout;
-        let mut attempts = FuturesUnordered::new();
-        for endpoint in self.capability.endpoints() {
+        let attempts = FuturesUnordered::new();
+        for &endpoint in self.capability.endpoints() {
             let joiner = self.clone();
             let offer = offer.clone();
-            let endpoint = SocketAddr::V4(*endpoint);
             let nonce = fresh_nonzero()?;
             attempts.push(async move {
                 let mut stream =
@@ -920,41 +986,26 @@ impl Joiner {
                         .await
                     {
                         Ok(Ok(stream)) => stream,
-                        Ok(Err(_)) => return (false, Err(Error::Connect)),
-                        Err(_) => return (false, Err(Error::Timeout)),
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                            let refused =
+                                Attempt::Unconnected(EndpointOutcome::Refused, Error::Connect);
+                            return (endpoint, refused);
+                        }
+                        Ok(Err(error)) => {
+                            let outcome = EndpointOutcome::ConnectFailed(error.raw_os_error());
+                            return (endpoint, Attempt::Unconnected(outcome, Error::Connect));
+                        }
+                        Err(_) => {
+                            let timed_out =
+                                Attempt::Unconnected(EndpointOutcome::TimedOut, Error::Timeout);
+                            return (endpoint, timed_out);
+                        }
                     };
-                joiner.converse(&mut stream, &offer, nonce).await
+                let (reached_ready, result) = joiner.converse(&mut stream, &offer, nonce).await;
+                (endpoint, Attempt::Conversed(reached_ready, result))
             });
         }
-
-        let mut busy = false;
-        let mut full = false;
-        let mut failure = Error::Connect;
-        let mut ready_failure = None;
-        while let Some((reached_ready, result)) = attempts.next().await {
-            match result {
-                Ok(answer @ JoinOutcome::Answer(_)) | Ok(answer @ JoinOutcome::Rejected(_)) => {
-                    return Ok(answer);
-                }
-                Ok(JoinOutcome::Busy) => busy = true,
-                Ok(JoinOutcome::Full) => full = true,
-                Err(error) if reached_ready => {
-                    ready_failure = Some(
-                        ready_failure.map_or(error, |current| preferred_error(current, error)),
-                    );
-                }
-                Err(error) => failure = preferred_error(failure, error),
-            }
-        }
-        if let Some(error) = ready_failure {
-            Err(error)
-        } else if full {
-            Ok(JoinOutcome::Full)
-        } else if busy {
-            Ok(JoinOutcome::Busy)
-        } else {
-            Err(failure)
-        }
+        Ok(attempts)
     }
 
     async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1290,6 +1341,19 @@ impl fmt::Display for AcceptedConnection {
     }
 }
 
+enum Attempt {
+    Unconnected(EndpointOutcome, Error),
+    Conversed(bool, Result<JoinOutcome, Error>),
+}
+
+fn failed_result(error: Error) -> BootstrapResult {
+    match error {
+        Error::Connect => BootstrapResult::Unreachable,
+        Error::Timeout => BootstrapResult::TimedOut,
+        _ => BootstrapResult::Failed,
+    }
+}
+
 fn preferred_error(current: Error, candidate: Error) -> Error {
     let priority = |error| match error {
         Error::Authentication => 5,
@@ -1351,7 +1415,7 @@ fn fresh_nonzero() -> Result<[u8; 32], Error> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     Malformed,
     Authentication,
     Protocol,
@@ -1804,7 +1868,7 @@ mod tests {
         });
         let joiner = test_joiner(capability.clone());
         assert!(matches!(
-            joiner.offer("offer".to_owned()).await.unwrap(),
+            joiner.offer("offer".to_owned()).await.value.unwrap(),
             JoinOutcome::Busy
         ));
         assert!(matches!(
@@ -1834,6 +1898,7 @@ mod tests {
             test_joiner(capability)
                 .offer("offer".to_owned())
                 .await
+                .value
                 .unwrap(),
             JoinOutcome::Full
         ));
@@ -1868,6 +1933,7 @@ mod tests {
             test_joiner(capability)
                 .offer("offer".to_owned())
                 .await
+                .value
                 .unwrap(),
             JoinOutcome::Rejected(RejectReason::UnsupportedSdp)
         ));
@@ -1920,6 +1986,7 @@ mod tests {
         let outcome = test_joiner(capability)
             .offer("authenticated offer".to_owned())
             .await
+            .value
             .unwrap();
 
         assert_eq!(outcome.into_answer().unwrap(), "authenticated answer");
@@ -1965,6 +2032,7 @@ mod tests {
             test_joiner(capability)
                 .offer("authenticated offer".to_owned())
                 .await
+                .value
                 .unwrap(),
             JoinOutcome::Full
         ));
@@ -2009,6 +2077,7 @@ mod tests {
         let outcome = test_joiner(capability)
             .offer("authenticated offer".to_owned())
             .await
+            .value
             .unwrap();
 
         assert_eq!(outcome.into_answer().unwrap(), "authenticated answer");
@@ -2071,7 +2140,8 @@ mod tests {
 
         let outcome = test_joiner_with_settings(capability, settings)
             .offer("authenticated offer".to_owned())
-            .await;
+            .await
+            .value;
 
         assert!(matches!(outcome, Err(Error::Timeout | Error::Io)));
         assert!(matches!(first_task.await.unwrap(), Err(Error::Timeout)));
@@ -2079,6 +2149,108 @@ mod tests {
             second_task.await.unwrap().unwrap(),
             MinterOutcome::Busy
         ));
+    }
+
+    #[tokio::test]
+    async fn winner_is_named_without_waiting_for_a_silent_endpoint() {
+        let refused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = v4(refused_listener.local_addr().unwrap());
+        let silent = v4(silent_listener.local_addr().unwrap());
+        let answering = v4(answering_listener.local_addr().unwrap());
+        drop(refused_listener);
+        let capability = Capability::mint([refused, silent, answering]).unwrap();
+        let (silent_accepted, accepted) = tokio::sync::oneshot::channel();
+        let silent_task = tokio::spawn(async move {
+            let (mut stream, _) = silent_listener.accept().await.unwrap();
+            silent_accepted.send(()).unwrap();
+            stream.read_to_end(&mut Vec::new()).await
+        });
+        let server = BootstrapServer::with_settings(
+            answering_listener,
+            capability.clone(),
+            Admission::new(),
+            test_settings(),
+        );
+        let server_task = tokio::spawn(async move {
+            let Accepted::Connection(connection) = server.accept().await.unwrap() else {
+                panic!("connection expected")
+            };
+            connection
+                .handle(|_, _| async {
+                    accepted.await.unwrap();
+                    Ok("authenticated answer".to_owned())
+                })
+                .await
+        });
+        let patient = Settings {
+            max_open_connections: 8,
+            connect_timeout: Duration::from_secs(10),
+            io_timeout: Duration::from_secs(10),
+            reservation_timeout: Duration::from_secs(10),
+        };
+
+        let started = Instant::now();
+        let Diagnosed { value, diagnostics } =
+            test_joiner_with_settings(capability.clone(), patient)
+                .offer("authenticated offer".to_owned())
+                .await;
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            value.unwrap().into_answer().unwrap(),
+            "authenticated answer"
+        );
+        assert_eq!(
+            diagnostics,
+            [
+                Diagnostic::JoinEndpoint {
+                    endpoint: refused,
+                    outcome: EndpointOutcome::Refused,
+                },
+                Diagnostic::BootstrapResult(BootstrapResult::Answer(answering)),
+            ]
+        );
+        assert!(matches!(
+            server_task.await.unwrap().unwrap(),
+            MinterOutcome::Answered(_)
+        ));
+        timeout(Duration::from_secs(1), silent_task)
+            .await
+            .expect("the silent connection stayed open after the winner answered")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_refused_endpoint_is_recorded_before_an_unreachable_result() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let capability = Capability::mint([
+            v4(first.local_addr().unwrap()),
+            v4(second.local_addr().unwrap()),
+        ])
+        .unwrap();
+        drop((first, second));
+
+        let Diagnosed { value, diagnostics } = test_joiner(capability.clone())
+            .offer("offer".to_owned())
+            .await;
+
+        assert!(matches!(value, Err(Error::Connect)));
+        let endpoints = capability.endpoints();
+        assert_eq!(diagnostics.len(), endpoints.len() + 1);
+        for endpoint in endpoints {
+            assert!(diagnostics.contains(&Diagnostic::JoinEndpoint {
+                endpoint: *endpoint,
+                outcome: EndpointOutcome::Refused,
+            }));
+        }
+        assert_eq!(
+            diagnostics.last(),
+            Some(&Diagnostic::BootstrapResult(BootstrapResult::Unreachable))
+        );
     }
 
     #[tokio::test]
@@ -2112,6 +2284,7 @@ mod tests {
         let outcome = test_joiner(capability)
             .offer("authenticated offer".to_owned())
             .await
+            .value
             .unwrap();
         let after = Instant::now();
         let JoinOutcome::Answer(answer) = outcome else {
@@ -2322,6 +2495,7 @@ mod tests {
             test_joiner_with_settings(wrong_capability, settings)
                 .offer("offer".to_owned())
                 .await
+                .value
                 .is_err()
         );
         assert!(matches!(task.await.unwrap(), Err(Error::Authentication)));
@@ -2531,6 +2705,7 @@ mod tests {
             joiner
                 .offer("first offer".to_owned())
                 .await
+                .value
                 .unwrap()
                 .into_answer(),
             Some("first answer".to_owned())
@@ -2554,7 +2729,11 @@ mod tests {
                 .await
         });
         assert!(matches!(
-            joiner.offer("waiting offer".to_owned()).await.unwrap(),
+            joiner
+                .offer("waiting offer".to_owned())
+                .await
+                .value
+                .unwrap(),
             JoinOutcome::Busy
         ));
         assert!(matches!(
@@ -2588,6 +2767,7 @@ mod tests {
             joiner
                 .offer("waiting offer".to_owned())
                 .await
+                .value
                 .unwrap()
                 .into_answer(),
             Some("replacement answer".to_owned())

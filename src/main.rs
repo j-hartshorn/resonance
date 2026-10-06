@@ -26,6 +26,7 @@ use headless::events::{
 };
 use headless::sink::Sink;
 use headless::source::Source;
+use net::direct::{Diagnosed, Diagnostic};
 use tuning::{PLAYOUT_RING_MS, fft_length, samples_at_rate};
 
 #[tokio::main(flavor = "current_thread")]
@@ -138,7 +139,6 @@ async fn run_direct_headless(
         )
         .and_then(|()| events.flush())
         .map_err(|error| HeadlessDirectError::Events(error).message())?;
-    let events = Some(events);
     let source = Source::load(source_path).map_err(|error| error.message(source_path))?;
     let tap_capacity = tuning::MIN_RING_CAPACITY.max(fft_length(48_000));
     let LiveCore {
@@ -180,9 +180,10 @@ async fn run_direct_headless(
         DirectMode::Mint(path) => {
             let (prepared, minted) = match net::direct::prepare_mint(input) {
                 Ok(prepared) => prepared,
-                Err(error) => {
+                Err(Diagnosed { value, diagnostics }) => {
                     let _ = sink.close();
-                    return Err(format!("Could not prepare the direct link: {error}."));
+                    write_setup_diagnostics(&mut events, &diagnostics);
+                    return Err(format!("Could not prepare the direct link: {value}."));
                 }
             };
             headless::direct::run_minter(
@@ -192,7 +193,7 @@ async fn run_direct_headless(
                 path.clone(),
                 source,
                 sink,
-                events,
+                Some(events),
                 underruns,
             )
             .await
@@ -201,14 +202,21 @@ async fn run_direct_headless(
         DirectMode::Join(path) => {
             let handle = match net::direct::join_file(input, path) {
                 Ok(handle) => handle,
-                Err(error) => {
+                Err(Diagnosed { value, diagnostics }) => {
                     let _ = sink.close();
-                    return Err(format!("Could not join the direct link: {error}."));
+                    write_setup_diagnostics(&mut events, &diagnostics);
+                    return Err(format!("Could not join the direct link: {value}."));
                 }
             };
-            headless::direct::run_joiner(start, handle, source, sink, events, underruns)
+            headless::direct::run_joiner(start, handle, source, sink, Some(events), underruns)
                 .await
                 .map_err(|error| error.message())
         }
     }
+}
+
+fn write_setup_diagnostics<W: io::Write>(events: &mut EventWriter<W>, diagnostics: &[Diagnostic]) {
+    let _ = events
+        .diagnostics(Instant::now(), diagnostics)
+        .and_then(|()| events.flush());
 }

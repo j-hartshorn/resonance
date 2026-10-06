@@ -81,11 +81,18 @@ pub(crate) async fn run_joiner<W: io::Write>(
 }
 
 fn publish_and_activate<W: io::Write>(
-    prepared: PreparedMinter,
+    mut prepared: PreparedMinter,
     minted: MintedCapability,
     link_path: &Path,
     events: &mut Option<EventWriter<W>>,
 ) -> Result<(DirectHandle, PublishedLink), HeadlessDirectError> {
+    let diagnostics = prepared.drain_diagnostics();
+    if let Some(events) = events.as_mut() {
+        events
+            .diagnostics(Instant::now(), &diagnostics)
+            .and_then(|()| events.flush())
+            .map_err(HeadlessDirectError::Events)?;
+    }
     minted
         .replace_file(link_path)
         .map_err(HeadlessDirectError::Publish)?;
@@ -94,19 +101,15 @@ fn publish_and_activate<W: io::Write>(
         path: link_path.to_path_buf(),
         cleanup: true,
     };
-    if let Some(events) = events.as_mut() {
-        if let Err(error) = events.link_minted(Instant::now()) {
-            return Err(cleanup_after_failure(
-                published,
-                HeadlessDirectError::Events(error),
-            ));
-        }
-        if let Err(error) = events.flush() {
-            return Err(cleanup_after_failure(
-                published,
-                HeadlessDirectError::Events(error),
-            ));
-        }
+    if let Some(events) = events.as_mut()
+        && let Err(error) = events
+            .link_minted(Instant::now())
+            .and_then(|()| events.flush())
+    {
+        return Err(cleanup_after_failure(
+            published,
+            HeadlessDirectError::Events(error),
+        ));
     }
     let handle = match prepared.activate_one_session() {
         Ok(handle) => handle,
@@ -214,6 +217,17 @@ async fn run<W: io::Write>(
     loop {
         ticker.tick().await;
         let now = Instant::now();
+        let diagnostics = handle.drain_diagnostics();
+        if let Some(writer) = events.as_mut()
+            && let Err(error) = writer.diagnostics(now, &diagnostics)
+        {
+            return finish(
+                Err(HeadlessDirectError::Events(error)),
+                handle,
+                sink,
+                events,
+            );
+        }
         let worker_events = handle.drain_events();
         let step = lifecycle.observe(
             now,
@@ -1002,7 +1016,7 @@ mod tests {
         let fixture = Fixture::new("unwritable");
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o500)).unwrap();
         let destination = fixture.path().join("link");
-        let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
+        let (prepared, minted) = prepare_mint_loopback(partially_bindable_input()).unwrap();
         let endpoint = minted.endpoint();
         let start = Instant::now();
         let mut events = Some(EventWriter::new(start, Vec::new()));
@@ -1011,7 +1025,7 @@ mod tests {
 
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(result, Err(HeadlessDirectError::Publish(_))));
-        assert!(events.unwrap().into_inner().is_empty());
+        assert_setup_diagnostics_without_link_minted(&events.unwrap().into_inner(), endpoint);
         assert!(!destination.exists());
         assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err());
     }
@@ -1084,7 +1098,7 @@ mod tests {
         let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
         let endpoint = minted.endpoint();
         let start = Instant::now();
-        let mut events = Some(EventWriter::new(start, FlushFailure));
+        let mut events = Some(EventWriter::new(start, FlushFailure::default()));
 
         let result = publish_and_activate(prepared, minted, &destination, &mut events);
 
@@ -1100,7 +1114,7 @@ mod tests {
         let destination = fixture.path().join("link");
         fs::write(&target, b"owned by somebody else").unwrap();
         symlink(&target, &destination).unwrap();
-        let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
+        let (prepared, minted) = prepare_mint_loopback(partially_bindable_input()).unwrap();
         let endpoint = minted.endpoint();
         let start = Instant::now();
         let mut events = Some(EventWriter::new(start, Vec::new()));
@@ -1108,7 +1122,7 @@ mod tests {
         let result = publish_and_activate(prepared, minted, &destination, &mut events);
 
         assert!(matches!(result, Err(HeadlessDirectError::Publish(_))));
-        assert!(events.unwrap().into_inner().is_empty());
+        assert_setup_diagnostics_without_link_minted(&events.unwrap().into_inner(), endpoint);
         assert_eq!(fs::read(&target).unwrap(), b"owned by somebody else");
         assert!(
             fs::symlink_metadata(&destination)
@@ -1168,6 +1182,18 @@ mod tests {
         }
     }
 
+    fn assert_setup_diagnostics_without_link_minted(bytes: &[u8], endpoint: SocketAddr) {
+        let log = String::from_utf8(bytes.to_vec()).unwrap();
+        let events: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.split('"').nth(3))
+            .collect();
+        assert_eq!(events, ["addresses", "bind_failed", "link_endpoints"]);
+        assert!(log.contains("\"addresses\":[\"127.0.0.1\",\"192.0.2.1\"]"));
+        assert!(log.contains("\"address\":\"192.0.2.1\",\"socket\":\"udp\""));
+        assert!(log.contains(&format!("\"endpoints\":[\"{endpoint}\"]")));
+    }
+
     fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
         haystack
             .windows(needle.len())
@@ -1223,14 +1249,19 @@ mod tests {
         }
     }
 
-    struct FlushFailure;
+    #[derive(Default)]
+    struct FlushFailure(Vec<u8>);
 
     impl io::Write for FlushFailure {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            if count_bytes(&self.0, b"\"link_minted\"") == 0 {
+                return Ok(());
+            }
             Err(io::Error::other("injected flush failure"))
         }
     }
@@ -1246,6 +1277,12 @@ mod tests {
             reset,
             playout_overflows: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn partially_bindable_input() -> SessionInput {
+        let mut input = session_input();
+        input.local_addresses.push("192.0.2.1".parse().unwrap());
+        input
     }
 
     struct Fixture(PathBuf);

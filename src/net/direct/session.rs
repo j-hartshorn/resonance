@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::capability::Capability;
+use super::diagnostic::Diagnostic;
 use super::runtime::{
     ConnectionState, DirectError, DirectHandle, JoinError as RuntimeJoinError, SessionInput,
     WorkerError, start_idle,
@@ -157,6 +158,7 @@ trait WorkerPort {
     fn outbound_overflows(&self) -> u64;
     fn playout_overflows(&self) -> u64;
     fn drain_events(&mut self);
+    fn drain_diagnostics(&mut self) -> Vec<Diagnostic>;
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
 }
 
@@ -230,6 +232,10 @@ impl WorkerPort for RuntimeWorker {
 
     fn drain_events(&mut self) {
         self.0.drain_events();
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.0.drain_diagnostics()
     }
 
     fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
@@ -535,6 +541,13 @@ impl DirectSession {
             joiner.apply_activation(activation, true, self.recovery.as_mut());
         }
         project_status(&self.role, worker.status())
+    }
+
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.worker
+            .as_mut()
+            .expect("session worker remains owned")
+            .drain_diagnostics()
     }
 
     pub(crate) fn counters(&self) -> DirectCounters {
@@ -946,6 +959,10 @@ mod tests {
 
         fn drain_events(&mut self) {
             self.0.lock().unwrap().drains += 1;
+        }
+
+        fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+            Vec::new()
         }
 
         fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {

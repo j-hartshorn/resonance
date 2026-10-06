@@ -1,10 +1,14 @@
+use std::fmt::Display;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, BufWriter};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::net::direct::DirectStatus;
+use crate::net::direct::{
+    BootstrapError, BootstrapResult, Diagnostic, DirectStatus, EndpointOutcome, RejectReason,
+    SocketKind,
+};
 
 pub(crate) const GIT_COMMIT: Option<&str> = option_env!("RESONANCE_GIT_COMMIT");
 
@@ -197,6 +201,58 @@ impl<W: io::Write> EventWriter<W> {
         )
     }
 
+    pub(crate) fn diagnostics(
+        &mut self,
+        now: Instant,
+        diagnostics: &[Diagnostic],
+    ) -> io::Result<()> {
+        let t = self.millis(now);
+        for diagnostic in diagnostics {
+            match diagnostic {
+                Diagnostic::Addresses(addresses) => writeln!(
+                    self.out,
+                    "{{\"event\":\"addresses\",\"t\":{t},\"addresses\":{}}}",
+                    json_strings(addresses)
+                ),
+                Diagnostic::BindFailed {
+                    address,
+                    socket,
+                    errno,
+                } => writeln!(
+                    self.out,
+                    "{{\"event\":\"bind_failed\",\"t\":{t},\"address\":\"{address}\",\"socket\":\"{}\"{}}}",
+                    socket_name(*socket),
+                    errno_field(*errno)
+                ),
+                Diagnostic::LinkEndpoints(endpoints) => writeln!(
+                    self.out,
+                    "{{\"event\":\"link_endpoints\",\"t\":{t},\"endpoints\":{}}}",
+                    json_strings(endpoints)
+                ),
+                Diagnostic::JoinStarted(endpoints) => writeln!(
+                    self.out,
+                    "{{\"event\":\"join_started\",\"t\":{t},\"endpoints\":{}}}",
+                    json_strings(endpoints)
+                ),
+                Diagnostic::JoinEndpoint { endpoint, outcome } => writeln!(
+                    self.out,
+                    "{{\"event\":\"join_endpoint\",\"t\":{t},\"endpoint\":\"{endpoint}\",\"outcome\":\"{}\"{}}}",
+                    outcome_name(*outcome),
+                    errno_field(match outcome {
+                        EndpointOutcome::ConnectFailed(errno) => *errno,
+                        _ => None,
+                    })
+                ),
+                Diagnostic::BootstrapResult(result) => writeln!(
+                    self.out,
+                    "{{\"event\":\"bootstrap_result\",\"t\":{t},{}}}",
+                    result_fields(*result)
+                ),
+            }?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
     }
@@ -208,6 +264,67 @@ impl<W: io::Write> EventWriter<W> {
 
     fn millis(&self, now: Instant) -> u128 {
         now.duration_since(self.start).as_millis()
+    }
+}
+
+fn json_strings<T: Display>(items: &[T]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", quoted.join(","))
+}
+
+fn errno_field(errno: Option<i32>) -> String {
+    errno
+        .map(|errno| format!(",\"errno\":{errno}"))
+        .unwrap_or_default()
+}
+
+fn socket_name(socket: SocketKind) -> &'static str {
+    match socket {
+        SocketKind::Udp => "udp",
+        SocketKind::Tcp => "tcp",
+    }
+}
+
+fn outcome_name(outcome: EndpointOutcome) -> &'static str {
+    match outcome {
+        EndpointOutcome::Refused => "refused",
+        EndpointOutcome::TimedOut => "timed_out",
+        EndpointOutcome::ConnectFailed(_) => "connect_failed",
+        EndpointOutcome::Busy => "busy",
+        EndpointOutcome::Full => "full",
+        EndpointOutcome::Failed(BootstrapError::Malformed) => "failed_malformed",
+        EndpointOutcome::Failed(BootstrapError::Authentication) => "failed_authentication",
+        EndpointOutcome::Failed(BootstrapError::Protocol) => "failed_protocol",
+        EndpointOutcome::Failed(BootstrapError::Timeout) => "failed_timeout",
+        EndpointOutcome::Failed(BootstrapError::Connect) => "failed_connect",
+        EndpointOutcome::Failed(BootstrapError::Io) => "failed_io",
+        EndpointOutcome::Failed(BootstrapError::Random) => "failed_random",
+        EndpointOutcome::Failed(BootstrapError::ReservationExpired) => "failed_reservation_expired",
+    }
+}
+
+fn result_fields(result: BootstrapResult) -> String {
+    match result {
+        BootstrapResult::Answer(endpoint) => {
+            format!("\"result\":\"answer\",\"endpoint\":\"{endpoint}\"")
+        }
+        BootstrapResult::Rejected(endpoint, reason) => format!(
+            "\"result\":\"rejected\",\"endpoint\":\"{endpoint}\",\"reason\":\"{}\"",
+            reason_name(reason)
+        ),
+        BootstrapResult::Busy => "\"result\":\"busy\"".to_owned(),
+        BootstrapResult::Full => "\"result\":\"full\"".to_owned(),
+        BootstrapResult::Unreachable => "\"result\":\"unreachable\"".to_owned(),
+        BootstrapResult::TimedOut => "\"result\":\"timed_out\"".to_owned(),
+        BootstrapResult::Failed => "\"result\":\"failed\"".to_owned(),
+    }
+}
+
+fn reason_name(reason: RejectReason) -> &'static str {
+    match reason {
+        RejectReason::MalformedSdp => "malformed_sdp",
+        RejectReason::UnsupportedSdp => "unsupported_sdp",
+        RejectReason::LocalSetup => "local_setup",
     }
 }
 
@@ -268,7 +385,7 @@ mod tests {
     }
 
     // A strict test-only parser for the writer's flat objects: string keys, and
-    // values that are strings, unsigned integers, or booleans.
+    // values that are strings, unsigned integers, booleans, or arrays of strings.
     fn parse_json_object(text: &str) -> Vec<(String, String)> {
         fn parse_string(rest: &str) -> (String, &str) {
             let rest = rest.strip_prefix('"').expect("expected opening quote");
@@ -282,12 +399,16 @@ mod tests {
         loop {
             let (key, after_key) = parse_string(rest);
             rest = after_key.strip_prefix(':').expect("expected :");
-            let value_len = rest
-                .find([',', '}'])
-                .expect("unterminated value before , or }");
+            let value_len = if rest.starts_with('[') {
+                rest.find(']').expect("unterminated array") + 1
+            } else {
+                rest.find([',', '}'])
+                    .expect("unterminated value before , or }")
+            };
             let value = &rest[..value_len];
             assert!(
-                value == "true"
+                is_string_array(value)
+                    || value == "true"
                     || value == "false"
                     || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
                     || (value.starts_with('"') && value.ends_with('"') && value.len() >= 2),
@@ -304,6 +425,22 @@ mod tests {
         }
         assert!(rest.is_empty(), "trailing bytes after object: {rest:?}");
         pairs
+    }
+
+    fn is_string_array(value: &str) -> bool {
+        let Some(items) = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        else {
+            return false;
+        };
+        items.is_empty()
+            || items.split(',').all(|item| {
+                item.len() >= 2
+                    && item.starts_with('"')
+                    && item.ends_with('"')
+                    && !item[1..item.len() - 1].contains(['"', '\\'])
+            })
     }
 
     fn assert_json_line(line: &[u8]) {
@@ -485,6 +622,188 @@ mod tests {
         assert_eq!(String::from_utf8(buf).unwrap(), expected);
     }
 
+    const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
+
+    fn loopback(port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    fn every_diagnostic_family() -> Vec<Diagnostic> {
+        vec![
+            Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST, LAN]),
+            Diagnostic::BindFailed {
+                address: LAN,
+                socket: SocketKind::Udp,
+                errno: Some(49),
+            },
+            Diagnostic::LinkEndpoints(vec![loopback(5000), SocketAddrV4::new(LAN, 5001)]),
+            Diagnostic::JoinStarted(vec![loopback(5000)]),
+            Diagnostic::JoinEndpoint {
+                endpoint: loopback(5000),
+                outcome: EndpointOutcome::ConnectFailed(Some(65)),
+            },
+            Diagnostic::BootstrapResult(BootstrapResult::Answer(loopback(5001))),
+        ]
+    }
+
+    #[test]
+    fn address_and_link_diagnostic_lines_are_byte_exact() {
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            writer
+                .diagnostics(
+                    start + Duration::from_millis(4),
+                    &[
+                        Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST, LAN]),
+                        Diagnostic::BindFailed {
+                            address: LAN,
+                            socket: SocketKind::Udp,
+                            errno: Some(49),
+                        },
+                        Diagnostic::BindFailed {
+                            address: LAN,
+                            socket: SocketKind::Tcp,
+                            errno: None,
+                        },
+                        Diagnostic::LinkEndpoints(vec![
+                            loopback(5000),
+                            SocketAddrV4::new(LAN, 5001),
+                        ]),
+                        Diagnostic::JoinStarted(vec![loopback(5000)]),
+                    ],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"event\":\"addresses\",\"t\":4,\"addresses\":[\"127.0.0.1\",\"192.168.1.20\"]}\n\
+             {\"event\":\"bind_failed\",\"t\":4,\"address\":\"192.168.1.20\",\"socket\":\"udp\",\"errno\":49}\n\
+             {\"event\":\"bind_failed\",\"t\":4,\"address\":\"192.168.1.20\",\"socket\":\"tcp\"}\n\
+             {\"event\":\"link_endpoints\",\"t\":4,\"endpoints\":[\"127.0.0.1:5000\",\"192.168.1.20:5001\"]}\n\
+             {\"event\":\"join_started\",\"t\":4,\"endpoints\":[\"127.0.0.1:5000\"]}\n"
+        );
+    }
+
+    #[test]
+    fn join_endpoint_lines_are_byte_exact_for_every_outcome() {
+        let start = Instant::now();
+        let outcomes = [
+            (EndpointOutcome::Refused, "\"outcome\":\"refused\""),
+            (EndpointOutcome::TimedOut, "\"outcome\":\"timed_out\""),
+            (
+                EndpointOutcome::ConnectFailed(Some(65)),
+                "\"outcome\":\"connect_failed\",\"errno\":65",
+            ),
+            (
+                EndpointOutcome::ConnectFailed(None),
+                "\"outcome\":\"connect_failed\"",
+            ),
+            (EndpointOutcome::Busy, "\"outcome\":\"busy\""),
+            (EndpointOutcome::Full, "\"outcome\":\"full\""),
+            (
+                EndpointOutcome::Failed(BootstrapError::Malformed),
+                "\"outcome\":\"failed_malformed\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Authentication),
+                "\"outcome\":\"failed_authentication\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Protocol),
+                "\"outcome\":\"failed_protocol\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Timeout),
+                "\"outcome\":\"failed_timeout\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Connect),
+                "\"outcome\":\"failed_connect\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Io),
+                "\"outcome\":\"failed_io\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::Random),
+                "\"outcome\":\"failed_random\"",
+            ),
+            (
+                EndpointOutcome::Failed(BootstrapError::ReservationExpired),
+                "\"outcome\":\"failed_reservation_expired\"",
+            ),
+        ];
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            let diagnostics: Vec<_> = outcomes
+                .iter()
+                .map(|&(outcome, _)| Diagnostic::JoinEndpoint {
+                    endpoint: loopback(5000),
+                    outcome,
+                })
+                .collect();
+            writer
+                .diagnostics(start + Duration::from_millis(6), &diagnostics)
+                .unwrap();
+        }
+        let expected: String = outcomes
+            .iter()
+            .map(|(_, fields)| {
+                format!(
+                    "{{\"event\":\"join_endpoint\",\"t\":6,\"endpoint\":\"127.0.0.1:5000\",{fields}}}\n"
+                )
+            })
+            .collect();
+        assert_eq!(String::from_utf8(buf).unwrap(), expected);
+    }
+
+    #[test]
+    fn bootstrap_result_lines_are_byte_exact_for_every_result() {
+        let start = Instant::now();
+        let results = [
+            (
+                BootstrapResult::Answer(loopback(5001)),
+                "\"result\":\"answer\",\"endpoint\":\"127.0.0.1:5001\"",
+            ),
+            (
+                BootstrapResult::Rejected(loopback(5001), RejectReason::MalformedSdp),
+                "\"result\":\"rejected\",\"endpoint\":\"127.0.0.1:5001\",\"reason\":\"malformed_sdp\"",
+            ),
+            (
+                BootstrapResult::Rejected(loopback(5001), RejectReason::UnsupportedSdp),
+                "\"result\":\"rejected\",\"endpoint\":\"127.0.0.1:5001\",\"reason\":\"unsupported_sdp\"",
+            ),
+            (
+                BootstrapResult::Rejected(loopback(5001), RejectReason::LocalSetup),
+                "\"result\":\"rejected\",\"endpoint\":\"127.0.0.1:5001\",\"reason\":\"local_setup\"",
+            ),
+            (BootstrapResult::Busy, "\"result\":\"busy\""),
+            (BootstrapResult::Full, "\"result\":\"full\""),
+            (BootstrapResult::Unreachable, "\"result\":\"unreachable\""),
+            (BootstrapResult::TimedOut, "\"result\":\"timed_out\""),
+            (BootstrapResult::Failed, "\"result\":\"failed\""),
+        ];
+        let mut buf = Vec::new();
+        {
+            let mut writer = EventWriter::new(start, &mut buf);
+            let diagnostics: Vec<_> = results
+                .iter()
+                .map(|&(result, _)| Diagnostic::BootstrapResult(result))
+                .collect();
+            writer
+                .diagnostics(start + Duration::from_millis(8), &diagnostics)
+                .unwrap();
+        }
+        let expected: String = results
+            .iter()
+            .map(|(_, fields)| format!("{{\"event\":\"bootstrap_result\",\"t\":8,{fields}}}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(buf).unwrap(), expected);
+    }
+
     #[test]
     fn timestamp_is_elapsed_millis_from_injected_instant() {
         let start = Instant::now();
@@ -517,9 +836,12 @@ mod tests {
             writer.peer_lost(start).unwrap();
             writer.peer_muted(start, true).unwrap();
             writer.stats(start, 1, 2, 3, 4, 5).unwrap();
+            writer
+                .diagnostics(start, &every_diagnostic_family())
+                .unwrap();
         }
         let lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines.len(), 9 + every_diagnostic_family().len());
         for line in lines {
             assert_json_line(line);
         }
