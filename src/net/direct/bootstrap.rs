@@ -584,6 +584,40 @@ impl Reservation {
         )
     }
 
+    pub(super) fn replacing(
+        occupancy: &Occupancy,
+        now: Instant,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let admission = occupancy.admission.clone();
+        let mut inner = admission
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !matches!(
+            inner.state,
+            AdmissionState::Occupied { generation } if generation == occupancy.generation
+        ) {
+            return Err(Error::ReservationExpired);
+        }
+        let lease = ReservationLease {
+            generation: inner.next_generation,
+            deadline: now + timeout,
+        };
+        inner.next_generation = inner.next_generation.wrapping_add(1);
+        inner.state = AdmissionState::Reserved {
+            generation: lease.generation,
+            deadline: Some(lease.deadline),
+        };
+        drop(inner);
+        Ok(Self {
+            admission,
+            generation: lease.generation,
+            lease: Some(lease),
+            active: true,
+        })
+    }
+
     pub(super) fn commit(mut self, now: Instant) -> Result<Occupancy, Error> {
         let Some(lease) = self.lease else {
             return Err(Error::ReservationExpired);
@@ -3065,5 +3099,28 @@ mod tests {
                 u8::from_str_radix(pair, 16).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_replacement_takes_the_seat_without_ever_leaving_it_vacant() {
+        let admission = Admission::new();
+        let now = Instant::now();
+        let lost = admission
+            .reserve(now, Duration::from_secs(10))
+            .unwrap()
+            .commit(now)
+            .unwrap();
+
+        let replacement = Reservation::replacing(&lost, now, Duration::from_secs(10)).unwrap();
+        drop(lost);
+
+        assert!(matches!(
+            admission.reserve(now, Duration::from_secs(10)),
+            Err(Refusal::Busy)
+        ));
+        let occupancy = replacement.commit(now).unwrap();
+        assert_eq!(admission.status(now), AdmissionStatus::Occupied);
+        assert!(Reservation::replacing(&occupancy, now, Duration::ZERO).is_ok());
+        assert_eq!(admission.status(now), AdmissionStatus::Vacant);
     }
 }

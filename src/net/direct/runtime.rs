@@ -3,8 +3,7 @@ use std::fs::File;
 use std::future::poll_fn;
 use std::io::{self, Read};
 use std::net::{
-    IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener,
-    UdpSocket as StdUdpSocket,
+    Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -65,7 +64,7 @@ const PUBLIC_REFRESH: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const PUBLIC_REFRESH: Duration = Duration::from_millis(50);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-pub(super) const REPLY_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const REPLY_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) const DEFAULT_STUN_SERVERS: [&str; 2] =
     ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
@@ -129,9 +128,6 @@ pub(crate) enum WorkerEvent {
         attempt_id: AttemptId,
         muted: bool,
     },
-    ReplyFailed {
-        attempt_id: AttemptId,
-    },
     Closed {
         attempt_id: AttemptId,
     },
@@ -152,6 +148,13 @@ impl LocalAddresses {
         match self {
             Self::Fixed(addresses) => Ok(addresses.clone()),
             Self::Discovered => discover_ipv4_addresses(),
+        }
+    }
+
+    fn default_route(&self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Fixed(addresses) => addresses.first().copied(),
+            Self::Discovered => default_route_address().filter(|address| !address.is_loopback()),
         }
     }
 }
@@ -389,19 +392,26 @@ impl fmt::Display for MintedCapability {
     }
 }
 
-pub(crate) struct ReplyCode(String);
+pub(crate) struct ReplyCode {
+    text: String,
+    expires: Instant,
+}
 
 impl ReplyCode {
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    pub(crate) fn expires(&self) -> Instant {
+        self.expires
     }
 
     pub(crate) fn replace_file(&self, destination: &Path) -> Result<(), FileError> {
-        capability::replace_file(&self.0, destination, || {})
+        capability::replace_file(&self.text, destination, || {})
     }
 
     pub(crate) fn cleanup_file(&self, destination: &Path) -> Result<Cleanup, FileError> {
-        capability::cleanup_file(&self.0, destination, |_| {}, |_| {})
+        capability::cleanup_file(&self.text, destination, |_| {}, |_| {})
     }
 }
 
@@ -841,6 +851,12 @@ impl DirectHandle {
             .is_some_and(|worker| worker.state.contacted.load(Ordering::Acquire))
     }
 
+    pub(crate) fn lacks_public_address(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(Handle::lacks_public_address)
+    }
+
     pub(crate) fn network_changed(&self) -> bool {
         self.worker.as_ref().is_some_and(Handle::network_changed)
     }
@@ -859,18 +875,6 @@ impl DirectHandle {
             return Err(ReplyError::NotListening);
         };
         let reply = Reply::parse(code, link).map_err(|_| ReplyError::Invalid)?;
-        if self.interrupted() {
-            self.worker()
-                .and_then(|worker| worker.request_value(Command::ReleaseInterrupted))
-                .map_err(|_| ReplyError::Setup)?;
-        }
-        let reservation = signalling
-            .admission
-            .reserve(Instant::now(), timeout)
-            .map_err(|refusal| match refusal {
-                Refusal::Busy => ReplyError::Busy,
-                Refusal::Full => ReplyError::Full,
-            })?;
         let offer = sdp::rebuild_offer(
             reply.media(),
             &reply.credentials(link, Role::Joiner),
@@ -881,7 +885,8 @@ impl DirectHandle {
         worker
             .send(Command::AcceptReply {
                 role_id: worker.state.role_id(),
-                reservation,
+                admission: signalling.admission.clone(),
+                timeout,
                 offer,
                 credentials: reply.credentials(link, Role::Minter),
                 reply: sender,
@@ -986,6 +991,7 @@ pub(super) struct Handle {
     outbound_overflows: Arc<AtomicU64>,
     playout_overflows: Arc<AtomicU64>,
     address_source: LocalAddresses,
+    default_route: Option<Ipv4Addr>,
     local_addresses: Vec<SocketAddr>,
     identity: Option<Identity>,
     public: Option<PublicRoute>,
@@ -1124,12 +1130,14 @@ impl Handle {
     }
 
     fn network_changed(&self) -> bool {
-        let first_address_gone = || {
-            let first = self.local_addresses.first().map(SocketAddr::ip);
-            let current = self.current_addresses().unwrap_or_default();
-            first.is_some_and(|first| !current.iter().any(|address| IpAddr::V4(*address) == first))
-        };
-        self.state.public_changed.load(Ordering::Acquire) || first_address_gone()
+        // Having no route means the network may come back; only a different one is a change.
+        let route = self.address_source.default_route();
+        let route_moved = route.is_some() && route != self.default_route;
+        self.state.public_changed.load(Ordering::Acquire) || route_moved
+    }
+
+    fn lacks_public_address(&self) -> bool {
+        self.public.is_none() && !self.stun_servers.is_empty()
     }
 
     pub(super) fn local_address(&self) -> SocketAddr {
@@ -1182,6 +1190,7 @@ impl Handle {
         self.local_addresses = local_addresses;
         self.identity = Some(identity);
         self.public = public;
+        self.default_route = self.address_source.default_route();
         self.capture_finished = false;
         Ok(())
     }
@@ -1221,8 +1230,11 @@ impl Handle {
         let offer = ValidatedOffer::parse(&self.create_offer()?).map_err(|_| setup())?;
         let mids = offer.mids().ok_or_else(setup)?;
         let reply = Reply::new(nonce, mids, self.media().map_err(|_| setup())?);
-        let code = ReplyCode(reply.encode(&link));
         let expires = Instant::now() + lifetime;
+        let code = ReplyCode {
+            text: reply.encode(&link),
+            expires,
+        };
         self.request_value(|sender| Command::AwaitContact {
             waiting: Box::new(WaitingForContact::new(&link, &reply, expires)),
             reply: sender,
@@ -1579,7 +1591,8 @@ enum Command {
     },
     AcceptReply {
         role_id: RoleId,
-        reservation: Reservation,
+        admission: Admission,
+        timeout: Duration,
         offer: String,
         credentials: IceCreds,
         reply: SyncSender<Result<(), ReplyError>>,
@@ -1588,7 +1601,6 @@ enum Command {
         waiting: Box<WaitingForContact>,
         reply: SyncSender<Result<(), WorkerError>>,
     },
-    ReleaseInterrupted(SyncSender<Result<(), WorkerError>>),
     RetireRole(SyncSender<Result<(), WorkerError>>),
     RetireRoleUnlessSecure(SyncSender<ConditionalRetire>),
     ReplaceAttempt(SyncSender<Result<(), WorkerError>>),
@@ -1790,6 +1802,7 @@ fn start_inner(
         outbound_overflows,
         playout_overflows,
         address_source,
+        default_route: None,
         local_addresses: Vec::new(),
         identity: None,
         public: None,
@@ -2870,14 +2883,6 @@ impl<'a> Core<'a> {
         let mut receive_buffer = vec![0; RECEIVE_BUFFER_LEN];
         let mut receive_cursor = 0;
         loop {
-            if self.reservation_expired() {
-                self.expire_reservation().await?;
-                continue;
-            }
-            if self.readiness_expired() {
-                self.expire_readiness().await?;
-                continue;
-            }
             let wake = if let Some(wake) = self.injected_receive_error() {
                 wake
             } else {
@@ -2959,7 +2964,7 @@ impl<'a> Core<'a> {
 
     async fn handle_deadline(&mut self) -> Result<bool, WorkerError> {
         if self.reservation_expired() {
-            return self.expire_reservation().await.map(|()| true);
+            return self.retire_to_dormant().await.map(|()| true);
         }
         if self.readiness_expired() {
             return self.expire_readiness().await.map(|()| true);
@@ -3056,18 +3061,13 @@ impl<'a> Core<'a> {
         true
     }
 
-    async fn expire_reservation(&mut self) -> Result<(), WorkerError> {
-        self.diagnose_reply_failure();
-        self.retire_to_dormant().await
-    }
-
     fn diagnose_reply_failure(&mut self) {
-        if self.reply_attempt && self.role == Some(Role::Minter) {
+        if self.reply_attempt
+            && self.role == Some(Role::Minter)
+            && self.state.connection() == ConnectionState::Waiting
+        {
             self.diagnose(Diagnostic::ReplyFailed {
                 attempt: self.attempt_id,
-            });
-            self.publish(WorkerEvent::ReplyFailed {
-                attempt_id: self.attempt_id,
             });
         }
     }
@@ -3101,7 +3101,7 @@ impl<'a> Core<'a> {
 
     async fn expire_readiness(&mut self) -> Result<(), WorkerError> {
         if self.role == Some(Role::Minter) {
-            self.expire_reservation().await
+            self.retire_to_dormant().await
         } else {
             Err(error(WorkerErrorCategory::Timeout))
         }
@@ -3125,7 +3125,7 @@ impl<'a> Core<'a> {
                     attempt: self.attempt_id,
                     error: worker_error,
                 });
-                self.expire_reservation().await?;
+                self.retire_to_dormant().await?;
                 Ok(true)
             }
             Err(worker_error) => {
@@ -3157,19 +3157,12 @@ impl<'a> Core<'a> {
                 Ok(true)
             }
             Command::RetireRoleUnlessSecure(reply) => {
-                let result = if self.state.connection() == ConnectionState::SecureReady {
+                let result = if self.state.connection() == ConnectionState::SecureReady
+                    && !self.interrupted
+                {
                     ConditionalRetire::RefusedSecure
                 } else {
                     ConditionalRetire::Attempted(self.retire_role().await)
-                };
-                let _ = reply.send(result);
-                Ok(true)
-            }
-            Command::ReleaseInterrupted(reply) => {
-                let result = if self.interrupted && self.role == Some(Role::Minter) {
-                    self.retire_to_dormant().await
-                } else {
-                    Ok(())
                 };
                 let _ = reply.send(result);
                 Ok(true)
@@ -3366,13 +3359,15 @@ impl<'a> Core<'a> {
             }
             Command::AcceptReply {
                 role_id,
-                reservation,
+                admission,
+                timeout,
                 offer,
                 credentials,
                 reply,
             } => {
                 let result = if role_id == self.role_id && self.role == Some(Role::Minter) {
-                    self.accept_reply(reservation, offer, credentials).await
+                    self.accept_reply(&admission, timeout, offer, credentials)
+                        .await
                 } else {
                     Err(ReplyError::NotListening)
                 };
@@ -3448,7 +3443,6 @@ impl<'a> Core<'a> {
             }
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
-            | Command::ReleaseInterrupted(_)
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
@@ -3559,7 +3553,6 @@ impl<'a> Core<'a> {
             Command::TriggerFatalIo | Command::InvalidateAudioSender => Ok(true),
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
-            | Command::ReleaseInterrupted(_)
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
@@ -3627,7 +3620,8 @@ impl<'a> Core<'a> {
             }
             Command::AcceptReply {
                 role_id,
-                reservation,
+                admission,
+                timeout,
                 offer,
                 credentials,
                 reply,
@@ -3640,7 +3634,9 @@ impl<'a> Core<'a> {
                     return Ok(true);
                 }
                 let _ = self.retire_to_dormant().await;
-                let result = self.accept_reply(reservation, offer, credentials).await;
+                let result = self
+                    .accept_reply(&admission, timeout, offer, credentials)
+                    .await;
                 let _ = reply.send(result);
                 Ok(true)
             }
@@ -3690,7 +3686,6 @@ impl<'a> Core<'a> {
             Command::TriggerFatalIo | Command::InvalidateAudioSender => Ok(true),
             Command::SetMuted { .. }
             | Command::ActivateRole { .. }
-            | Command::ReleaseInterrupted(_)
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
@@ -3806,10 +3801,28 @@ impl<'a> Core<'a> {
 
     async fn accept_reply(
         &mut self,
-        reservation: Reservation,
+        admission: &Admission,
+        timeout: Duration,
         offer: String,
         credentials: IceCreds,
     ) -> Result<(), ReplyError> {
+        let now = Instant::now();
+        let reservation = match self.occupancy.take_if(|_| self.interrupted) {
+            Some(lost) => {
+                let reservation =
+                    Reservation::replacing(&lost, now, timeout).map_err(|_| ReplyError::Setup)?;
+                self.retire_to_dormant()
+                    .await
+                    .map_err(|_| ReplyError::Setup)?;
+                reservation
+            }
+            None => admission
+                .reserve(now, timeout)
+                .map_err(|refusal| match refusal {
+                    Refusal::Busy => ReplyError::Busy,
+                    Refusal::Full => ReplyError::Full,
+                })?,
+        };
         let attempt = self
             .accept_direct_offer(reservation.lease(), offer, Some(credentials))
             .await
@@ -4030,7 +4043,7 @@ impl<'a> Core<'a> {
                         && self.role == Some(Role::Minter)
                         && self.state.connection() == ConnectionState::Waiting =>
                 {
-                    self.expire_reservation().await?;
+                    self.retire_to_dormant().await?;
                     return Ok(true);
                 }
                 EngineEvent::Closed if self.relisten => {
@@ -4249,6 +4262,7 @@ impl<'a> Core<'a> {
         if self.one_session_consumed() {
             return Ok(());
         }
+        self.diagnose_reply_failure();
         let mut result = Ok(());
         if let Some(mut old) = self.engine.take() {
             let _ = old.close();
@@ -5646,6 +5660,7 @@ mod tests {
         wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
 
         assert!(started.elapsed() >= timeout);
+        assert!(!joiner.handle.thread_finished());
         let worker_error = joiner.handle.worker_error().unwrap();
         assert_eq!(worker_error, error(WorkerErrorCategory::Timeout));
         for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
@@ -6474,6 +6489,7 @@ mod tests {
             outbound_overflows: outbound_overflows.clone(),
             playout_overflows: Arc::new(AtomicU64::new(0)),
             address_source: vec![Ipv4Addr::LOCALHOST].into(),
+            default_route: None,
             local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
             identity: None,
             public: None,
@@ -6554,6 +6570,7 @@ mod tests {
             outbound_overflows: Arc::new(AtomicU64::new(0)),
             playout_overflows: Arc::new(AtomicU64::new(0)),
             address_source: vec![Ipv4Addr::LOCALHOST].into(),
+            default_route: None,
             local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
             identity: None,
             public: None,
@@ -6592,6 +6609,7 @@ mod tests {
             outbound_overflows: Arc::new(AtomicU64::new(0)),
             playout_overflows: Arc::new(AtomicU64::new(0)),
             address_source: vec![Ipv4Addr::LOCALHOST].into(),
+            default_route: None,
             local_addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1).into()],
             identity: None,
             public: None,
@@ -8516,6 +8534,7 @@ mod tests {
         minter.accept_reply(new_code.as_str()).unwrap();
         wait_for(|| both_ready(&minter, &returned));
         assert!(!minter.interrupted());
+        wait_for(|| lost.connection() == ConnectionState::Closed);
         for handle in [lost, returned, minter] {
             let _ = handle.shutdown();
         }
@@ -8537,8 +8556,54 @@ mod tests {
         assert!(!handle.network_changed(), "a new link starts afresh");
 
         let worker = handle.worker.as_mut().unwrap();
-        worker.address_source = vec![Ipv4Addr::new(192, 0, 2, 1)].into();
-        assert!(handle.network_changed());
+        worker.address_source = vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 1)].into();
+        assert!(
+            !handle.network_changed(),
+            "an extra address changes nothing"
+        );
+        let worker = handle.worker.as_mut().unwrap();
+        worker.address_source = vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST].into();
+        assert!(handle.network_changed(), "the default route moved");
+        let worker = handle.worker.as_mut().unwrap();
+        worker.address_source = Vec::new().into();
+        assert!(!handle.network_changed(), "offline is not a new network");
         handle.shutdown().value.unwrap();
+    }
+
+    #[test]
+    fn a_retired_expired_code_shuts_down_cleanly() {
+        let (_listener, link) = silent_link();
+        let (input, _) = direct_worker_input();
+        let mut joiner = start_idle(input).unwrap();
+        joiner
+            .create_reply_for(&link, Duration::from_millis(50))
+            .unwrap();
+        wait_for(|| joiner.connection() == ConnectionState::Failed);
+        assert!(!joiner.contacted());
+
+        joiner.retire_role().unwrap();
+
+        joiner.shutdown().value.unwrap();
+    }
+
+    #[test]
+    fn switching_roles_refuses_a_healthy_call_but_leaves_an_interrupted_one() {
+        let (input, _) = direct_worker_input();
+        let (mut minter, link) = mint_loopback(input).unwrap();
+        let (guest, code, _) = waiting_joiner(&link.uri());
+        minter.accept_reply(code.as_str()).unwrap();
+        wait_for(|| both_ready(&minter, &guest));
+
+        assert_eq!(minter.begin_minter(), Err(DirectError::SecurelyConnected));
+        assert!(both_ready(&minter, &guest));
+
+        let worker = minter.worker.as_ref().unwrap();
+        worker.send(Command::PretendInterrupted).unwrap();
+        worker.barrier().unwrap();
+        assert_eq!(minter.begin_minter(), Ok(()));
+        wait_for(|| guest.connection() == ConnectionState::Closed);
+        for handle in [guest, minter] {
+            handle.shutdown().value.unwrap();
+        }
     }
 }

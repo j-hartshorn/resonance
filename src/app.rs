@@ -1122,6 +1122,9 @@ fn notice_message(notice: Notice) -> &'static str {
             "Could not reach your guest. Paste their code again, or ask for a new one."
         }
         Notice::NobodyConnected => "Nobody used your code in time. Join again for a new one.",
+        Notice::NoPublicAddress => {
+            "Could not find your public address. People outside your network may not be able to join. Press l for a new link to try again."
+        }
         Notice::LinkStale => "Your network changed. Press l to share a new link.",
     }
 }

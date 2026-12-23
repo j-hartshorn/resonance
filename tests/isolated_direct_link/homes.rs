@@ -114,6 +114,8 @@ fn the_app_connects_recovers_and_moves_between_homes() {
         homes.exec(&["ip", "-n", "joiner-router", "link", "set", "inside", "down"])?;
         host.wait_for("Reconnecting")?;
         guest.wait_for("Reconnecting")?;
+        sleep(ROUTER_MEMORY);
+        guest.wait_for("Reconnecting")?;
         homes.exec(&["ip", "-n", "joiner-router", "link", "set", "inside", "up"])?;
         host.wait_for("Securely connected")?;
         guest.wait_for("Securely connected")?;
@@ -133,15 +135,10 @@ fn the_app_connects_recovers_and_moves_between_homes() {
         host.wait_for("Relistening")?;
         host.press("q")?;
         host.wait_for("exited 0")?;
-        for (app, codes) in [(&host, [&link, &code]), (&guest, [&code, &moved_code])] {
-            let log = homes.exec(&[
-                "sh",
-                "-c",
-                &format!("cat /tmp/{}/resonance-*.jsonl", app.home),
-            ])?;
-            if log.contains("resonance://") || codes.iter().any(|code| log.contains(*code)) {
-                return Err(format!("{} logged a code", app.home));
-            }
+        let codes = [link, code, moved_code].map(|code| payload(&code));
+        for app in [&host, &guest] {
+            let read_log = format!("cat /tmp/{}/resonance-*.jsonl", app.home);
+            assert_private(app.home, &homes.exec(&["sh", "-c", &read_log])?, &codes)?;
         }
         Ok(())
     });
@@ -200,7 +197,9 @@ impl<'a> App<'a> {
     fn enter_code(&self, key: &str, window: &str, code: &str) -> Result<(), String> {
         self.press(key)?;
         self.wait_for(window)?;
-        self.homes.exec(&["tmux", "set-buffer", code])?;
+        let paste = self.homes.temp.file("paste");
+        fs::write(&paste, code).map_err(|_| "could not write the paste".to_owned())?;
+        self.homes.exec(&["tmux", "load-buffer", "/peer/paste"])?;
         self.homes
             .exec(&["tmux", "paste-buffer", "-p", "-t", self.home])?;
         self.press("Enter")
@@ -212,7 +211,7 @@ impl<'a> App<'a> {
 
     fn wait_for_code(&self, kind: &str) -> Result<String, String> {
         let prefix = format!("resonance://{kind}/");
-        self.wait_until(&prefix, |screen| {
+        let code = self.wait_until(&prefix, |screen| {
             let rows: Vec<_> = screen
                 .lines()
                 .filter_map(|line| {
@@ -223,7 +222,13 @@ impl<'a> App<'a> {
                 .collect();
             let code = rows.concat();
             code.starts_with(&prefix).then_some(code)
-        })
+        })?;
+        self.wait_for("Copied")?;
+        let clipboard = format!("/tmp/{}/clipboard", self.home);
+        if self.homes.exec(&["cat", &clipboard])? != code {
+            return Err(format!("{} copied something else", self.home));
+        }
+        Ok(code)
     }
 
     fn wait_until<T>(&self, wanted: &str, found: impl Fn(&str) -> Option<T>) -> Result<T, String> {
@@ -234,11 +239,39 @@ impl<'a> App<'a> {
                 return Ok(found);
             }
             if Instant::now() >= deadline {
+                let screen: Vec<_> = screen
+                    .lines()
+                    .map(|line| {
+                        match line
+                            .split('│')
+                            .map(str::trim)
+                            .find(|cell| is_code_row(cell))
+                        {
+                            Some(code) => line.replace(code, "<redacted code>"),
+                            None => line.to_owned(),
+                        }
+                    })
+                    .collect();
+                let screen = screen.join("\n");
                 return Err(format!("{} never showed {wanted}:\n{screen}", self.home));
             }
             sleep(Duration::from_millis(100));
         }
     }
+}
+
+fn payload(code: &str) -> String {
+    code.rsplit('/').next().unwrap_or(code).to_owned()
+}
+
+fn assert_private(home: &str, seen: &str, codes: &[String]) -> Result<(), String> {
+    let markers = ["resonance://", "ice-pwd", "ice-ufrag", "fingerprint"];
+    if codes.iter().any(|code| seen.contains(code))
+        || markers.iter().any(|marker| seen.contains(marker))
+    {
+        return Err(format!("{home} wrote a secret to its log or output"));
+    }
+    Ok(())
 }
 
 fn is_code_row(cell: &str) -> bool {
@@ -541,7 +574,7 @@ impl Homes {
         [("minter", "link.sent"), ("joiner", "reply.sent")]
             .iter()
             .filter_map(|(home, name)| fs::read_to_string(self.file(home, name)).ok())
-            .filter_map(|code| Some(code.rsplit_once('/')?.1.to_owned()))
+            .map(|code| payload(&code))
             .collect()
     }
 
@@ -552,13 +585,7 @@ impl Homes {
         }
         for home in ["minter", "joiner"] {
             let output = fs::read_to_string(self.file(home, "output")).unwrap_or_default();
-            let seen = self.log(home)? + &output;
-            let leaks = ["resonance://", "ice-pwd", "fingerprint"];
-            if codes.iter().any(|code| seen.contains(code))
-                || leaks.iter().any(|leak| seen.contains(leak))
-            {
-                return Err(format!("{home} wrote a secret to its log or output"));
-            }
+            assert_private(home, &(self.log(home)? + &output), &codes)?;
         }
         Ok(())
     }

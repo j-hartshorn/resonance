@@ -109,6 +109,7 @@ A call that used a reply code keeps its encrypted connection through an interrup
 | Guest's address | Guest's app shows a new reply code for the **same link** |
 | Minter's address | The link is stale, and the minter is asked to share a new one |
 
+- Having no network is not a change: the call waits for it to return. Only a different default route or public address that lasts at least 6 s counts.
 - While reconnecting, the minter can paste a new code, which replaces the interrupted guest. Otherwise a guest who restarted the app would find the room full.
 
 The last case in the table cannot be avoided without a server or a forwarded port, because the link holds the only address the guest knows. UPnP is a possible later help, although the user's own router advertises it without a working description page. In the future group room, members still connected to both people can pass on a changed address.
@@ -148,6 +149,8 @@ This spec takes over three tasks from the paused `docs/2026-10-05_real-network-r
 - **Two people on the same LAN using public candidates.** Some routers cannot loop traffic back to themselves. Private candidates must stay in both codes so this still connects.
 - **Guests behind strict networks.** Mobile hotspots and corporate Wi-Fi often fail. If that proves common, UPnP and then a relay are the next options.
 - **Template drift.** A str0m upgrade could change the SDP it generates. The comparison test catches that before release.
+- **Joining the same link twice in quick succession.** If a join is replaced just after the minter answered it, that seat stays reserved for up to 10 s. The second join shows "Redialling" and succeeds when it frees.
+- **No public address found.** The link then works only on the local network. The app says so, and pressing `l` again makes a new link, which replaces the first.
 - **Default route through a VPN.** The public address would then be the VPN's. The call may still work, and the log shows what was used.
 
 ## Phases

@@ -15,6 +15,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 # A silent sound card lets the full app run without audio hardware.
 RUN printf 'pcm.!default { type null }\nctl.!default { type null }\n' > /etc/asound.conf
+RUN printf '#!/bin/sh\numask 077\ncat > clipboard\n' > /usr/local/bin/pbcopy \
+    && chmod +x /usr/local/bin/pbcopy
 COPY tests/isolated_direct_link/homes.sh /usr/local/bin/homes.sh
 COPY --from=builder /build/target/release/resonance /usr/local/bin/resonance
 ENTRYPOINT ["/usr/local/bin/resonance"]

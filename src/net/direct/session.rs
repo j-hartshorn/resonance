@@ -8,7 +8,7 @@ use super::capability::Capability;
 use super::diagnostic::{Diagnosed, Stamped};
 use super::runtime::{
     Activation, ConnectionState, DirectError, DirectHandle, JoinError as RuntimeJoinError,
-    REPLY_LIFETIME, ReplyError, SessionInput, WorkerError, WorkerEvent, start_idle,
+    ReplyError, SessionInput, WorkerError, WorkerEvent, start_idle,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,7 @@ pub(crate) enum Notice {
     GuestNotReached,
     NobodyConnected,
     LinkStale,
+    NoPublicAddress,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +214,7 @@ enum Activated {
         result: Result<(), RuntimeJoinError>,
         route_absent: bool,
     },
-    Replied(Result<String, RuntimeJoinError>),
+    Replied(Result<(String, Instant), RuntimeJoinError>),
 }
 
 trait WorkerPort {
@@ -226,6 +227,7 @@ trait WorkerPort {
     fn contacted(&self) -> bool;
     fn strict_router(&self) -> bool;
     fn network_changed(&self) -> bool;
+    fn lacks_public_address(&self) -> bool;
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
     fn status(&self) -> WorkerStatus;
@@ -268,7 +270,7 @@ impl WorkerPort for RuntimeWorker {
                 route_absent,
             },
             Activation::Replied(result) => {
-                Activated::Replied(result.map(|code| code.as_str().to_owned()))
+                Activated::Replied(result.map(|code| (code.as_str().to_owned(), code.expires())))
             }
         })
     }
@@ -291,6 +293,10 @@ impl WorkerPort for RuntimeWorker {
 
     fn network_changed(&self) -> bool {
         self.0.network_changed()
+    }
+
+    fn lacks_public_address(&self) -> bool {
+        self.0.lacks_public_address()
     }
 
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
@@ -383,6 +389,7 @@ fn direct_seat(seat: u8) -> Option<DirectSeat> {
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const NETWORK_SETTLES_AFTER: Duration = Duration::from_secs(6);
 
 trait RecoveryContext {
     fn now(&self) -> Instant;
@@ -437,7 +444,7 @@ fn jittered(base: Duration, sample: u32) -> Duration {
 struct MinterState {
     attempt_id: u64,
     connected: bool,
-    pasted: bool,
+    pasted_attempt: Option<u64>,
     link_stale: bool,
 }
 
@@ -544,6 +551,7 @@ pub(crate) struct DirectSession {
     failed_mint: Option<DirectError>,
     notice: Option<Notice>,
     next_network_check: Option<Instant>,
+    network_changed_at: Option<Instant>,
     underruns: Arc<AtomicU64>,
     events: Vec<WorkerEvent>,
 }
@@ -573,6 +581,7 @@ impl DirectSession {
             failed_mint: None,
             notice: None,
             next_network_check: None,
+            network_changed_at: None,
             underruns: Arc::new(AtomicU64::new(0)),
             events: Vec::new(),
         }
@@ -582,12 +591,12 @@ impl DirectSession {
         if self.worker_status().is_healthy_call() {
             return Err(MintError::SecurelyConnected);
         }
-        let link_is_current =
-            !self.worker_status().is_secure() && !self.worker_mut().network_changed();
+        let link_is_current = !self.worker_status().is_secure()
+            && !self.worker_mut().network_changed()
+            && !self.worker_mut().lacks_public_address();
         if link_is_current && let Some(uri) = &self.cached_uri {
             return Ok(Some(uri.clone()));
         }
-        self.leave_interrupted_call();
         let old_role = std::mem::replace(&mut self.role, ApplicationRole::PreparingLink);
         let old_cached_uri = self.cached_uri.take();
         match self.worker_mut().begin_minter() {
@@ -614,14 +623,20 @@ impl DirectSession {
 
     pub(crate) fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
         self.worker_mut().accept_reply(code)?;
+        let attempt_id = self.worker_mut().attempt_id();
         if let ApplicationRole::Minter(minter) = &mut self.role {
-            minter.pasted = true;
+            minter.pasted_attempt = Some(attempt_id);
         }
         Ok(())
     }
 
     pub(crate) fn pending_reply(&self) -> Option<&PendingReply> {
+        let contacted = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.contacted());
         match &self.role {
+            _ if contacted => None,
             ApplicationRole::Joiner(JoinerState {
                 phase: JoinerPhase::AwaitingPaste(reply),
                 ..
@@ -650,12 +665,6 @@ impl DirectSession {
             .expect("session worker remains owned")
     }
 
-    fn leave_interrupted_call(&mut self) {
-        if self.worker_status().is_secure() {
-            self.worker_mut().retire_role();
-        }
-    }
-
     fn advance_activation(&mut self) {
         while let Some(activated) = self.worker_mut().poll_activation() {
             let attempt_id = self.worker_mut().attempt_id();
@@ -665,9 +674,12 @@ impl DirectSession {
                     self.role = ApplicationRole::Minter(MinterState {
                         attempt_id,
                         connected: false,
-                        pasted: false,
+                        pasted_attempt: None,
                         link_stale: false,
                     });
+                    if self.worker_mut().lacks_public_address() {
+                        self.notice = Some(Notice::NoPublicAddress);
+                    }
                 }
                 Activated::Minted(Err(error)) => {
                     self.failed_mint = Some(error);
@@ -689,14 +701,13 @@ impl DirectSession {
                     }
                 }
                 Activated::Replied(result) => {
-                    let expires = self.recovery.now() + REPLY_LIFETIME;
                     let strict_router = self.worker_mut().strict_router();
                     if let ApplicationRole::Joiner(joiner) = &mut self.role
                         && let JoinerPhase::PreparingReply(reason) = joiner.phase
                     {
                         joiner.attempt_id = attempt_id;
                         joiner.phase = match result {
-                            Ok(code) => JoinerPhase::AwaitingPaste(PendingReply {
+                            Ok((code, expires)) => JoinerPhase::AwaitingPaste(PendingReply {
                                 code,
                                 expires,
                                 strict_router,
@@ -711,19 +722,21 @@ impl DirectSession {
     }
 
     fn request_reply(&mut self, reason: ReplyReason) {
+        let ApplicationRole::Joiner(joiner) = &self.role else {
+            return;
+        };
+        let target = joiner.target.to_uri();
+        let begun = self.worker_mut().begin_reply(&target);
         let ApplicationRole::Joiner(joiner) = &mut self.role else {
             return;
         };
+        match begun {
+            Err(RuntimeJoinError::SecurelyConnected) => return,
+            Ok(()) => joiner.phase = JoinerPhase::PreparingReply(reason),
+            Err(_) => joiner.phase = JoinerPhase::Unreachable,
+        }
         joiner.by_reply = true;
         joiner.connected = false;
-        joiner.phase = JoinerPhase::PreparingReply(reason);
-        let target = joiner.target.to_uri();
-        self.worker_mut().retire_role();
-        if self.worker_mut().begin_reply(&target).is_err()
-            && let ApplicationRole::Joiner(joiner) = &mut self.role
-        {
-            joiner.phase = JoinerPhase::Unreachable;
-        }
         self.advance_activation();
     }
 
@@ -735,7 +748,6 @@ impl DirectSession {
     pub(crate) fn join(&mut self, uri: &str) -> Result<(), SessionJoinError> {
         let target = Capability::parse(uri).map_err(|_| SessionJoinError::InvalidCapability)?;
         self.validate_join_status()?;
-        self.leave_interrupted_call();
         let old_role = std::mem::replace(&mut self.role, ApplicationRole::Idle);
         let old_cached_uri = self.cached_uri.take();
         let begun = self.worker_mut().begin_joiner(uri);
@@ -785,8 +797,8 @@ impl DirectSession {
 
     pub(crate) fn status(&mut self) -> DirectStatus {
         let events = self.worker_mut().drain_events();
-        self.observe_pasted_attempt(&events);
         self.events.extend(events);
+        self.observe_pasted_attempt();
         self.advance_activation();
         self.observe_reply_call();
         let now = self.recovery.now();
@@ -808,53 +820,88 @@ impl DirectSession {
             self.advance_activation();
         }
         self.check_network(now);
+        self.retire_finished_attempt();
         let contacted = self.worker_mut().contacted();
         project_status(&self.role, self.worker_status(), contacted)
     }
 
-    fn observe_pasted_attempt(&mut self, events: &[WorkerEvent]) {
+    fn observe_pasted_attempt(&mut self) {
+        let worker = self
+            .worker
+            .as_deref()
+            .expect("session worker remains owned");
         let ApplicationRole::Minter(minter) = &mut self.role else {
             return;
         };
-        for event in events {
-            match event {
-                WorkerEvent::ReplyFailed { .. } if minter.pasted => {
-                    minter.pasted = false;
-                    self.notice = Some(Notice::GuestNotReached);
-                }
-                WorkerEvent::SecureReady { .. } => minter.pasted = false,
-                _ => {}
+        let Some(attempt_id) = minter.pasted_attempt else {
+            return;
+        };
+        let still_trying =
+            worker.attempt_id() == attempt_id && worker.connection() == ConnectionState::Waiting;
+        if !still_trying {
+            minter.pasted_attempt = None;
+            if !worker.attempt_reached_secure(attempt_id) {
+                self.notice = Some(Notice::GuestNotReached);
             }
         }
     }
 
     fn observe_reply_call(&mut self) {
-        let connection = self.worker_mut().connection();
-        let now = self.recovery.now();
+        let worker = self
+            .worker
+            .as_deref()
+            .expect("session worker remains owned");
         let ApplicationRole::Joiner(joiner) = &mut self.role else {
             return;
         };
         if !joiner.by_reply {
             return;
         }
+        let connection = worker.connection();
         let over = matches!(
             connection,
             ConnectionState::Closed | ConnectionState::Failed
         );
-        match &joiner.phase {
+        match joiner.phase {
             JoinerPhase::AwaitingPaste(_) if connection == ConnectionState::SecureReady => {
                 joiner.connected = true;
                 joiner.phase = JoinerPhase::Connecting;
             }
-            JoinerPhase::AwaitingPaste(reply) if over && reply.expires <= now => {
+            JoinerPhase::AwaitingPaste(_) | JoinerPhase::Connecting
+                if over && worker.attempt_reached_secure(joiner.attempt_id) =>
+            {
+                joiner.phase = JoinerPhase::Ended;
+            }
+            JoinerPhase::AwaitingPaste(_) if over && worker.contacted() => {
+                self.request_reply(ReplyReason::ConnectionFailed);
+            }
+            JoinerPhase::AwaitingPaste(_) if over => {
                 joiner.phase = JoinerPhase::TimedOut;
                 self.notice = Some(Notice::NobodyConnected);
             }
-            JoinerPhase::AwaitingPaste(_) if over => {
-                self.request_reply(ReplyReason::ConnectionFailed);
-            }
-            JoinerPhase::Connecting if over => joiner.phase = JoinerPhase::Ended,
             _ => {}
+        }
+    }
+
+    fn retire_finished_attempt(&mut self) {
+        let finished = matches!(
+            &self.role,
+            ApplicationRole::Joiner(JoinerState {
+                phase: JoinerPhase::Ended
+                    | JoinerPhase::TimedOut
+                    | JoinerPhase::Rejected
+                    | JoinerPhase::Unreachable,
+                ..
+            })
+        );
+        let worker = self.worker_mut();
+        if finished
+            && matches!(
+                worker.connection(),
+                ConnectionState::Closed | ConnectionState::Failed
+            )
+        {
+            worker.retire_role();
         }
     }
 
@@ -877,12 +924,17 @@ impl DirectSession {
             return;
         }
         let changed = self.worker_mut().network_changed();
+        self.network_changed_at = changed.then(|| self.network_changed_at.unwrap_or(now));
+        let settled = self
+            .network_changed_at
+            .is_some_and(|changed_at| now.duration_since(changed_at) >= NETWORK_SETTLES_AFTER);
         if let ApplicationRole::Minter(minter) = &mut self.role {
-            if changed && !minter.link_stale {
+            if settled && !minter.link_stale {
                 self.notice = Some(Notice::LinkStale);
             }
-            minter.link_stale = changed;
-        } else if changed {
+            minter.link_stale = settled;
+        } else if settled {
+            self.network_changed_at = None;
             self.request_reply(ReplyReason::NetworkChanged);
         }
     }
@@ -1029,7 +1081,7 @@ fn project_status(role: &ApplicationRole, worker: WorkerStatus, contacted: bool)
             peer_address,
         },
         (ApplicationRole::Minter(minter), WorkerStatus::Disconnected { .. }) => {
-            if minter.pasted {
+            if minter.pasted_attempt.is_some() {
                 DirectStatus::Connecting { desired_muted }
             } else if minter.link_stale {
                 DirectStatus::LinkStale { desired_muted }
@@ -1127,6 +1179,7 @@ mod tests {
         contacted: bool,
         strict_router: bool,
         network_changed: bool,
+        lacks_public_address: bool,
     }
 
     impl Default for FakeState {
@@ -1167,7 +1220,20 @@ mod tests {
                 contacted: false,
                 strict_router: false,
                 network_changed: false,
+                lacks_public_address: false,
             }
+        }
+    }
+
+    impl FakeState {
+        fn leave_call(&mut self) -> Result<(), DirectError> {
+            if self.worker_status.is_healthy_call() {
+                return Err(DirectError::SecurelyConnected);
+            }
+            self.worker_status = WorkerStatus::Disconnected {
+                desired_muted: self.worker_status.desired_muted(),
+            };
+            Ok(())
         }
     }
 
@@ -1270,6 +1336,7 @@ mod tests {
     impl WorkerPort for FakeWorker {
         fn begin_minter(&mut self) -> Result<(), DirectError> {
             let mut state = self.0.lock().unwrap();
+            state.leave_call()?;
             state.activations += 1;
             state.attempt_id += 1;
             state.network_changed = false;
@@ -1290,6 +1357,9 @@ mod tests {
 
         fn begin_joiner(&mut self, uri: &str) -> Result<(), RuntimeJoinError> {
             let mut state = self.0.lock().unwrap();
+            state
+                .leave_call()
+                .map_err(|_| RuntimeJoinError::SecurelyConnected)?;
             state.join_activations += 1;
             state.join_targets.push(uri.to_owned());
             state.attempt_id += 1;
@@ -1313,13 +1383,16 @@ mod tests {
 
         fn begin_reply(&mut self, uri: &str) -> Result<(), RuntimeJoinError> {
             let mut state = self.0.lock().unwrap();
+            state
+                .leave_call()
+                .map_err(|_| RuntimeJoinError::SecurelyConnected)?;
             state.reply_targets.push(uri.to_owned());
             state.attempt_id += 1;
             state.connection = ConnectionState::Waiting;
             state.contacted = false;
             state.network_changed = false;
             let code = format!("{FAKE_REPLY}{}", state.reply_targets.len());
-            state.activated = Some(Activated::Replied(Ok(code)));
+            state.activated = Some(Activated::Replied(Ok((code, Instant::now()))));
             Ok(())
         }
 
@@ -1357,6 +1430,10 @@ mod tests {
 
         fn network_changed(&self) -> bool {
             self.0.lock().unwrap().network_changed
+        }
+
+        fn lacks_public_address(&self) -> bool {
+            self.0.lock().unwrap().lacks_public_address
         }
 
         fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError> {
@@ -2464,15 +2541,23 @@ mod tests {
             errno: None,
         };
 
+        fake.0.lock().unwrap().contacted = true;
+        session.status();
+        assert_eq!(code(&session), None, "a code in use is not offered again");
         fake.fail_attempt(failure);
         session.status();
         assert!(code(&session).unwrap().ends_with("code-2"));
         assert_eq!(reason(&session), Some(ReplyReason::ConnectionFailed));
         assert_eq!(fake.join_activations(), 1);
 
-        clock.advance(REPLY_LIFETIME);
+        clock.advance(Duration::from_secs(1));
         fake.fail_attempt(failure);
         assert!(matches!(session.status(), DirectStatus::TimedOut { .. }));
+        assert_eq!(
+            fake.0.lock().unwrap().retirements,
+            1,
+            "an expected ending must not become a shutdown error"
+        );
         assert_eq!(session.take_notice(), Some(Notice::NobodyConnected));
         assert_eq!(code(&session), None);
         assert_eq!(fake.0.lock().unwrap().reply_targets.len(), 2);
@@ -2485,12 +2570,24 @@ mod tests {
         session.status();
 
         fake.0.lock().unwrap().network_changed = true;
-        clock.advance(NETWORK_CHECK_INTERVAL);
-        session.status();
+        for _ in 0..5 {
+            clock.advance(NETWORK_SETTLES_AFTER);
+            session.status();
+        }
         assert_eq!(code(&session), None, "a healthy call is left alone");
 
         fake.set_status(call(true, DirectSeat::One));
         clock.advance(NETWORK_CHECK_INTERVAL);
+        session.status();
+        fake.0.lock().unwrap().network_changed = false;
+        clock.advance(NETWORK_SETTLES_AFTER);
+        session.status();
+        fake.0.lock().unwrap().network_changed = true;
+        clock.advance(NETWORK_CHECK_INTERVAL);
+        session.status();
+        assert_eq!(code(&session), None, "a brief change is ignored");
+
+        clock.advance(NETWORK_SETTLES_AFTER);
         assert!(matches!(
             session.status(),
             DirectStatus::AwaitingPaste { .. }
@@ -2539,23 +2636,18 @@ mod tests {
         fake.0.lock().unwrap().paste_result = Ok(());
         session.accept_reply("right").unwrap();
         assert!(matches!(session.status(), DirectStatus::Connecting { .. }));
-        fake.publish(WorkerEvent::ReplyFailed { attempt_id: 1 });
+        fake.0.lock().unwrap().attempt_id += 1;
         let failed = session.status();
         assert!(matches!(failed, DirectStatus::Listening { .. }));
         assert!(failed.reply_enabled());
         assert_eq!(session.take_notice(), Some(Notice::GuestNotReached));
 
         session.accept_reply("right").unwrap();
-        fake.publish(WorkerEvent::SecureReady {
-            attempt_id: 2,
-            local_seat: 0,
-            peer_seat: 1,
-            peer_muted: false,
-        });
         fake.set_status(call(false, DirectSeat::Zero));
         let connected = session.status();
         assert!(matches!(connected, DirectStatus::SecurelyConnected { .. }));
         assert!(!connected.reply_enabled());
+        assert_eq!(session.take_notice(), None);
     }
 
     #[test]
@@ -2567,6 +2659,8 @@ mod tests {
         session.status();
         fake.0.lock().unwrap().network_changed = true;
         clock.advance(NETWORK_CHECK_INTERVAL);
+        assert!(matches!(session.status(), DirectStatus::Listening { .. }));
+        clock.advance(NETWORK_SETTLES_AFTER);
 
         assert!(matches!(session.status(), DirectStatus::LinkStale { .. }));
         assert_eq!(session.take_notice(), Some(Notice::LinkStale));
@@ -2593,7 +2687,7 @@ mod tests {
         fake.set_status(call(true, DirectSeat::Zero));
         session.join(VALID_URI).unwrap();
         assert_eq!(fake.join_targets(), [VALID_URI]);
-        assert_eq!(fake.0.lock().unwrap().retirements, 2);
+        assert!(matches!(session.status(), DirectStatus::Connecting { .. }));
     }
 
     #[test]
@@ -2627,5 +2721,50 @@ mod tests {
         wait_for(|| matches!(host.status(), DirectStatus::Relistening { .. }));
         assert!(host.status().reply_enabled());
         host.shutdown().value.unwrap();
+    }
+
+    #[test]
+    fn a_call_that_recovers_first_is_never_dropped_for_a_new_code() {
+        let (mut session, fake, clock) = guest_without_direct_route();
+        fake.set_status(call(true, DirectSeat::One));
+        session.status();
+        fake.set_status(call(false, DirectSeat::One));
+
+        session.request_reply(ReplyReason::NetworkChanged);
+        clock.advance(Duration::from_secs(1));
+
+        assert!(matches!(
+            session.status(),
+            DirectStatus::SecurelyConnected {
+                interrupted: false,
+                ..
+            }
+        ));
+        assert_eq!(fake.0.lock().unwrap().reply_targets.len(), 1);
+    }
+
+    #[test]
+    fn a_call_that_starts_and_ends_unseen_does_not_ask_for_another_code() {
+        let (mut session, fake, _) = guest_without_direct_route();
+        fake.0.lock().unwrap().contacted = true;
+
+        fake.lose_after_unobserved_secure(false);
+
+        assert!(matches!(session.status(), DirectStatus::CallEnded { .. }));
+        assert_eq!(fake.0.lock().unwrap().reply_targets.len(), 1);
+    }
+
+    #[test]
+    fn a_link_without_a_public_address_says_so_and_can_be_retried() {
+        let second = "resonance://join/second-private-test-capability";
+        let (mut session, fake) = fake_session([Ok(FAKE_URI.to_owned()), Ok(second.to_owned())]);
+        fake.0.lock().unwrap().lacks_public_address = true;
+
+        assert_eq!(session.mint().unwrap().as_deref(), Some(FAKE_URI));
+        assert_eq!(session.take_notice(), Some(Notice::NoPublicAddress));
+        fake.0.lock().unwrap().lacks_public_address = false;
+        fake.0.lock().unwrap().network_changed = true;
+        assert_eq!(session.mint().unwrap().as_deref(), Some(second));
+        assert_eq!(session.take_notice(), None);
     }
 }
