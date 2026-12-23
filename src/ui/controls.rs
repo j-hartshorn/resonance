@@ -28,7 +28,12 @@ impl Widget for Controls {
             }
             Some(direct) => {
                 let mute = if direct.self_muted { "unmute" } else { "mute" };
-                format!("[l] link\n[j] join\n[m] {mute}\n[,] settings\n[q] quit")
+                let reply = if direct.accepts_reply {
+                    "[r] paste reply code\n"
+                } else {
+                    ""
+                };
+                format!("[l] link\n[j] join\n{reply}[m] {mute}\n[,] settings\n[q] quit")
             }
             None => "[,] settings\n[q] quit".to_string(),
         };
@@ -65,6 +70,7 @@ mod tests {
             peer_seat: None,
             peer_address: None,
             direction: None,
+            accepts_reply: false,
         }
     }
 
@@ -134,5 +140,22 @@ mod tests {
         assert_eq!(line(&buf, 4), "[m] mute");
         assert_eq!(line(&buf, 5), "[,] settings");
         assert_eq!(line(&buf, 6), "[q] quit");
+    }
+
+    #[test]
+    fn reply_codes_are_offered_only_when_they_can_be_used() {
+        let waiting = DirectView {
+            accepts_reply: true,
+            ..view(DirectState::Listening, false)
+        };
+        assert_eq!(line(&render(Some(waiting)), 3), "[r] paste reply code");
+
+        let reconnecting = DirectView {
+            accepts_reply: true,
+            ..view(DirectState::Reconnecting, false)
+        };
+        let buf = render(Some(reconnecting));
+        assert_eq!(line(&buf, 1), "[l] link");
+        assert_eq!(line(&buf, 3), "[r] paste reply code");
     }
 }

@@ -32,7 +32,7 @@ impl Widget for Participants {
             if let Some(message) = direct.message {
                 lines.push(Line::raw(message));
             }
-            if direct.state == DirectState::SecurelyConnected {
+            if direct.state.has_peer() {
                 lines.push(Line::raw(peer_identity_row(direct)));
                 lines.push(Line::raw(peer_details_row(direct)));
             }
@@ -47,15 +47,20 @@ impl Widget for Participants {
 fn state_label(state: DirectState) -> &'static str {
     match state {
         DirectState::Idle => "Idle",
+        DirectState::PreparingLink => "Preparing link",
         DirectState::Listening => "Listening",
+        DirectState::LinkStale => "Link out of date",
         DirectState::Connecting => "Connecting",
+        DirectState::AwaitingPaste => "Waiting for them to paste your code",
         DirectState::SecurelyConnected => "Securely connected",
+        DirectState::Reconnecting => "Reconnecting",
         DirectState::Relistening => "Relistening",
         DirectState::Redialling => "Redialling",
         DirectState::Unreachable => "Unreachable",
         DirectState::Rejected => "Rejected",
         DirectState::TimedOut => "Timed out",
         DirectState::RoomFull => "Room is full (2/2)",
+        DirectState::CallEnded => "Call ended",
     }
 }
 
@@ -118,6 +123,7 @@ mod tests {
             peer_seat: None,
             peer_address: None,
             direction: None,
+            accepts_reply: false,
         }
     }
 
@@ -197,6 +203,7 @@ mod tests {
             peer_seat: Some(1),
             peer_address: Some("127.0.0.1:7000".parse().unwrap()),
             direction: Some("0°"),
+            accepts_reply: false,
             ..direct(DirectState::SecurelyConnected)
         }));
         assert_eq!(content(&buf, 1), "◉ you #0");
@@ -228,6 +235,7 @@ mod tests {
                 peer_seat: Some(1),
                 peer_address: Some("127.0.0.1:7000".parse().unwrap()),
                 direction: Some("0°"),
+                accepts_reply: false,
                 ..direct(DirectState::SecurelyConnected)
             }),
             30,
@@ -246,6 +254,7 @@ mod tests {
                 peer_seat: Some(1),
                 peer_address: Some("255.255.255.255:65535".parse().unwrap()),
                 direction: Some("0°"),
+                accepts_reply: false,
                 ..direct(DirectState::SecurelyConnected)
             }),
             16,

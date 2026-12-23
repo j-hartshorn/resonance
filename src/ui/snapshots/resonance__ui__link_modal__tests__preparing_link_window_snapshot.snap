@@ -1,0 +1,13 @@
+---
+source: src/ui/link_modal.rs
+expression: "draw(LinkModalView::PreparingLink, 80, 9).backend()"
+---
+"                                                                                "
+"                                                                                "
+"    ┌ Link ────────────────────────────────────────────────────────────────┐    "
+"    │ Preparing your link                                                  │    "
+"    │                                                                      │    "
+"    │ [Esc] close                                                          │    "
+"    └──────────────────────────────────────────────────────────────────────┘    "
+"                                                                                "
+"                                                                                "

@@ -27,8 +27,8 @@ use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::headless::events::EventWriter;
 use crate::net::direct::{
-    Diagnosed, DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError, Stamped,
-    WorkerError, WorkerEvent,
+    Diagnosed, DirectCounters, DirectSession, DirectStatus, MintError, Notice, PendingReply,
+    ReplyError, SessionJoinError, Stamped, WorkerError, WorkerEvent,
 };
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
@@ -85,35 +85,49 @@ impl KeyResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JoinEditorError {
+enum CodeEditorError {
     TooLong,
     Invalid,
     Connected,
     ClipboardCleanup,
+    Reply(ReplyError),
 }
 
-impl JoinEditorError {
+impl CodeEditorError {
     fn message(self) -> &'static str {
         match self {
             Self::TooLong => "Link is too long (maximum 512 bytes).",
             Self::Invalid => "Enter a valid direct link.",
             Self::Connected => "Joining unavailable: calls support 2 people.",
             Self::ClipboardCleanup => "Could not confirm clipboard cleanup.",
+            Self::Reply(ReplyError::Invalid) => "That code is not for this link.",
+            Self::Reply(ReplyError::Busy) => "Someone else is joining. Try again shortly.",
+            Self::Reply(ReplyError::Full) => "The call is already full.",
+            Self::Reply(ReplyError::NotListening) => "No link is waiting for a reply.",
+            Self::Reply(ReplyError::Setup) => "Could not use that code.",
         }
     }
 }
 
-#[derive(Default)]
-struct JoinEditor {
-    input: String,
-    cursor: usize,
-    error: Option<JoinEditorError>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EditorPurpose {
+    #[default]
+    Join,
+    Reply,
 }
 
-impl JoinEditor {
+#[derive(Default)]
+struct CodeEditor {
+    purpose: EditorPurpose,
+    input: String,
+    cursor: usize,
+    error: Option<CodeEditorError>,
+}
+
+impl CodeEditor {
     fn insert(&mut self, value: &str) {
         if self.input.len() + value.len() > JOIN_INPUT_MAX_BYTES {
-            self.error = Some(JoinEditorError::TooLong);
+            self.error = Some(CodeEditorError::TooLong);
             return;
         }
         self.input.insert_str(self.cursor, value);
@@ -153,8 +167,10 @@ impl JoinEditor {
 }
 
 enum LinkModal {
+    PreparingLink,
     ReadOnly(String),
-    JoinEditor(JoinEditor),
+    Reply(PendingReply),
+    CodeEditor(CodeEditor),
 }
 
 struct Output {
@@ -172,7 +188,12 @@ struct Aec {
 }
 
 trait DirectPort {
-    fn mint(&mut self) -> Result<String, MintError>;
+    fn mint(&mut self) -> Result<Option<String>, MintError>;
+    fn link(&self) -> Option<String>;
+    fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError>;
+    fn pending_reply(&self) -> Option<PendingReply>;
+    fn cancel_join(&mut self);
+    fn take_notice(&mut self) -> Option<Notice>;
     fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError>;
     fn join(&mut self, uri: &str) -> Result<(), SessionJoinError>;
     fn status(&mut self) -> DirectStatus;
@@ -185,8 +206,28 @@ trait DirectPort {
 }
 
 impl DirectPort for DirectSession {
-    fn mint(&mut self) -> Result<String, MintError> {
+    fn mint(&mut self) -> Result<Option<String>, MintError> {
         DirectSession::mint(self)
+    }
+
+    fn link(&self) -> Option<String> {
+        DirectSession::link(self).map(str::to_owned)
+    }
+
+    fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
+        DirectSession::accept_reply(self, code)
+    }
+
+    fn pending_reply(&self) -> Option<PendingReply> {
+        DirectSession::pending_reply(self).cloned()
+    }
+
+    fn cancel_join(&mut self) {
+        DirectSession::cancel_join(self);
+    }
+
+    fn take_notice(&mut self) -> Option<Notice> {
+        DirectSession::take_notice(self)
     }
 
     fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError> {
@@ -497,19 +538,11 @@ impl App {
             let message = direct
                 .message
                 .or(direct.log_failed.then_some(SESSION_LOG_FAILED));
-            match direct.status {
-                DirectStatus::Idle { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Idle, message, desired_muted)
-                }
-                DirectStatus::Listening { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Listening, message, desired_muted)
-                }
-                DirectStatus::Connecting { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Connecting, message, desired_muted)
-                }
+            let mut view = match direct.status {
                 DirectStatus::SecurelyConnected {
                     desired_muted,
                     peer_muted,
+                    interrupted,
                     local_seat,
                     peer_seat,
                     peer_address,
@@ -517,7 +550,11 @@ impl App {
                     let own_seat = local_seat.as_u8();
                     let peer_seat = peer_seat.as_u8();
                     ui::DirectView {
-                        state: ui::DirectState::SecurelyConnected,
+                        state: if interrupted {
+                            ui::DirectState::Reconnecting
+                        } else {
+                            ui::DirectState::SecurelyConnected
+                        },
                         message,
                         peer_muted,
                         self_muted: desired_muted,
@@ -525,37 +562,42 @@ impl App {
                         peer_seat: Some(peer_seat),
                         peer_address: Some(peer_address),
                         direction: heard_direction(Some(own_seat), Some(peer_seat)),
+                        accepts_reply: false,
                     }
                 }
-                DirectStatus::Relistening { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Relistening, message, desired_muted)
-                }
-                DirectStatus::Redialling { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Redialling, message, desired_muted)
-                }
-                DirectStatus::Unreachable { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Unreachable, message, desired_muted)
-                }
-                DirectStatus::Rejected { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::Rejected, message, desired_muted)
-                }
-                DirectStatus::TimedOut { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::TimedOut, message, desired_muted)
-                }
-                DirectStatus::RoomFull { desired_muted } => {
-                    disconnected_direct_view(ui::DirectState::RoomFull, message, desired_muted)
-                }
-            }
+                status => disconnected_direct_view(
+                    disconnected_state(status),
+                    message,
+                    desired_muted(status),
+                ),
+            };
+            view.accepts_reply = direct.status.reply_enabled();
+            view
         })
     }
 
     fn link_modal(&self, copy: CopyState) -> Option<ui::LinkModalView<'_>> {
         self.link_modal.as_ref().map(|modal| match modal {
+            LinkModal::PreparingLink => ui::LinkModalView::PreparingLink,
             LinkModal::ReadOnly(link) => ui::LinkModalView::ReadOnly { link, copy },
-            LinkModal::JoinEditor(editor) => ui::LinkModalView::JoinEditor {
+            LinkModal::Reply(reply) => ui::LinkModalView::Reply {
+                code: &reply.code,
+                copy,
+                minutes_left: minutes_until(reply.expires, Instant::now()),
+                strict_router: reply.strict_router,
+            },
+            LinkModal::CodeEditor(editor) => ui::LinkModalView::CodeEditor {
+                title: match editor.purpose {
+                    EditorPurpose::Join => "Join",
+                    EditorPurpose::Reply => "Paste reply code",
+                },
+                action: match editor.purpose {
+                    EditorPurpose::Join => "join",
+                    EditorPurpose::Reply => "connect",
+                },
                 input: &editor.input,
                 cursor: editor.cursor,
-                error: editor.error.map(JoinEditorError::message),
+                error: editor.error.map(CodeEditorError::message),
             },
         })
     }
@@ -590,8 +632,8 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return KeyResult::continue_without_action();
         }
-        if matches!(self.link_modal, Some(LinkModal::JoinEditor(_))) {
-            return self.on_join_editor_key(key.code);
+        if matches!(self.link_modal, Some(LinkModal::CodeEditor(_))) {
+            return self.on_editor_key(key.code);
         }
 
         let mut result = KeyResult::continue_without_action();
@@ -606,7 +648,16 @@ impl App {
                 Some(LinkModal::ReadOnly(_)) => {
                     result.action = Some(AppAction::CancelClipboard);
                 }
-                Some(LinkModal::JoinEditor(_)) => unreachable!("join editor handles Escape"),
+                Some(LinkModal::PreparingLink) => {}
+                Some(LinkModal::Reply(_)) => {
+                    if let Some(direct) = &mut self.direct {
+                        direct.port.cancel_join();
+                        direct.status = direct.port.status();
+                        direct.message = None;
+                    }
+                    result.action = Some(AppAction::CancelClipboard);
+                }
+                Some(LinkModal::CodeEditor(_)) => unreachable!("code editor handles Escape"),
                 None => self.view = View::Controls,
             },
             KeyCode::Char('v') => {
@@ -658,7 +709,11 @@ impl App {
                 direct.status = direct.port.status();
                 record_diagnostics(&mut self.session_log, direct);
                 match minted {
-                    Ok(link) => {
+                    Ok(None) => {
+                        direct.message = None;
+                        self.link_modal = Some(LinkModal::PreparingLink);
+                    }
+                    Ok(Some(link)) => {
                         direct.message = None;
                         record(&mut self.session_log, direct, |log| {
                             log.link_minted(Instant::now(), &link)
@@ -688,7 +743,24 @@ impl App {
                     return result;
                 }
                 direct.message = None;
-                self.link_modal = Some(LinkModal::JoinEditor(JoinEditor::default()));
+                self.link_modal = Some(LinkModal::CodeEditor(CodeEditor::default()));
+            }
+            KeyCode::Char('r') => {
+                let accepts_reply = self
+                    .direct
+                    .as_ref()
+                    .is_some_and(|direct| direct.status.reply_enabled());
+                if accepts_reply {
+                    self.link_modal = Some(LinkModal::CodeEditor(CodeEditor {
+                        purpose: EditorPurpose::Reply,
+                        ..CodeEditor::default()
+                    }));
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(LinkModal::Reply(reply)) = &self.link_modal {
+                    result.action = Some(AppAction::Copy(reply.code.clone()));
+                }
             }
             KeyCode::Char('m') => {
                 if let Some(direct) = &mut self.direct {
@@ -708,18 +780,22 @@ impl App {
         result
     }
 
-    fn on_join_editor_key(&mut self, code: KeyCode) -> KeyResult {
+    fn on_editor_key(&mut self, code: KeyCode) -> KeyResult {
         let mut result = KeyResult::continue_without_action();
         match code {
             KeyCode::Esc => self.link_modal = None,
             KeyCode::Enter => {
                 let target = match self.link_modal.as_ref() {
-                    Some(LinkModal::JoinEditor(editor)) => editor
+                    Some(LinkModal::CodeEditor(editor)) => editor
                         .input
                         .trim_matches(|character: char| character.is_ascii_whitespace())
                         .to_owned(),
-                    _ => unreachable!("join editor remains open"),
+                    _ => unreachable!("code editor remains open"),
                 };
+                if self.editor_mut().purpose == EditorPurpose::Reply {
+                    self.submit_reply(&target);
+                    return result;
+                }
                 let validation = self
                     .direct
                     .as_mut()
@@ -729,10 +805,10 @@ impl App {
                 match validation {
                     Ok(()) => result.action = Some(AppAction::Join(target)),
                     Err(SessionJoinError::InvalidCapability) => {
-                        self.join_editor_mut().error = Some(JoinEditorError::Invalid);
+                        self.editor_mut().error = Some(CodeEditorError::Invalid);
                     }
                     Err(SessionJoinError::SecurelyConnected) => {
-                        self.join_editor_mut().error = Some(JoinEditorError::Connected);
+                        self.editor_mut().error = Some(CodeEditorError::Connected);
                     }
                     Err(SessionJoinError::Activation(_)) => {
                         unreachable!("validation cannot activate a join")
@@ -741,18 +817,17 @@ impl App {
             }
             KeyCode::Char(character) => {
                 let mut bytes = [0; 4];
-                self.join_editor_mut()
-                    .insert(character.encode_utf8(&mut bytes));
+                self.editor_mut().insert(character.encode_utf8(&mut bytes));
             }
-            KeyCode::Left => self.join_editor_mut().move_left(),
-            KeyCode::Right => self.join_editor_mut().move_right(),
-            KeyCode::Home => self.join_editor_mut().cursor = 0,
+            KeyCode::Left => self.editor_mut().move_left(),
+            KeyCode::Right => self.editor_mut().move_right(),
+            KeyCode::Home => self.editor_mut().cursor = 0,
             KeyCode::End => {
-                let editor = self.join_editor_mut();
+                let editor = self.editor_mut();
                 editor.cursor = editor.input.len();
             }
-            KeyCode::Backspace => self.join_editor_mut().backspace(),
-            KeyCode::Delete => self.join_editor_mut().delete(),
+            KeyCode::Backspace => self.editor_mut().backspace(),
+            KeyCode::Delete => self.editor_mut().delete(),
             _ => {}
         }
         result
@@ -767,16 +842,32 @@ impl App {
     }
 
     fn on_paste(&mut self, value: &str) -> KeyResult {
-        if let Some(LinkModal::JoinEditor(editor)) = &mut self.link_modal {
+        if let Some(LinkModal::CodeEditor(editor)) = &mut self.link_modal {
             editor.insert(value);
         }
         KeyResult::continue_without_action()
     }
 
-    fn join_editor_mut(&mut self) -> &mut JoinEditor {
+    fn editor_mut(&mut self) -> &mut CodeEditor {
         match self.link_modal.as_mut() {
-            Some(LinkModal::JoinEditor(editor)) => editor,
-            _ => unreachable!("join editor remains open"),
+            Some(LinkModal::CodeEditor(editor)) => editor,
+            _ => unreachable!("code editor remains open"),
+        }
+    }
+
+    fn submit_reply(&mut self, code: &str) {
+        let accepted = match &mut self.direct {
+            Some(direct) => {
+                let accepted = direct.port.accept_reply(code);
+                direct.status = direct.port.status();
+                record_diagnostics(&mut self.session_log, direct);
+                accepted
+            }
+            None => Err(ReplyError::NotListening),
+        };
+        match accepted {
+            Ok(()) => self.link_modal = None,
+            Err(error) => self.editor_mut().error = Some(CodeEditorError::Reply(error)),
         }
     }
 
@@ -816,10 +907,10 @@ impl App {
         }
     }
 
-    fn frame(&mut self, bucket_width: usize) {
+    fn frame(&mut self, bucket_width: usize) -> Option<AppAction> {
         self.frozen = self.frozen || self.error.get().is_some();
         self.latch_output();
-        self.refresh_direct(Instant::now());
+        let action = self.refresh_direct(Instant::now());
         self.drain_reference();
         if self.frozen {
             self.input_latency = None;
@@ -828,21 +919,56 @@ impl App {
             self.levels = self.visualiser.tick(bucket_width).to_vec();
         }
         self.drain_output_visual(bucket_width);
+        action
     }
 
-    fn refresh_direct(&mut self, now: Instant) {
+    fn refresh_direct(&mut self, now: Instant) -> Option<AppAction> {
         if let Some(direct) = &mut self.direct {
             let status = direct.port.status();
             if status != direct.status {
                 direct.message = None;
             }
             direct.status = status;
+            if let Some(notice) = direct.port.take_notice() {
+                direct.message = Some(notice_message(notice));
+            }
             let worker_events = direct.port.drain_events();
             record_diagnostics(&mut self.session_log, direct);
             let counters = direct.port.counters();
             record(&mut self.session_log, direct, |log| {
                 log.observe(now, status, &worker_events, counters)
             });
+        }
+        self.follow_codes(now)
+    }
+
+    fn follow_codes(&mut self, now: Instant) -> Option<AppAction> {
+        let direct = self.direct.as_mut()?;
+        match (&self.link_modal, direct.port.pending_reply()) {
+            (Some(LinkModal::Reply(shown)), Some(reply)) if *shown == reply => None,
+            (None | Some(LinkModal::Reply(_)), Some(reply)) => {
+                let copy = AppAction::Copy(reply.code.clone());
+                self.link_modal = Some(LinkModal::Reply(reply));
+                Some(copy)
+            }
+            (Some(LinkModal::Reply(_)), None) => {
+                self.link_modal = None;
+                None
+            }
+            (Some(LinkModal::PreparingLink), _) => {
+                if let Some(link) = direct.port.link() {
+                    record(&mut self.session_log, direct, |log| {
+                        log.link_minted(now, &link)
+                    });
+                    self.link_modal = Some(LinkModal::ReadOnly(link.clone()));
+                    return Some(AppAction::Copy(link));
+                }
+                if !matches!(direct.status, DirectStatus::PreparingLink { .. }) {
+                    self.link_modal = None;
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -957,6 +1083,38 @@ impl App {
     }
 }
 
+fn disconnected_state(status: DirectStatus) -> ui::DirectState {
+    match status {
+        DirectStatus::Idle { .. } => ui::DirectState::Idle,
+        DirectStatus::PreparingLink { .. } => ui::DirectState::PreparingLink,
+        DirectStatus::Listening { .. } => ui::DirectState::Listening,
+        DirectStatus::LinkStale { .. } => ui::DirectState::LinkStale,
+        DirectStatus::Connecting { .. } => ui::DirectState::Connecting,
+        DirectStatus::AwaitingPaste { .. } => ui::DirectState::AwaitingPaste,
+        DirectStatus::SecurelyConnected { .. } => ui::DirectState::SecurelyConnected,
+        DirectStatus::Relistening { .. } => ui::DirectState::Relistening,
+        DirectStatus::Redialling { .. } => ui::DirectState::Redialling,
+        DirectStatus::Unreachable { .. } => ui::DirectState::Unreachable,
+        DirectStatus::Rejected { .. } => ui::DirectState::Rejected,
+        DirectStatus::TimedOut { .. } => ui::DirectState::TimedOut,
+        DirectStatus::RoomFull { .. } => ui::DirectState::RoomFull,
+        DirectStatus::CallEnded { .. } => ui::DirectState::CallEnded,
+    }
+}
+
+fn notice_message(notice: Notice) -> &'static str {
+    match notice {
+        Notice::LinkFailed => "Could not start direct-link listening.",
+        Notice::GuestNotReached => {
+            "Could not reach your guest. Paste their code again, or ask for a new one."
+        }
+        Notice::HostNotReached => "Could not connect. Send this new code instead.",
+        Notice::NobodyConnected => "Nobody used your code in time. Join again for a new one.",
+        Notice::GuestAddressChanged => "Your network changed. Send this new code instead.",
+        Notice::LinkStale => "Your network changed. Press l to share a new link.",
+    }
+}
+
 fn disconnected_direct_view(
     state: ui::DirectState,
     message: Option<&'static str>,
@@ -971,12 +1129,17 @@ fn disconnected_direct_view(
         peer_seat: None,
         peer_address: None,
         direction: None,
+        accepts_reply: false,
     }
 }
 
 fn desired_muted(status: DirectStatus) -> bool {
     match status {
         DirectStatus::Idle { desired_muted }
+        | DirectStatus::PreparingLink { desired_muted }
+        | DirectStatus::LinkStale { desired_muted }
+        | DirectStatus::AwaitingPaste { desired_muted }
+        | DirectStatus::CallEnded { desired_muted }
         | DirectStatus::Listening { desired_muted }
         | DirectStatus::Connecting { desired_muted }
         | DirectStatus::SecurelyConnected { desired_muted, .. }
@@ -987,6 +1150,13 @@ fn desired_muted(status: DirectStatus) -> bool {
         | DirectStatus::TimedOut { desired_muted }
         | DirectStatus::RoomFull { desired_muted } => desired_muted,
     }
+}
+
+fn minutes_until(deadline: Instant, now: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(now)
+        .as_secs()
+        .div_ceil(60)
 }
 
 fn round_ms(latency: Duration) -> u64 {
@@ -1044,7 +1214,7 @@ async fn execute_action(action: AppAction, app: &mut App, clipboard: &mut impl C
         }
         AppAction::Join(uri) => match clipboard.cancel().await {
             Ok(()) => app.activate_join(&uri),
-            Err(_) => app.join_editor_mut().error = Some(JoinEditorError::ClipboardCleanup),
+            Err(_) => app.editor_mut().error = Some(CodeEditorError::ClipboardCleanup),
         },
     }
 }
@@ -1120,7 +1290,9 @@ pub async fn run(
                     let size = terminal.size()?;
                     let area = Rect::new(0, 0, size.width, size.height);
                     let bucket_width = ui::visual_content(ui::panels(area).visual).width as usize;
-                    app.frame(bucket_width);
+                    if let Some(action) = app.frame(bucket_width) {
+                        execute_action(action, &mut app, &mut clipboard).await;
+                    }
                     let mic_error = app.mic_error();
                     let show_settings = app.show_settings();
                     let latency = app.latency_view();
@@ -1166,7 +1338,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        App, AppAction, BracketedPasteGuard, JoinEditor, JoinEditorError, KeyResult, LinkModal,
+        App, AppAction, BracketedPasteGuard, CodeEditor, CodeEditorError, KeyResult, LinkModal,
         Outcome, View,
     };
     use crate::audio::batch::{BatchMeta, Feed};
@@ -1180,8 +1352,8 @@ mod tests {
     use crate::headless::events::EventWriter;
     use crate::net::direct::{
         BootstrapResult, Diagnosed, Diagnostic, DirectCounters, DirectError, DirectSeat,
-        DirectStatus, JoinError, MintError, SessionJoinError, Stamped, WorkerError,
-        WorkerErrorCategory, WorkerEvent, WorkerExit,
+        DirectStatus, JoinError, MintError, Notice, PendingReply, ReplyError, SessionJoinError,
+        Stamped, WorkerError, WorkerErrorCategory, WorkerEvent, WorkerExit,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
@@ -2912,6 +3084,12 @@ mod tests {
         diagnostics: Vec<Stamped>,
         final_diagnostics: Vec<Stamped>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        hold_mint: bool,
+        pasted: Vec<String>,
+        paste_result: Result<(), ReplyError>,
+        reply: Option<PendingReply>,
+        cancelled: usize,
+        notice: Option<Notice>,
     }
 
     #[derive(Clone)]
@@ -2989,10 +3167,16 @@ mod tests {
     struct FakeDirect(Arc<std::sync::Mutex<FakeDirectState>>);
 
     impl super::DirectPort for FakeDirect {
-        fn mint(&mut self) -> Result<String, MintError> {
+        fn mint(&mut self) -> Result<Option<String>, MintError> {
             let mut state = self.0.lock().unwrap();
             if let Some(link) = &state.cached_link {
-                return Ok(link.clone());
+                return Ok(Some(link.clone()));
+            }
+            if state.hold_mint {
+                state.status = DirectStatus::PreparingLink {
+                    desired_muted: false,
+                };
+                return Ok(None);
             }
             state.activations += 1;
             let result = state.mint_result.take().expect("fake mint result");
@@ -3002,7 +3186,34 @@ mod tests {
                     desired_muted: super::desired_muted(state.status),
                 };
             }
-            result
+            result.map(Some)
+        }
+
+        fn link(&self) -> Option<String> {
+            self.0.lock().unwrap().cached_link.clone()
+        }
+
+        fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
+            let mut state = self.0.lock().unwrap();
+            state.pasted.push(code.to_owned());
+            state.paste_result
+        }
+
+        fn pending_reply(&self) -> Option<PendingReply> {
+            self.0.lock().unwrap().reply.clone()
+        }
+
+        fn cancel_join(&mut self) {
+            let mut state = self.0.lock().unwrap();
+            state.cancelled += 1;
+            state.reply = None;
+            state.status = DirectStatus::Idle {
+                desired_muted: false,
+            };
+        }
+
+        fn take_notice(&mut self) -> Option<Notice> {
+            self.0.lock().unwrap().notice.take()
         }
 
         fn validate_join(&self, uri: &str) -> Result<(), SessionJoinError> {
@@ -3058,6 +3269,10 @@ mod tests {
             state.mute_requests.push(muted);
             let previous = state.status;
             state.status = match state.status {
+                status @ (DirectStatus::PreparingLink { .. }
+                | DirectStatus::LinkStale { .. }
+                | DirectStatus::AwaitingPaste { .. }
+                | DirectStatus::CallEnded { .. }) => status,
                 DirectStatus::Idle { .. } => DirectStatus::Idle {
                     desired_muted: muted,
                 },
@@ -3074,6 +3289,7 @@ mod tests {
                     peer_address,
                     ..
                 } => DirectStatus::SecurelyConnected {
+                    interrupted: false,
                     desired_muted: muted,
                     peer_muted,
                     local_seat,
@@ -3151,6 +3367,12 @@ mod tests {
             diagnostics: Vec::new(),
             final_diagnostics: Vec::new(),
             order,
+            hold_mint: false,
+            pasted: Vec::new(),
+            paste_result: Ok(()),
+            reply: None,
+            cancelled: 0,
+            notice: None,
         }));
         (
             Box::new(FakeDirect(state.clone())),
@@ -3175,12 +3397,12 @@ mod tests {
     fn open_join_editor(app: &mut App) {
         let result = app.on_key(press(KeyCode::Char('j')));
         assert_eq!(result, KeyResult::continue_without_action());
-        assert!(matches!(app.link_modal, Some(LinkModal::JoinEditor(_))));
+        assert!(matches!(app.link_modal, Some(LinkModal::CodeEditor(_))));
     }
 
-    fn join_editor(app: &App) -> &JoinEditor {
+    fn join_editor(app: &App) -> &CodeEditor {
         match app.link_modal.as_ref() {
-            Some(LinkModal::JoinEditor(editor)) => editor,
+            Some(LinkModal::CodeEditor(editor)) => editor,
             _ => panic!("join editor expected"),
         }
     }
@@ -3254,12 +3476,12 @@ mod tests {
         let result = app.on_key(press(KeyCode::Enter));
 
         assert_eq!(result.action, None);
-        let LinkModal::JoinEditor(editor) = app.link_modal.as_ref().unwrap() else {
+        let LinkModal::CodeEditor(editor) = app.link_modal.as_ref().unwrap() else {
             panic!("invalid input must remain in the join editor")
         };
         assert_eq!(editor.input, "x");
         assert_eq!(editor.cursor, 1);
-        assert_eq!(editor.error, Some(JoinEditorError::Invalid));
+        assert_eq!(editor.error, Some(CodeEditorError::Invalid));
         assert_eq!(fake.activations(), 1);
         assert_eq!(fake.validations(), 1);
         assert!(fake.join_targets().is_empty());
@@ -3324,7 +3546,7 @@ mod tests {
 
         assert_eq!(join_editor(&app).input, before);
         assert_eq!(join_editor(&app).cursor, cursor);
-        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+        assert_eq!(join_editor(&app).error, Some(CodeEditorError::TooLong));
         app.on_key(press(KeyCode::Backspace));
         assert_eq!(join_editor(&app).input.len(), 510);
         assert_eq!(join_editor(&app).error, None);
@@ -3345,7 +3567,7 @@ mod tests {
 
         assert_eq!(join_editor(&app).input, "a".repeat(512));
         assert_eq!(join_editor(&app).cursor, 512);
-        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+        assert_eq!(join_editor(&app).error, Some(CodeEditorError::TooLong));
     }
 
     #[test]
@@ -3365,7 +3587,7 @@ mod tests {
 
         assert_eq!(join_editor(&app).input, before);
         assert_eq!(join_editor(&app).cursor, cursor);
-        assert_eq!(join_editor(&app).error, Some(JoinEditorError::TooLong));
+        assert_eq!(join_editor(&app).error, Some(CodeEditorError::TooLong));
         app.on_event(Event::Paste("z".to_owned())).unwrap();
         assert_eq!(join_editor(&app).input, "éz");
         assert_eq!(join_editor(&app).error, None);
@@ -3447,7 +3669,7 @@ mod tests {
         let result = app.on_key(press(KeyCode::Enter));
 
         assert_eq!(result.action, Some(AppAction::Join(VALID_URI.to_owned())));
-        assert!(matches!(app.link_modal, Some(LinkModal::JoinEditor(_))));
+        assert!(matches!(app.link_modal, Some(LinkModal::CodeEditor(_))));
         assert_eq!(fake.validations(), 1);
         assert!(
             fake.join_targets().is_empty(),
@@ -3465,7 +3687,7 @@ mod tests {
         );
         open_join_editor(&mut app);
         assert_eq!(app.on_key(press(KeyCode::Enter)).action, None);
-        assert_eq!(join_editor(&app).error, Some(JoinEditorError::Invalid));
+        assert_eq!(join_editor(&app).error, Some(CodeEditorError::Invalid));
 
         app.on_event(Event::Paste(VALID_URI.to_owned())).unwrap();
         app.on_key(press(KeyCode::Home));
@@ -3479,7 +3701,7 @@ mod tests {
         assert_eq!(app.on_key(press(KeyCode::Enter)).action, None);
         assert_eq!(join_editor(&app).input, exact);
         assert_eq!(join_editor(&app).cursor, cursor);
-        assert_eq!(join_editor(&app).error, Some(JoinEditorError::Invalid));
+        assert_eq!(join_editor(&app).error, Some(CodeEditorError::Invalid));
         assert_eq!(fake.validations(), 2);
         assert!(fake.join_targets().is_empty());
     }
@@ -3490,6 +3712,7 @@ mod tests {
             DirectStatus::SecurelyConnected {
                 desired_muted: false,
                 peer_muted: false,
+                interrupted: false,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
                 peer_address: PEER_ADDRESS,
@@ -3575,6 +3798,7 @@ mod tests {
             DirectStatus::SecurelyConnected {
                 desired_muted: false,
                 peer_muted: false,
+                interrupted: false,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
                 peer_address: PEER_ADDRESS,
@@ -3598,6 +3822,7 @@ mod tests {
             DirectStatus::SecurelyConnected {
                 desired_muted: true,
                 peer_muted: true,
+                interrupted: false,
                 local_seat: DirectSeat::Zero,
                 peer_seat: DirectSeat::One,
                 peer_address: PEER_ADDRESS,
@@ -3616,6 +3841,7 @@ mod tests {
                 peer_seat: Some(1),
                 peer_address: Some(PEER_ADDRESS),
                 direction: Some("0°"),
+                accepts_reply: false,
             }
         );
     }
@@ -3879,7 +4105,7 @@ mod tests {
         assert!(fake.join_targets().is_empty());
         assert!(matches!(
             app.link_modal(CopyState::Copied),
-            Some(ui::LinkModalView::JoinEditor {
+            Some(ui::LinkModalView::CodeEditor {
                 input: VALID_URI,
                 error: Some("Could not confirm clipboard cleanup."),
                 ..
@@ -3947,6 +4173,7 @@ mod tests {
                 self.direct.set_status(DirectStatus::SecurelyConnected {
                     desired_muted: false,
                     peer_muted: false,
+                    interrupted: false,
                     local_seat: DirectSeat::Zero,
                     peer_seat: DirectSeat::One,
                     peer_address: PEER_ADDRESS,
@@ -4108,6 +4335,7 @@ mod tests {
         fake.set_status(DirectStatus::SecurelyConnected {
             desired_muted: false,
             peer_muted: false,
+            interrupted: false,
             local_seat: DirectSeat::Zero,
             peer_seat: DirectSeat::One,
             peer_address: PEER_ADDRESS,
@@ -4221,6 +4449,7 @@ mod tests {
         DirectStatus::SecurelyConnected {
             desired_muted: false,
             peer_muted,
+            interrupted: false,
             local_seat: DirectSeat::One,
             peer_seat: DirectSeat::Zero,
             peer_address: PEER_ADDRESS,
@@ -4654,5 +4883,209 @@ mod tests {
 
         assert!(panic.is_err());
         assert_eq!(*bytes.lock().unwrap(), b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    fn reply(code: &str) -> PendingReply {
+        PendingReply {
+            code: code.to_owned(),
+            expires: Instant::now() + Duration::from_secs(600),
+            strict_router: false,
+        }
+    }
+
+    fn listening() -> DirectStatus {
+        DirectStatus::Listening {
+            desired_muted: false,
+        }
+    }
+
+    fn awaiting_paste() -> DirectStatus {
+        DirectStatus::AwaitingPaste {
+            desired_muted: false,
+        }
+    }
+
+    fn reconnecting(local_seat: DirectSeat) -> DirectStatus {
+        let peer_seat = match local_seat {
+            DirectSeat::Zero => DirectSeat::One,
+            DirectSeat::One => DirectSeat::Zero,
+        };
+        DirectStatus::SecurelyConnected {
+            desired_muted: false,
+            peer_muted: false,
+            interrupted: true,
+            local_seat,
+            peer_seat,
+            peer_address: PEER_ADDRESS,
+        }
+    }
+
+    #[test]
+    fn a_link_that_takes_time_opens_and_copies_when_it_is_ready() {
+        let idle = DirectStatus::Idle {
+            desired_muted: false,
+        };
+        let (mut app, fake) = app_with_direct(idle, None);
+        fake.0.lock().unwrap().hold_mint = true;
+
+        let pressed = app.on_key(press(KeyCode::Char('l')));
+        assert_eq!(pressed, KeyResult::continue_without_action());
+        assert!(matches!(app.link_modal, Some(LinkModal::PreparingLink)));
+        assert_eq!(app.refresh_direct(Instant::now()), None);
+        assert!(matches!(app.link_modal, Some(LinkModal::PreparingLink)));
+
+        fake.0.lock().unwrap().cached_link = Some("the link".to_owned());
+        fake.set_status(listening());
+        assert_eq!(
+            app.refresh_direct(Instant::now()),
+            Some(AppAction::Copy("the link".to_owned()))
+        );
+        assert!(matches!(&app.link_modal, Some(LinkModal::ReadOnly(link)) if link == "the link"));
+        assert_eq!(app.refresh_direct(Instant::now()), None, "copied once");
+    }
+
+    #[test]
+    fn a_link_that_fails_later_closes_its_window_and_says_so() {
+        let idle = DirectStatus::Idle {
+            desired_muted: false,
+        };
+        let (mut app, fake) = app_with_direct(idle, None);
+        fake.0.lock().unwrap().hold_mint = true;
+        app.on_key(press(KeyCode::Char('l')));
+
+        fake.set_status(idle);
+        fake.0.lock().unwrap().notice = Some(Notice::LinkFailed);
+        app.refresh_direct(Instant::now());
+
+        assert!(app.link_modal.is_none());
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("Could not start direct-link listening.")
+        );
+    }
+
+    #[test]
+    fn a_reply_code_opens_copies_updates_and_closes_with_the_session() {
+        let (mut app, fake) = app_with_direct(awaiting_paste(), None);
+        fake.0.lock().unwrap().reply = Some(reply("first"));
+
+        assert_eq!(
+            app.refresh_direct(Instant::now()),
+            Some(AppAction::Copy("first".to_owned()))
+        );
+        assert_eq!(app.refresh_direct(Instant::now()), None);
+        assert_eq!(
+            app.on_key(press(KeyCode::Char('c'))).action,
+            Some(AppAction::Copy("first".to_owned()))
+        );
+
+        {
+            let mut state = fake.0.lock().unwrap();
+            state.reply = Some(reply("second"));
+            state.notice = Some(Notice::GuestAddressChanged);
+        }
+        assert_eq!(
+            app.refresh_direct(Instant::now()),
+            Some(AppAction::Copy("second".to_owned()))
+        );
+        assert_eq!(
+            app.direct_view().unwrap().message,
+            Some("Your network changed. Send this new code instead.")
+        );
+
+        fake.0.lock().unwrap().reply = None;
+        fake.set_status(secure(false));
+        assert_eq!(app.refresh_direct(Instant::now()), None);
+        assert!(app.link_modal.is_none(), "connecting closes the window");
+    }
+
+    #[test]
+    fn escape_in_the_reply_window_cancels_joining() {
+        let (mut app, fake) = app_with_direct(awaiting_paste(), None);
+        fake.0.lock().unwrap().reply = Some(reply("code"));
+        app.refresh_direct(Instant::now());
+
+        let result = app.on_key(press(KeyCode::Esc));
+
+        assert_eq!(result.action, Some(AppAction::CancelClipboard));
+        assert_eq!(fake.0.lock().unwrap().cancelled, 1);
+        assert!(app.link_modal.is_none());
+        assert_eq!(app.refresh_direct(Instant::now()), None);
+        assert!(app.link_modal.is_none());
+    }
+
+    #[test]
+    fn a_reply_code_never_replaces_text_being_typed() {
+        let (mut app, fake) = app_with_direct(awaiting_paste(), None);
+        app.on_key(press(KeyCode::Char('j')));
+        app.on_event(Event::Paste("half a link".to_owned()));
+        fake.0.lock().unwrap().reply = Some(reply("code"));
+
+        assert_eq!(app.refresh_direct(Instant::now()), None);
+        assert_eq!(join_editor(&app).input, "half a link");
+        app.on_key(press(KeyCode::Esc));
+        assert!(app.refresh_direct(Instant::now()).is_some());
+    }
+
+    #[test]
+    fn pasting_a_reply_code_connects_and_a_refusal_explains_itself() {
+        let (mut app, fake) = app_with_direct(listening(), None);
+        app.on_key(press(KeyCode::Char('r')));
+        app.on_event(Event::Paste(" the code\n".to_owned()));
+        fake.0.lock().unwrap().paste_result = Err(ReplyError::Invalid);
+
+        app.on_key(press(KeyCode::Enter));
+        assert_eq!(
+            join_editor(&app).error.unwrap().message(),
+            "That code is not for this link."
+        );
+
+        fake.0.lock().unwrap().paste_result = Ok(());
+        app.on_key(press(KeyCode::Enter));
+        assert!(app.link_modal.is_none());
+        assert_eq!(fake.0.lock().unwrap().pasted, ["the code", "the code"]);
+        assert_eq!(fake.validations(), 0, "a reply code is not a link");
+    }
+
+    #[test]
+    fn reply_codes_can_be_pasted_only_by_a_waiting_or_interrupted_host() {
+        let disconnected = DirectStatus::Unreachable {
+            desired_muted: false,
+        };
+        for (status, allowed) in [
+            (listening(), true),
+            (reconnecting(DirectSeat::Zero), true),
+            (reconnecting(DirectSeat::One), false),
+            (secure(false), false),
+            (awaiting_paste(), false),
+            (disconnected, false),
+        ] {
+            let (mut app, _) = app_with_direct(status, None);
+            assert_eq!(app.direct_view().unwrap().accepts_reply, allowed);
+            app.on_key(press(KeyCode::Char('r')));
+            assert_eq!(app.link_modal.is_some(), allowed, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_call_shows_reconnecting_and_keeps_the_peer_visible() {
+        let (app, _) = app_with_direct(reconnecting(DirectSeat::One), None);
+
+        let view = app.direct_view().unwrap();
+
+        assert_eq!(view.state, ui::DirectState::Reconnecting);
+        assert_eq!(view.peer_address, Some(PEER_ADDRESS));
+    }
+
+    #[test]
+    fn remaining_minutes_round_up_and_stop_at_zero() {
+        let now = Instant::now();
+        for (secs, minutes) in [(600, 10), (541, 10), (540, 9), (1, 1), (0, 0)] {
+            assert_eq!(
+                super::minutes_until(now + Duration::from_secs(secs), now),
+                minutes
+            );
+        }
+        assert_eq!(super::minutes_until(now, now + Duration::from_secs(5)), 0);
     }
 }

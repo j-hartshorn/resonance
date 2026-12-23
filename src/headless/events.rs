@@ -488,7 +488,11 @@ fn reason_name(reason: RejectReason) -> &'static str {
 fn status_name(status: DirectStatus) -> &'static str {
     match status {
         DirectStatus::Idle { .. } => "idle",
+        DirectStatus::PreparingLink { .. } => "preparing_link",
         DirectStatus::Listening { .. } => "listening",
+        DirectStatus::LinkStale { .. } => "link_stale",
+        DirectStatus::AwaitingPaste { .. } => "awaiting_paste",
+        DirectStatus::CallEnded { .. } => "call_ended",
         DirectStatus::Connecting { .. } => "connecting",
         DirectStatus::SecurelyConnected { .. } => "securely_connected",
         DirectStatus::Relistening { .. } => "relistening",
@@ -518,6 +522,7 @@ mod tests {
     const SECURE: DirectStatus = DirectStatus::SecurelyConnected {
         desired_muted: false,
         peer_muted: true,
+        interrupted: false,
         local_seat: DirectSeat::One,
         peer_seat: DirectSeat::Zero,
         peer_address: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7000)),

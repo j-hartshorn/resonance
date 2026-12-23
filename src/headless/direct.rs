@@ -946,7 +946,7 @@ mod tests {
         } = live_core(48_000, 2, 12_000, 1, 1);
         let sink = Sink::new(renderer, start, start, None).unwrap();
         let input = SessionInput {
-            local_addresses: vec!["127.0.0.1".parse().unwrap()],
+            local_addresses: vec!["127.0.0.1".parse().unwrap()].into(),
             capture_rate: source.rate(),
             output_rate: 48_000,
             brirs: Brirs::prepare(48_000).unwrap(),
@@ -973,7 +973,7 @@ mod tests {
                     ..
                 } = live_core(48_000, 2, 12_000, 1, 1);
                 let input = SessionInput {
-                    local_addresses: vec!["127.0.0.1".parse().unwrap()],
+                    local_addresses: vec!["127.0.0.1".parse().unwrap()].into(),
                     capture_rate: 48_000,
                     output_rate: 48_000,
                     brirs: Brirs::prepare(48_000).unwrap(),
@@ -1375,7 +1375,7 @@ mod tests {
     fn session_input() -> SessionInput {
         let LiveCore { playout, reset, .. } = live_core(48_000, 2, 12_000, 1, 1);
         SessionInput {
-            local_addresses: vec!["127.0.0.1".parse().unwrap()],
+            local_addresses: vec!["127.0.0.1".parse().unwrap()].into(),
             capture_rate: 48_000,
             output_rate: 48_000,
             brirs: Brirs::prepare(48_000).unwrap(),
@@ -1388,7 +1388,10 @@ mod tests {
 
     fn partially_bindable_input() -> SessionInput {
         let mut input = session_input();
-        input.local_addresses.push("192.0.2.1".parse().unwrap());
+        input.local_addresses = ["127.0.0.1", "192.0.2.1"]
+            .map(|address| address.parse().unwrap())
+            .to_vec()
+            .into();
         input
     }
 

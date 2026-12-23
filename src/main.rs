@@ -173,7 +173,7 @@ async fn run_direct_headless(
         }
     };
     let input = net::direct::SessionInput {
-        local_addresses,
+        local_addresses: local_addresses.into(),
         capture_rate: source.rate(),
         output_rate: 48_000,
         brirs,

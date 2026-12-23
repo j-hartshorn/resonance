@@ -15,7 +15,16 @@ pub enum LinkModalView<'a> {
         link: &'a str,
         copy: CopyState,
     },
-    JoinEditor {
+    PreparingLink,
+    Reply {
+        code: &'a str,
+        copy: CopyState,
+        minutes_left: u64,
+        strict_router: bool,
+    },
+    CodeEditor {
+        title: &'a str,
+        action: &'a str,
         input: &'a str,
         cursor: usize,
         error: Option<&'a str>,
@@ -25,46 +34,86 @@ pub enum LinkModalView<'a> {
 impl Widget for LinkModalView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         match self {
-            Self::ReadOnly { link, copy } => render_read_only(area, buf, link, copy),
-            Self::JoinEditor {
+            Self::ReadOnly { link, copy } => render_text(
+                area,
+                buf,
+                " Link ",
+                &[link, copy_status(copy), "[Esc] close"],
+            ),
+            Self::PreparingLink => {
+                render_text(area, buf, " Link ", &["Preparing your link", "[Esc] close"])
+            }
+            Self::Reply {
+                code,
+                copy,
+                minutes_left,
+                strict_router,
+            } => {
+                let expiry = format!("{}. Expires in {minutes_left} min.", copy_status(copy));
+                let mut paragraphs = vec![
+                    "Send this reply code to the person who invited you:",
+                    code,
+                    &expiry,
+                ];
+                if strict_router {
+                    paragraphs.push("Your network may block direct calls.");
+                }
+                paragraphs.push("[c] copy again  [Esc] cancel joining");
+                render_text(area, buf, " Reply code ", &paragraphs);
+            }
+            Self::CodeEditor {
+                title,
+                action,
                 input,
                 cursor,
                 error,
-            } => render_join_editor(area, buf, input, cursor, error),
+            } => render_editor(
+                area,
+                buf,
+                &format!(" {title} "),
+                &format!("[Enter] {action}  [Esc] cancel"),
+                input,
+                cursor,
+                error,
+            ),
         }
     }
 }
 
-fn render_read_only(area: Rect, buf: &mut Buffer, link: &str, copy: CopyState) {
-    let modal = modal_area(area, link);
-    Clear.render(modal, buf);
-    let status = match copy {
+fn copy_status(copy: CopyState) -> &'static str {
+    match copy {
         CopyState::Copying => "Copying",
         CopyState::Copied => "Copied",
-        CopyState::Failed(_) => "Failed",
-    };
+        CopyState::Failed(_) => "Copy failed",
+    }
+}
+
+fn render_text(area: Rect, buf: &mut Buffer, title: &str, paragraphs: &[&str]) {
+    let modal = modal_area(area, paragraphs);
+    Clear.render(modal, buf);
     let block = Block::bordered()
-        .title(" Link ")
+        .title(title.to_owned())
         .padding(Padding::horizontal(1));
-    Paragraph::new(format!("{link}\n\n{status}\n\n[Esc] close"))
+    Paragraph::new(paragraphs.join("\n\n"))
         .block(block)
         .wrap(Wrap { trim: false })
         .render(modal, buf);
 }
 
-fn render_join_editor(
+fn render_editor(
     area: Rect,
     buf: &mut Buffer,
+    title: &str,
+    help: &str,
     input: &str,
     cursor: usize,
     error: Option<&str>,
 ) {
     let error = error.unwrap_or("");
-    let help = "[Enter] join  [Esc] cancel";
-    let modal = join_modal_area(area, input, cursor, error, help);
+    let modal = editor_modal_area(area, input, cursor, error, help);
     Clear.render(modal, buf);
     let block = Block::bordered()
-        .title(" Join ")
+        .title(title.to_owned())
         .padding(Padding::horizontal(1));
     let content = block.inner(modal);
     block.render(modal, buf);
@@ -72,7 +121,7 @@ fn render_join_editor(
     let width = usize::from(content.width.max(1));
     let error_rows = wrapped_rows(error, width);
     let help_rows = wrapped_rows(help, width);
-    let (input_area, error_area, help_area) = join_content_areas(content, error_rows, help_rows);
+    let (input_area, error_area, help_area) = editor_content_areas(content, error_rows, help_rows);
     if input_area.width > 0 && input_area.height > 0 {
         let (lines, cursor_row) = wrapped_input_lines(input, cursor, width);
         let height = usize::from(input_area.height);
@@ -171,7 +220,7 @@ fn push_input_span(
     row
 }
 
-fn join_content_areas(content: Rect, error_rows: u16, help_rows: u16) -> (Rect, Rect, Rect) {
+fn editor_content_areas(content: Rect, error_rows: u16, help_rows: u16) -> (Rect, Rect, Rect) {
     let input_rows = content.height.min(1);
     let mut remaining = content.height.saturating_sub(input_rows);
     let error_rows = take_rows(&mut remaining, error_rows);
@@ -225,14 +274,18 @@ fn char_boundary_at_or_before(value: &str, cursor: usize) -> usize {
     cursor
 }
 
-fn modal_area(area: Rect, link: &str) -> Rect {
+fn modal_area(area: Rect, paragraphs: &[&str]) -> Rect {
     let width = area.width.min(MAX_MODAL_WIDTH);
     let content_width = usize::from(width.saturating_sub(4).max(1));
-    let content_rows = wrapped_rows(link, content_width).saturating_add(4);
+    let gaps = u16::try_from(paragraphs.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    let content_rows = paragraphs
+        .iter()
+        .map(|paragraph| wrapped_rows(paragraph, content_width))
+        .fold(gaps, u16::saturating_add);
     centred_modal(area, width, content_rows)
 }
 
-fn join_modal_area(area: Rect, input: &str, cursor: usize, error: &str, help: &str) -> Rect {
+fn editor_modal_area(area: Rect, input: &str, cursor: usize, error: &str, help: &str) -> Rect {
     let width = area.width.min(MAX_MODAL_WIDTH);
     let content_width = usize::from(width.saturating_sub(4).max(1));
     let input_rows = u16::try_from(wrapped_input_lines(input, cursor, content_width).0.len())
@@ -291,7 +344,7 @@ mod tests {
 
     fn rendered_link(terminal: &Terminal<TestBackend>, link: &str) -> String {
         let area = terminal.backend().buffer().area;
-        let modal = modal_area(area, link);
+        let modal = modal_area(area, &[link, "Copied", "[Esc] close"]);
         let width = usize::from(modal.width.saturating_sub(4).max(1));
         let rows = link.len().div_ceil(width) as u16;
         (modal.y + 1..modal.y + 1 + rows)
@@ -355,7 +408,9 @@ mod tests {
     #[test]
     fn empty_join_editor_has_a_visible_end_cursor_and_help() {
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: "",
                 cursor: 0,
                 error: None,
@@ -377,7 +432,9 @@ mod tests {
     #[test]
     fn utf8_cursor_styles_the_character_at_the_byte_boundary() {
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: "aé日z",
                 cursor: 1,
                 error: Some("Enter a valid direct link."),
@@ -399,7 +456,9 @@ mod tests {
     #[test]
     fn too_long_error_is_visible() {
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: "resonance://join/",
                 cursor: 17,
                 error: Some("Link is too long (maximum 512 bytes)."),
@@ -415,7 +474,9 @@ mod tests {
     fn maximum_input_keeps_end_cursor_and_limit_error_visible_in_constrained_modal() {
         let input = "a".repeat(512);
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: &input,
                 cursor: input.len(),
                 error: Some("Link is too long (maximum 512 bytes)."),
@@ -439,7 +500,9 @@ mod tests {
     fn narrow_join_editor_keeps_cursor_and_production_error_visible() {
         let input = format!("{}Z{}", "a".repeat(80), "b".repeat(80));
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: &input,
                 cursor: 80,
                 error: Some("Link is too long (maximum 512 bytes)."),
@@ -466,7 +529,9 @@ mod tests {
     #[test]
     fn zero_width_utf8_character_still_has_a_visible_cursor() {
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: "\u{0301}a",
                 cursor: 0,
                 error: None,
@@ -488,7 +553,9 @@ mod tests {
     fn wide_utf8_input_wraps_completely_without_hiding_help() {
         let input = "日".repeat(60);
         let terminal = draw(
-            LinkModalView::JoinEditor {
+            LinkModalView::CodeEditor {
+                title: "Join",
+                action: "join",
                 input: &input,
                 cursor: input.len(),
                 error: None,
@@ -512,7 +579,9 @@ mod tests {
     fn zero_one_and_tiny_join_areas_do_not_panic() {
         for (width, height) in [(0, 0), (1, 1), (5, 3)] {
             draw(
-                LinkModalView::JoinEditor {
+                LinkModalView::CodeEditor {
+                    title: "Join",
+                    action: "join",
                     input: "é\n日",
                     cursor: 2,
                     error: Some("Enter a valid direct link."),
@@ -536,5 +605,43 @@ mod tests {
             Rect::ZERO,
             &mut buffer,
         );
+    }
+
+    const REPLY: &str = "resonance://reply/AQMDAwMDAwMDAwMDAwMDAwNhYmNYWVoBAcCoAQcTiMsAcQcXcAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHabcdefghijklmnopqrstuv";
+
+    fn reply_view(strict_router: bool) -> LinkModalView<'static> {
+        LinkModalView::Reply {
+            code: REPLY,
+            copy: CopyState::Copied,
+            minutes_left: 10,
+            strict_router,
+        }
+    }
+
+    #[test]
+    fn reply_window_snapshot() {
+        insta::assert_snapshot!(draw(reply_view(false), 80, 16).backend());
+    }
+
+    #[test]
+    fn strict_router_reply_window_snapshot() {
+        insta::assert_snapshot!(draw(reply_view(true), 80, 18).backend());
+    }
+
+    #[test]
+    fn preparing_link_window_snapshot() {
+        insta::assert_snapshot!(draw(LinkModalView::PreparingLink, 80, 9).backend());
+    }
+
+    #[test]
+    fn reply_editor_window_snapshot() {
+        let view = LinkModalView::CodeEditor {
+            title: "Paste reply code",
+            action: "connect",
+            input: REPLY,
+            cursor: REPLY.len(),
+            error: Some("That code is not for this link."),
+        };
+        insta::assert_snapshot!(draw(view, 80, 12).backend());
     }
 }

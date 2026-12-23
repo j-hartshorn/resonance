@@ -30,14 +30,16 @@ pub(crate) use diagnostic::{
 };
 #[allow(unused_imports)]
 pub(crate) use runtime::{
-    ConnectionState, DEFAULT_STUN_SERVERS, DirectError, DirectHandle, JoinError, MintedCapability,
-    PreparedMinter, ReplyCode, ReplyError, SessionInput, WorkerError, WorkerErrorCategory,
-    WorkerEvent, discover_ipv4_addresses, join, join_file, join_file_or_reply, join_loopback,
-    join_loopback_file, mint_loopback, prepare_mint, prepare_mint_loopback, read_reply, start_idle,
+    Activation, ConnectionState, DEFAULT_STUN_SERVERS, DirectError, DirectHandle, JoinError,
+    LocalAddresses, MintedCapability, PreparedMinter, ReplyCode, ReplyError, SessionInput,
+    WorkerError, WorkerErrorCategory, WorkerEvent, discover_ipv4_addresses, join, join_file,
+    join_file_or_reply, join_loopback, join_loopback_file, mint_loopback, prepare_mint,
+    prepare_mint_loopback, read_reply, start_idle,
 };
 #[allow(unused_imports)]
 pub(crate) use session::{
-    DirectCounters, DirectSeat, DirectSession, DirectStatus, MintError, SessionJoinError,
+    DirectCounters, DirectSeat, DirectSession, DirectStatus, MintError, Notice, PendingReply,
+    SessionJoinError,
 };
 #[allow(dead_code)]
 mod sdp;

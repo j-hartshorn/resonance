@@ -32,15 +32,26 @@ pub struct LatencyView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectState {
     Idle,
+    PreparingLink,
     Listening,
+    LinkStale,
     Connecting,
+    AwaitingPaste,
     SecurelyConnected,
+    Reconnecting,
     Relistening,
     Redialling,
     Unreachable,
     Rejected,
     TimedOut,
     RoomFull,
+    CallEnded,
+}
+
+impl DirectState {
+    pub(super) fn has_peer(self) -> bool {
+        matches!(self, Self::SecurelyConnected | Self::Reconnecting)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +64,7 @@ pub struct DirectView {
     pub peer_seat: Option<u8>,
     pub peer_address: Option<SocketAddr>,
     pub direction: Option<&'static str>,
+    pub accepts_reply: bool,
 }
 
 pub struct Panels {
@@ -274,6 +286,7 @@ mod tests {
     fn direct_view(state: DirectState, self_muted: bool, peer_muted: bool) -> DirectView {
         let connected = state == DirectState::SecurelyConnected;
         DirectView {
+            accepts_reply: false,
             state,
             message: None,
             peer_muted,
@@ -410,7 +423,9 @@ mod tests {
                 false,
                 false,
                 None,
-                Some(LinkModalView::JoinEditor {
+                Some(LinkModalView::CodeEditor {
+                    title: "Join",
+                    action: "join",
                     input: "resonance://join/invalid link",
                     cursor: 17,
                     error: Some("Enter a valid direct link."),

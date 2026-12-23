@@ -1,0 +1,20 @@
+---
+source: src/ui/link_modal.rs
+expression: "draw(reply_view(false), 80, 16).backend()"
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"    ┌ Reply code ──────────────────────────────────────────────────────────┐    "
+"    │ Send this reply code to the person who invited you:                  │    "
+"    │                                                                      │    "
+"    │ resonance://reply/AQMDAwMDAwMDAwMDAwMDAwNhYmNYWVoBAcCoAQcTiMsAcQcXcA │    "
+"    │ cHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHabcdefghijklmnopqrstuv     │    "
+"    │                                                                      │    "
+"    │ Copied. Expires in 10 min.                                           │    "
+"    │                                                                      │    "
+"    │ [c] copy again  [Esc] cancel joining                                 │    "
+"    └──────────────────────────────────────────────────────────────────────┘    "
+"                                                                                "
+"                                                                                "
+"                                                                                "

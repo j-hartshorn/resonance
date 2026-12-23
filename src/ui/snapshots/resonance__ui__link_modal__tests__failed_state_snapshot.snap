@@ -1,14 +1,13 @@
 ---
 source: src/ui/link_modal.rs
-assertion_line: 103
-expression: "draw(72, 10, CopyState::Failed(CopyFailure::Exit)).backend()"
+expression: "draw_read_only(LINK, 72, 10, CopyState::Failed(CopyFailure::Exit)).backend()"
 ---
 "                                                                        "
 "┌ Link ────────────────────────────────────────────────────────────────┐"
 "│ resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhc │"
 "│ YGRobHB0eHw                                                          │"
 "│                                                                      │"
-"│ Failed                                                               │"
+"│ Copy failed                                                          │"
 "│                                                                      │"
 "│ [Esc] close                                                          │"
 "└──────────────────────────────────────────────────────────────────────┘"

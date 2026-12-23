@@ -6,7 +6,9 @@ use crate::audio::capture::{Capture, CaptureError};
 use crate::audio::playback::{
     LivePlayback, Playback, PlaybackError, PlayoutProducer, ResetControl,
 };
-use crate::net::direct::{DirectError, DirectSession, SessionInput, discover_ipv4_addresses};
+use crate::net::direct::{
+    DEFAULT_STUN_SERVERS, DirectError, DirectSession, LocalAddresses, SessionInput,
+};
 
 pub(crate) struct Call {
     capture: Capture,
@@ -24,7 +26,6 @@ impl Call {
 pub(crate) enum CallError {
     Capture(CaptureError),
     Playback(PlaybackError),
-    AddressDiscovery(DirectError),
     DirectSession(DirectError),
 }
 
@@ -33,9 +34,6 @@ impl CallError {
         match self {
             Self::Capture(error) => error.message(),
             Self::Playback(error) => error.message(),
-            Self::AddressDiscovery(error) => {
-                format!("Could not discover direct-link addresses: {error}.")
-            }
             Self::DirectSession(error) => format!("Could not start the direct session: {error}."),
         }
     }
@@ -49,12 +47,11 @@ struct LiveStart<P, M> {
     media: M,
 }
 
-fn compose<C, P, M, B, A, S, E>(
+fn compose<C, P, M, B, S, E>(
     start_capture: impl FnOnce() -> Result<(C, u32), E>,
     start_playback: impl FnOnce() -> Result<LiveStart<P, M>, E>,
     prepare_brirs: impl FnOnce(u32) -> Result<B, E>,
-    discover_addresses: impl FnOnce() -> Result<A, E>,
-    start_session: impl FnOnce((u32, u32, B, A, M)) -> Result<S, E>,
+    start_session: impl FnOnce((u32, u32, B, M)) -> Result<S, E>,
 ) -> Result<(C, P, S), E> {
     let (capture, capture_rate) = start_capture()?;
     let LiveStart {
@@ -63,8 +60,7 @@ fn compose<C, P, M, B, A, S, E>(
         media,
     } = start_playback()?;
     let brirs = prepare_brirs(output_rate)?;
-    let addresses = discover_addresses()?;
-    let session = start_session((capture_rate, output_rate, brirs, addresses, media))?;
+    let session = start_session((capture_rate, output_rate, brirs, media))?;
     Ok((capture, playback, session))
 }
 
@@ -99,25 +95,18 @@ pub(crate) fn start() -> Result<Call, CallError> {
             Brirs::prepare(output_rate)
                 .map_err(|error| CallError::Playback(PlaybackError::Brir(error)))
         },
-        || discover_ipv4_addresses().map_err(CallError::AddressDiscovery),
-        |(capture_rate, output_rate, brirs, local_addresses, media): (
-            u32,
-            u32,
-            Brirs,
-            Vec<std::net::Ipv4Addr>,
-            LiveMedia,
-        )| {
+        |(capture_rate, output_rate, brirs, media): (u32, u32, Brirs, LiveMedia)| {
             let (playout, reset, underruns) = media;
             DirectSession::new(
                 SessionInput {
-                    local_addresses,
+                    local_addresses: LocalAddresses::Discovered,
                     capture_rate,
                     output_rate,
                     brirs,
                     playout,
                     reset,
                     playout_overflows: Arc::new(AtomicU64::new(0)),
-                    stun_servers: Vec::new(),
+                    stun_servers: DEFAULT_STUN_SERVERS.map(str::to_owned).to_vec(),
                 },
                 underruns,
             )
@@ -156,9 +145,8 @@ mod tests {
                 assert_eq!(rate, 48_000);
                 Ok("brirs")
             }),
-            traced(&trace, "addresses", Ok("addresses")),
             traced_with(&trace, "session worker", |input| {
-                assert_eq!(input, (44_100, 48_000, "brirs", "addresses", "media"));
+                assert_eq!(input, (44_100, 48_000, "brirs", "media"));
                 Ok("session")
             }),
         )
@@ -174,7 +162,6 @@ mod tests {
                 "capture",
                 "live output",
                 "BRIR",
-                "addresses",
                 "session worker",
                 "terminal",
                 "app",
@@ -193,7 +180,6 @@ mod tests {
                 Err::<LiveStart<&str, &str>, _>("output failed"),
             ),
             traced_with(&trace, "BRIR", |_| Ok("brirs")),
-            traced(&trace, "addresses", Ok("addresses")),
             traced_with(&trace, "session worker", |_| Ok("session")),
         );
         if result.is_ok() {
