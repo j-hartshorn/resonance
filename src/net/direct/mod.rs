@@ -7,6 +7,11 @@ mod control;
 mod diagnostic;
 #[allow(dead_code)]
 mod engine;
+mod identity;
+#[allow(dead_code)]
+mod peer_media;
+#[allow(dead_code)]
+mod reply;
 #[allow(dead_code)]
 mod runtime;
 #[allow(dead_code)]

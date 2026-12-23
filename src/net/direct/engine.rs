@@ -10,12 +10,15 @@ use str0m::channel::{ChannelData, ChannelId};
 use str0m::crypto::dtls::ProtocolVersion;
 use str0m::media::{Frequency, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
+use str0m::{
+    Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc, RtcConfig, RtcError,
+};
 
 use super::Role;
 use super::control::{self, Message};
 use super::diagnostic::IceState;
-use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
+use super::identity::Identity;
+use super::sdp::{self, Mids, ValidatedAnswer, ValidatedOffer};
 use crate::audio::codec;
 use crate::net::peer_audio::{InboundRenderer, OutboundSender};
 use crate::seat::Direction;
@@ -112,6 +115,8 @@ pub(super) struct Engine {
     transmits: Vec<Transmit>,
     events: Vec<EngineEvent>,
     audio_mid: Option<Mid>,
+    offered_mids: Option<Mids>,
+    held: bool,
     pending_offer: Option<SdpPendingOffer>,
     offered_control_channel: Option<ChannelId>,
     control_channel: Option<ChannelId>,
@@ -131,6 +136,29 @@ pub(super) struct Engine {
     gaps: u64,
 }
 
+// At str0m's 3 s maximum interval this keeps checking a silent path for about 10 minutes.
+const PATIENT_STUN_RETRANSMITS: usize = 200;
+
+#[derive(Clone, Default)]
+pub(super) struct EngineOptions {
+    pub(super) identity: Option<Identity>,
+    pub(super) reply_credentials: Option<IceCreds>,
+}
+
+impl EngineOptions {
+    fn rtc_config(self) -> RtcConfig {
+        let mut config = sdp::rtc_config();
+        if let Some(identity) = self.identity {
+            config = config.set_dtls_cert(identity.certificate());
+        }
+        if let Some(credentials) = self.reply_credentials {
+            config = config.set_local_ice_credentials(credentials);
+            config.set_max_stun_retransmits(PATIENT_STUN_RETRANSMITS);
+        }
+        config
+    }
+}
+
 enum EventEffect {
     None,
     RtcMutation(Result<(), Error>),
@@ -140,37 +168,51 @@ impl Engine {
     pub(super) fn new(
         now: Instant,
         role: Role,
+        options: EngineOptions,
         capture_rate: u32,
         inbound: InboundRenderer,
     ) -> Result<Self, Error> {
-        Self::new_recoverable(now, role, capture_rate, inbound).map_err(|(error, _)| error)
+        Self::new_recoverable(now, role, options, capture_rate, inbound).map_err(|(error, _)| error)
     }
 
     pub(super) fn new_recoverable(
         now: Instant,
         role: Role,
+        options: EngineOptions,
         capture_rate: u32,
         inbound: InboundRenderer,
     ) -> Result<Self, (Error, Box<InboundRenderer>)> {
-        Self::new_recoverable_with_initialise(now, role, capture_rate, inbound, Self::drain)
+        Self::new_recoverable_with_initialise(
+            now,
+            role,
+            options,
+            capture_rate,
+            inbound,
+            Self::drain,
+        )
     }
 
     fn new_recoverable_with_initialise(
         now: Instant,
         role: Role,
+        options: EngineOptions,
         capture_rate: u32,
         mut inbound: InboundRenderer,
         initialise: impl FnOnce(&mut Self) -> Result<(), Error>,
     ) -> Result<Self, (Error, Box<InboundRenderer>)> {
         inbound.reset_for_attempt(Some(Direction::Ahead));
+        // Polling starts DTLS's 40 s connection timer, so a joiner waiting for a paste is not polled.
+        let held = role == Role::Joiner && options.reply_credentials.is_some();
         let mut engine = Self {
-            rtc: sdp::rtc_config().build(now),
+            rtc: options.rtc_config().build(now),
             role,
             now,
             next_timeout: now,
             transmits: Vec::new(),
             events: Vec::new(),
             audio_mid: None,
+            offered_mids: None,
+            held,
             pending_offer: None,
             offered_control_channel: None,
             control_channel: None,
@@ -205,12 +247,30 @@ impl Engine {
         self.mutate(move |rtc| Ok(rtc.add_local_candidate(candidate).is_some()))
     }
 
+    pub(super) fn add_public_candidate(
+        &mut self,
+        public: SocketAddr,
+        base: SocketAddr,
+    ) -> Result<(), Error> {
+        let candidate = Candidate::server_reflexive(public, base, "udp")
+            .map_err(|error| Error::Rtc(error.into()))?;
+        self.mutate(move |rtc| {
+            rtc.add_local_candidate(candidate);
+            Ok(())
+        })
+    }
+
+    pub(super) fn offered_mids(&self) -> Option<Mids> {
+        self.offered_mids
+    }
+
     pub(super) fn create_offer(&mut self) -> Result<String, Error> {
         if self.role != Role::Joiner || self.offered_control_channel.is_some() {
             return Err(Error::Control);
         }
         let (offer, pending, channel_id) = self.mutate(|rtc| Ok(sdp::create_offer(rtc)))?;
         self.audio_mid = Some(offer.media_lines[0].mid());
+        self.offered_mids = sdp::offer_mids(&offer);
         self.pending_offer = Some(pending);
         self.offered_control_channel = Some(channel_id);
         Ok(offer.to_sdp_string())
@@ -224,6 +284,16 @@ impl Engine {
         let answer = self.mutate(move |rtc| Ok(sdp::accept_offer(rtc, offer)?))?;
         self.audio_mid = Some(audio_mid);
         Ok(answer.to_sdp_string())
+    }
+
+    pub(super) fn accept_first_contact(
+        &mut self,
+        now: Instant,
+        answer: ValidatedAnswer,
+    ) -> Result<(), Error> {
+        self.held = false;
+        self.handle_timeout(now)?;
+        self.accept_answer(answer)
     }
 
     pub(super) fn accept_answer(&mut self, answer: ValidatedAnswer) -> Result<(), Error> {
@@ -382,6 +452,9 @@ impl Engine {
     }
 
     fn drain_from(&mut self, receive_source: Option<SocketAddr>) -> Result<(), Error> {
+        if self.held {
+            return Ok(());
+        }
         let mut queued = VecDeque::new();
         loop {
             self.poll_to_timeout(&mut queued)?;
@@ -597,8 +670,12 @@ mod tests {
     use crate::audio::codec::{CodecError, Decoder};
     use crate::audio::convolve::Convolver;
     use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
+    use crate::net::direct::capability::Capability;
+    use crate::net::direct::peer_media::PeerMedia;
+    use crate::net::direct::reply::{self, Reply};
     use crate::net::peer_audio::{InboundInput, InboundRenderer, OutboundSender};
     use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
+    use std::net::SocketAddrV4;
 
     use super::*;
 
@@ -811,7 +888,13 @@ mod tests {
             overflows: Arc::new(AtomicU64::new(0)),
         };
         Ok((
-            Engine::new(now, role, 48_000, InboundRenderer::new(inbound))?,
+            Engine::new(
+                now,
+                role,
+                EngineOptions::default(),
+                48_000,
+                InboundRenderer::new(inbound),
+            )?,
             consumer,
         ))
     }
@@ -1335,6 +1418,7 @@ mod tests {
         let (construction_error, inbound) = match Engine::new_recoverable_with_initialise(
             now,
             Role::Minter,
+            EngineOptions::default(),
             48_000,
             inbound,
             |_| Err(Error::Control),
@@ -1344,7 +1428,14 @@ mod tests {
         };
 
         assert!(matches!(construction_error, Error::Control));
-        Engine::new(now, Role::Minter, 48_000, *inbound).unwrap();
+        Engine::new(
+            now,
+            Role::Minter,
+            EngineOptions::default(),
+            48_000,
+            *inbound,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1363,7 +1454,8 @@ mod tests {
             reset,
             overflows: Arc::new(AtomicU64::new(0)),
         });
-        let mut first = Engine::new(now, Role::Joiner, 48_000, inbound).unwrap();
+        let mut first =
+            Engine::new(now, Role::Joiner, EngineOptions::default(), 48_000, inbound).unwrap();
         let mut first_sender = OutboundSender::new(48_000);
         first_sender.push(&pcm_frame(0));
         first
@@ -1375,7 +1467,8 @@ mod tests {
             .unwrap();
 
         let inbound = first.into_inbound();
-        let mut second = Engine::new(now, Role::Joiner, 48_000, inbound).unwrap();
+        let mut second =
+            Engine::new(now, Role::Joiner, EngineOptions::default(), 48_000, inbound).unwrap();
         let mut discarded = [9.0f32; 2];
         renderer.render(&mut discarded);
         assert_eq!(discarded, [0.0; 2]);
@@ -1661,5 +1754,277 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    struct Home {
+        engine: Engine,
+        playout: HeapCons<[f32; 5]>,
+        host: SocketAddr,
+        public: SocketAddr,
+        allowed: Vec<(SocketAddr, Instant)>,
+        events: Vec<EngineEvent>,
+    }
+
+    struct WaitingJoiner {
+        link: Capability,
+        reply: Reply,
+    }
+
+    struct TwoHomes {
+        joiner: Home,
+        minter: Home,
+        waiting: Option<WaitingJoiner>,
+        now: Instant,
+        connected: bool,
+    }
+
+    const FILTER_LIFETIME: Duration = Duration::from_secs(30);
+
+    fn home(
+        now: Instant,
+        role: Role,
+        identity: &Identity,
+        credentials: IceCreds,
+        host: &str,
+        public: &str,
+    ) -> Home {
+        let LiveCore { reset, .. } = live_core(48_000, 1, 1, 1, 1);
+        let (playout, consumer) = ringbuf::HeapRb::<[f32; 5]>::new(1 << 16).split();
+        let inbound = InboundRenderer::new(InboundInput {
+            output_rate: 48_000,
+            brirs: Brirs::prepare(48_000).unwrap(),
+            playout,
+            reset,
+            overflows: Arc::new(AtomicU64::new(0)),
+        });
+        let options = EngineOptions {
+            identity: Some(identity.clone()),
+            reply_credentials: Some(credentials),
+        };
+        let mut engine = Engine::new(now, role, options, 48_000, inbound).unwrap();
+        let (host, public) = (host.parse().unwrap(), public.parse().unwrap());
+        assert!(engine.add_local_candidate(host).unwrap());
+        engine.add_public_candidate(public, host).unwrap();
+        Home {
+            engine,
+            playout: consumer,
+            host,
+            public,
+            allowed: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn v4(address: &str) -> SocketAddrV4 {
+        address.parse().unwrap()
+    }
+
+    impl TwoHomes {
+        const JOINER: (&str, &str) = ("10.92.0.2:5000", "198.51.100.92:6000");
+        const MINTER: (&str, &str) = ("10.91.0.2:5001", "198.51.100.91:6001");
+
+        // Only the link and reply text cross between the two sides.
+        fn paste_after(delay: Duration, tamper: impl FnOnce(PeerMedia, Role) -> PeerMedia) -> Self {
+            let tamper = std::cell::RefCell::new(Some(tamper));
+            let media = |role, identity: &Identity, (host, public)| {
+                let media =
+                    PeerMedia::new(vec![v4(host)], Some(v4(public)), identity.fingerprint())
+                        .unwrap();
+                match role {
+                    Role::Joiner => tamper.borrow_mut().take().unwrap()(media, role),
+                    Role::Minter => media,
+                }
+            };
+            let minter_identity = Identity::generate().unwrap();
+            let link = Capability::mint(
+                [v4("10.91.0.2:4000")],
+                media(Role::Minter, &minter_identity, Self::MINTER),
+            )
+            .unwrap()
+            .to_uri();
+
+            let guest_link = Capability::parse(&link).unwrap();
+            let joiner_identity = Identity::generate().unwrap();
+            let nonce = Reply::fresh_nonce().unwrap();
+            let joiner_credentials = reply::credentials(&guest_link, &nonce, Role::Joiner);
+            let started = Instant::now();
+            let mut joiner = home(
+                started,
+                Role::Joiner,
+                &joiner_identity,
+                joiner_credentials,
+                Self::JOINER.0,
+                Self::JOINER.1,
+            );
+            joiner.engine.create_offer().unwrap();
+            let reply = Reply::new(
+                nonce,
+                joiner.engine.offered_mids().unwrap(),
+                media(Role::Joiner, &joiner_identity, Self::JOINER),
+            );
+            let reply_text = reply.encode(&guest_link);
+
+            let own_link = Capability::parse(&link).unwrap();
+            let pasted = Reply::parse(&reply_text, &own_link).unwrap();
+            let now = started + delay;
+            let mut minter = home(
+                now,
+                Role::Minter,
+                &minter_identity,
+                pasted.credentials(&own_link, Role::Minter),
+                Self::MINTER.0,
+                Self::MINTER.1,
+            );
+            let offer = sdp::rebuild_offer(
+                pasted.media(),
+                &pasted.credentials(&own_link, Role::Joiner),
+                pasted.mids(),
+            );
+            minter
+                .engine
+                .accept_offer(ValidatedOffer::parse(&offer).expect("rebuilt offer validates"))
+                .unwrap();
+            joiner.engine.take_transmits();
+            Self {
+                joiner,
+                minter,
+                waiting: Some(WaitingJoiner {
+                    link: guest_link,
+                    reply,
+                }),
+                now,
+                connected: true,
+            }
+        }
+
+        fn run(&mut self, duration: Duration) -> Result<(), Error> {
+            let end = self.now + duration;
+            let mut next_probe = self.now;
+            while self.now < end {
+                if self.waiting.is_some() && self.now >= next_probe && self.connected {
+                    let minter = self.minter.public;
+                    self.joiner.allowed.push((minter, self.now));
+                    next_probe = self.now + Duration::from_secs(5);
+                }
+                self.exchange()?;
+                for home in [&mut self.joiner, &mut self.minter] {
+                    if !home.engine.held && home.engine.next_timeout() <= self.now {
+                        home.engine.handle_timeout(self.now)?;
+                    }
+                    home.events.extend(home.engine.take_events());
+                }
+                self.now += Duration::from_millis(5);
+            }
+            Ok(())
+        }
+
+        fn exchange(&mut self) -> Result<(), Error> {
+            for from_joiner in [true, false] {
+                let (from, to) = if from_joiner {
+                    (&mut self.joiner, &mut self.minter)
+                } else {
+                    (&mut self.minter, &mut self.joiner)
+                };
+                for transmit in from.engine.take_transmits() {
+                    assert_eq!(transmit.source, from.host, "sends leave the bound socket");
+                    if !self.connected || transmit.destination != to.public {
+                        continue;
+                    }
+                    from.allowed.push((to.public, self.now));
+                    let admitted = to.allowed.iter().any(|(remote, opened)| {
+                        *remote == from.public && self.now - *opened < FILTER_LIFETIME
+                    });
+                    if !admitted {
+                        continue;
+                    }
+                    if let (false, Some(waiting)) = (from_joiner, &self.waiting) {
+                        let WaitingJoiner { link, reply } = waiting;
+                        let local = reply.credentials(link, Role::Joiner);
+                        let remote = reply.credentials(link, Role::Minter);
+                        if !reply::is_authenticated_contact(&transmit.contents, &local, &remote) {
+                            continue;
+                        }
+                        let mut forged = transmit.contents.to_vec();
+                        *forged.last_mut().unwrap() ^= 1;
+                        forged[30] ^= 1;
+                        assert!(!reply::is_authenticated_contact(&forged, &local, &remote));
+                        let answer = sdp::rebuild_answer(link.media(), &remote, reply.mids());
+                        let answer =
+                            ValidatedAnswer::parse(&answer).expect("rebuilt answer validates");
+                        to.engine.accept_first_contact(self.now, answer)?;
+                        self.waiting = None;
+                    }
+                    to.engine.handle_datagram(
+                        self.now,
+                        from.public,
+                        to.host,
+                        &transmit.contents,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        fn both_ready(&self) -> bool {
+            ready(&self.joiner.events) && ready(&self.minter.events)
+        }
+
+        fn assert_audio_and_control_both_ways(&mut self) {
+            for home in [&mut self.joiner, &mut self.minter] {
+                home.events.clear();
+                drain_playout(&mut home.playout);
+            }
+            for frame in 0..20 {
+                for home in [&mut self.joiner, &mut self.minter] {
+                    home.engine.advance_now(self.now);
+                    home.engine.push_samples(&pcm_frame(frame)).unwrap();
+                }
+                self.run(Duration::from_millis(10)).unwrap();
+            }
+            self.joiner.engine.set_muted(true).unwrap();
+            self.minter.engine.set_muted(true).unwrap();
+            self.run(Duration::from_secs(5)).unwrap();
+            for home in [&mut self.joiner, &mut self.minter] {
+                assert!(media(&home.events).len() >= 15, "audio did not flow");
+                assert!(!home.playout.is_empty());
+                assert_eq!(peer_mutes(&home.events), [true]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_and_reply_code_alone_connect_two_homes_after_a_slow_paste() {
+        let mut homes = TwoHomes::paste_after(Duration::from_secs(9 * 60), |media, _| media);
+
+        homes.run(Duration::from_secs(5)).unwrap();
+
+        assert!(homes.both_ready());
+        homes.assert_audio_and_control_both_ways();
+    }
+
+    #[test]
+    fn a_reply_code_call_resumes_after_a_minute_without_network() {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, |media, _| media);
+        homes.run(Duration::from_secs(5)).unwrap();
+        assert!(homes.both_ready());
+
+        homes.connected = false;
+        homes.run(Duration::from_secs(60)).unwrap();
+        homes.connected = true;
+        homes.run(Duration::from_secs(10)).unwrap();
+
+        homes.assert_audio_and_control_both_ways();
+    }
+
+    #[test]
+    fn a_substituted_reply_fingerprint_never_becomes_ready() {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, |media, _| {
+            PeerMedia::new(media.hosts().to_vec(), media.public(), [0; 32]).unwrap()
+        });
+
+        assert!(homes.run(Duration::from_secs(10)).is_err());
+
+        assert!(!ready(&homes.joiner.events) && !ready(&homes.minter.events));
+        assert!(homes.joiner.playout.is_empty() && homes.minter.playout.is_empty());
     }
 }

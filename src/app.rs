@@ -1200,8 +1200,7 @@ mod tests {
     const WINDOW: usize = fft_length(RATE);
     const WIDTH: usize = 24;
     const META_CAP: usize = 64;
-    const VALID_URI: &str =
-        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
+    const VALID_URI: &str = "resonance://join/AgJ_AAABG1nAqAEC__8BAcCoAQIXcMsAcQUXcSAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const PEER_ADDRESS: std::net::SocketAddr = std::net::SocketAddr::V4(
         std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7000),
     );

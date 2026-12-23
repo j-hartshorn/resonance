@@ -14,39 +14,54 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use super::peer_media::{self, PeerMedia};
+
 const PREFIX: &str = "resonance://join/";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MIN_ENDPOINTS: usize = 1;
 const MAX_ENDPOINTS: usize = 16;
 const SECRET_LEN: usize = 32;
-const MIN_PAYLOAD_LEN: usize = 40;
-const MAX_PAYLOAD_LEN: usize = 130;
-pub(super) const MAX_URI_LEN: usize = 191;
-const HKDF_SALT: &[u8] = b"resonance/direct-link/v1";
+const MAX_PAYLOAD_LEN: usize = 2 + 6 * MAX_ENDPOINTS + peer_media::MAX_ENCODED_LEN + SECRET_LEN;
+pub(super) const MAX_URI_LEN: usize = PREFIX.len() + (MAX_PAYLOAD_LEN * 4).div_ceil(3);
+const HKDF_SALT: &[u8] = b"resonance/direct-link/v2";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Capability {
     endpoints: Vec<SocketAddrV4>,
+    media: PeerMedia,
     secret: [u8; SECRET_LEN],
 }
 
 impl Capability {
     pub(super) fn mint(
         endpoints: impl IntoIterator<Item = SocketAddrV4>,
+        media: PeerMedia,
     ) -> Result<Self, CapabilityError> {
         let mut secret = [0; SECRET_LEN];
         getrandom::fill(&mut secret).map_err(CapabilityError::Random)?;
-        Self::with_secret(endpoints.into_iter().collect(), secret)
+        Self::with_secret(endpoints.into_iter().collect(), media, secret)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mint_test(
+        endpoints: impl IntoIterator<Item = SocketAddrV4>,
+    ) -> Result<Self, CapabilityError> {
+        Self::mint(endpoints, test_media())
     }
 
     fn with_secret(
         mut endpoints: Vec<SocketAddrV4>,
+        media: PeerMedia,
         secret: [u8; SECRET_LEN],
     ) -> Result<Self, CapabilityError> {
         endpoints.sort_unstable_by_key(endpoint_key);
         endpoints.dedup();
         validate_endpoints(&endpoints)?;
-        Ok(Self { endpoints, secret })
+        Ok(Self {
+            endpoints,
+            media,
+            secret,
+        })
     }
 
     pub(super) fn parse(uri: &str) -> Result<Self, CapabilityError> {
@@ -66,21 +81,26 @@ impl Capability {
     }
 
     fn from_payload(payload: &[u8]) -> Result<Self, CapabilityError> {
-        if !(MIN_PAYLOAD_LEN..=MAX_PAYLOAD_LEN).contains(&payload.len()) {
-            return Err(CapabilityError::InvalidShape);
-        }
-        if payload[0] != VERSION {
+        let (&[version, endpoint_count], rest) = payload
+            .split_first_chunk()
+            .ok_or(CapabilityError::InvalidShape)?;
+        if version != VERSION {
             return Err(CapabilityError::UnknownVersion);
         }
-        let endpoint_count = usize::from(payload[1]);
-        if !(MIN_ENDPOINTS..=MAX_ENDPOINTS).contains(&endpoint_count)
-            || payload.len() != 2 + 6 * endpoint_count + SECRET_LEN
-        {
+        let endpoint_count = usize::from(endpoint_count);
+        if !(MIN_ENDPOINTS..=MAX_ENDPOINTS).contains(&endpoint_count) {
             return Err(CapabilityError::InvalidShape);
         }
+        let (encoded_endpoints, rest) = rest
+            .split_at_checked(6 * endpoint_count)
+            .ok_or(CapabilityError::InvalidShape)?;
+        let (media, secret) = PeerMedia::decode(rest).map_err(|_| CapabilityError::InvalidShape)?;
+        let secret = secret
+            .try_into()
+            .map_err(|_| CapabilityError::InvalidShape)?;
 
         let mut endpoints = Vec::with_capacity(endpoint_count);
-        for encoded in payload[2..2 + 6 * endpoint_count].as_chunks::<6>().0 {
+        for encoded in encoded_endpoints.as_chunks::<6>().0 {
             let address = Ipv4Addr::new(encoded[0], encoded[1], encoded[2], encoded[3]);
             let port = u16::from_be_bytes([encoded[4], encoded[5]]);
             endpoints.push(SocketAddrV4::new(address, port));
@@ -93,9 +113,15 @@ impl Capability {
             return Err(CapabilityError::NonCanonicalEndpoints);
         }
 
-        let mut secret = [0; SECRET_LEN];
-        secret.copy_from_slice(&payload[2 + 6 * endpoint_count..]);
-        Ok(Self { endpoints, secret })
+        Ok(Self {
+            endpoints,
+            media,
+            secret,
+        })
+    }
+
+    pub(super) fn media(&self) -> &PeerMedia {
+        &self.media
     }
 
     pub(super) fn endpoints(&self) -> &[SocketAddrV4] {
@@ -103,13 +129,14 @@ impl Capability {
     }
 
     pub(super) fn to_uri(&self) -> String {
-        let mut payload = Vec::with_capacity(2 + 6 * self.endpoints.len() + SECRET_LEN);
+        let mut payload = Vec::with_capacity(MAX_PAYLOAD_LEN);
         payload.push(VERSION);
         payload.push(self.endpoints.len() as u8);
         for endpoint in &self.endpoints {
             payload.extend_from_slice(&endpoint.ip().octets());
             payload.extend_from_slice(&endpoint.port().to_be_bytes());
         }
+        self.media.encode_into(&mut payload);
         payload.extend_from_slice(&self.secret);
         format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(payload))
     }
@@ -248,7 +275,7 @@ impl Capability {
         self.cleanup_file_impl(destination, before_capture, before_remove)
     }
 
-    fn derive<const N: usize>(&self, info: &[u8]) -> [u8; N] {
+    pub(super) fn derive<const N: usize>(&self, info: &[u8]) -> [u8; N] {
         let mut output = [0; N];
         Hkdf::<Sha256>::new(Some(HKDF_SALT), &self.secret)
             .expand(info, &mut output)
@@ -262,6 +289,7 @@ impl fmt::Debug for Capability {
         formatter
             .debug_struct("Capability")
             .field("endpoints", &self.endpoints)
+            .field("media", &self.media)
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -586,6 +614,12 @@ impl Drop for QuarantinedEntry {
 }
 
 #[cfg(test)]
+fn test_media() -> PeerMedia {
+    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+    PeerMedia::new(vec![host], None, [0; peer_media::FINGERPRINT_LEN]).expect("valid test media")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -594,9 +628,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const VECTOR_HEX: &str = "01027f0000011b59c0a80102ffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-    const VECTOR_URI: &str =
-        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
+    const VECTOR_HEX: &str = "02027f0000011b59c0a80102ffff0101c0a801021770cb0071051771202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const VECTOR_URI: &str = "resonance://join/AgJ_AAABG1nAqAEC__8BAcCoAQIXcMsAcQUXcSAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
     #[test]
     fn canonical_uri_and_hkdf_vectors_are_exact() {
@@ -606,15 +639,15 @@ mod tests {
         assert_eq!(decode_uri(VECTOR_URI), hex(VECTOR_HEX));
         assert_eq!(
             capability.context().as_bytes(),
-            &hex_array("c34fee66b8d6f05b7417a586b15620a0")
+            &hex_array("713154ea822f1030724f708448988867")
         );
         assert_eq!(
             capability.minter_to_joiner_key().as_bytes(),
-            &hex_array("93a7f6584e9e7297891c882aa640f1f5646dd29fa98760f52f89175dee103d0b")
+            &hex_array("1b1a5eeccd41401b61646e87c7fbf3d7f04d0d4d0f7e89430795c5b89cd5c730")
         );
         assert_eq!(
             capability.joiner_to_minter_key().as_bytes(),
-            &hex_array("eef4aa6c83154bf09da979d4e47559973d9475d6978578cf10fd68c629e75d0a")
+            &hex_array("72334cf7592bfd8b76717599f1ee5b471c36bd4f3995782f10eae74ed638e7bb")
         );
     }
 
@@ -632,13 +665,13 @@ mod tests {
         let first = endpoint([10, 0, 0, 1], 8000);
         let second = endpoint([10, 0, 0, 1], 9000);
         let third = endpoint([10, 0, 0, 2], 8000);
-        let capability = Capability::mint([third, second, first, third, first]).unwrap();
+        let capability = Capability::mint_test([third, second, first, third, first]).unwrap();
 
         assert_eq!(capability.endpoints(), &[first, second, third]);
-        assert!(Capability::mint(std::iter::empty()).is_err());
+        assert!(Capability::mint_test(std::iter::empty()).is_err());
         let seventeen = (1..=17).map(|last| endpoint([10, 0, 0, last], 9000));
-        assert!(Capability::mint(seventeen).is_err());
-        assert!(Capability::mint(std::iter::repeat_n(first, 17)).is_ok());
+        assert!(Capability::mint_test(seventeen).is_err());
+        assert!(Capability::mint_test(std::iter::repeat_n(first, 17)).is_ok());
     }
 
     #[test]
@@ -651,14 +684,19 @@ mod tests {
         assert!(Capability::parse(&format!("{}x", &VECTOR_URI[..VECTOR_URI.len() - 1])).is_err());
 
         let mut payload = decode_uri(VECTOR_URI);
-        payload[0] = 2;
-        assert!(Capability::parse(&uri(&payload)).is_err());
         payload[0] = 1;
+        assert!(matches!(
+            Capability::parse(&uri(&payload)),
+            Err(CapabilityError::UnknownVersion)
+        ));
+        payload[0] = 2;
         payload[1] = 0;
         assert!(Capability::parse(&uri(&payload)).is_err());
         payload[1] = 17;
         assert!(Capability::parse(&uri(&payload)).is_err());
-        assert!(Capability::parse(&format!("resonance://join/{}", "A".repeat(192))).is_err());
+        assert!(
+            Capability::parse(&format!("resonance://join/{}", "A".repeat(MAX_URI_LEN))).is_err()
+        );
     }
 
     #[test]
@@ -701,34 +739,43 @@ mod tests {
             [169, 254, 1, 1],
         ] {
             let endpoint = endpoint(address, 9000);
-            assert!(Capability::mint([endpoint]).is_err(), "minted {address:?}");
+            assert!(
+                Capability::mint_test([endpoint]).is_err(),
+                "minted {address:?}"
+            );
             assert!(
                 Capability::parse(&uri(&payload(&[endpoint], [9; 32]))).is_err(),
                 "parsed {address:?}"
             );
         }
-        assert!(Capability::mint([endpoint([127, 0, 0, 1], 9000)]).is_ok());
-        assert!(Capability::mint([endpoint([192, 168, 1, 1], 9000)]).is_ok());
+        assert!(Capability::mint_test([endpoint([127, 0, 0, 1], 9000)]).is_ok());
+        assert!(Capability::mint_test([endpoint([192, 168, 1, 1], 9000)]).is_ok());
     }
 
     #[test]
     fn decoded_and_uri_bounds_are_exact() {
-        let minimum = Capability::with_secret(vec![endpoint([10, 0, 0, 1], 1)], [1; 32]).unwrap();
-        assert_eq!(decode_uri(&minimum.to_uri()).len(), 40);
+        let minimum =
+            Capability::with_secret(vec![endpoint([10, 0, 0, 1], 1)], test_media(), [1; 32])
+                .unwrap();
+        assert_eq!(decode_uri(&minimum.to_uri()).len(), 80);
 
         let endpoints = (1..=16).map(|last| endpoint([10, 0, 0, last], 65535));
-        let maximum = Capability::with_secret(endpoints.collect(), [2; 32]).unwrap();
-        assert_eq!(decode_uri(&maximum.to_uri()).len(), 130);
-        assert_eq!(maximum.to_uri().len(), 191);
+        let hosts = (1..=8).map(|last| endpoint([10, 0, 1, last], 65535));
+        let public = Some(endpoint([203, 0, 113, 1], 65535));
+        let media = PeerMedia::new(hosts.collect(), public, [3; 32]).unwrap();
+        let maximum = Capability::with_secret(endpoints.collect(), media, [2; 32]).unwrap();
+        assert_eq!(decode_uri(&maximum.to_uri()).len(), 218);
+        assert_eq!(maximum.to_uri().len(), 308);
+        assert_eq!(MAX_URI_LEN, 308);
         assert_eq!(Capability::parse(&maximum.to_uri()).unwrap(), maximum);
     }
 
     #[test]
     fn random_mint_produces_a_complete_parseable_secret_payload() {
-        let capability = Capability::mint([endpoint([127, 0, 0, 1], 9000)]).unwrap();
+        let capability = Capability::mint_test([endpoint([127, 0, 0, 1], 9000)]).unwrap();
         let encoded = capability.to_uri();
 
-        assert_eq!(decode_uri(&encoded).len(), 40);
+        assert_eq!(decode_uri(&encoded).len(), 80);
         assert_eq!(Capability::parse(&encoded).unwrap(), capability);
     }
 
@@ -980,6 +1027,12 @@ mod tests {
                 endpoint([127, 0, 0, 1], 7001),
                 endpoint([192, 168, 1, 2], 65535),
             ],
+            PeerMedia::new(
+                vec![endpoint([192, 168, 1, 2], 6000)],
+                Some(endpoint([203, 0, 113, 5], 6001)),
+                std::array::from_fn(|index| 0x20 + index as u8),
+            )
+            .unwrap(),
             std::array::from_fn(|index| index as u8),
         )
         .unwrap()
@@ -990,11 +1043,12 @@ mod tests {
     }
 
     fn payload(endpoints: &[SocketAddrV4], secret: [u8; 32]) -> Vec<u8> {
-        let mut bytes = vec![1, endpoints.len() as u8];
+        let mut bytes = vec![VERSION, endpoints.len() as u8];
         for endpoint in endpoints {
             bytes.extend_from_slice(&endpoint.ip().octets());
             bytes.extend_from_slice(&endpoint.port().to_be_bytes());
         }
+        test_media().encode_into(&mut bytes);
         bytes.extend_from_slice(&secret);
         bytes
     }

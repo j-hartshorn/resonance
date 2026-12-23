@@ -11,6 +11,8 @@ use str0m::media::{Direction, Frequency, MediaKind, Mid, Pt};
 use str0m::net::Protocol;
 use str0m::{Candidate, CandidateKind, IceCreds, Rtc, RtcConfig, RtcError};
 
+use super::peer_media::{FINGERPRINT_LEN, PeerMedia};
+
 const ALLOWED_RTCP_FEEDBACK: &str = "a=rtcp-fb:111 transport-cc";
 const MAX_CANDIDATES: usize = 16;
 
@@ -22,6 +24,120 @@ pub(super) fn control_channel_config() -> ChannelConfig {
         negotiated: None,
         protocol: "resonance-control-v1".to_owned(),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Mids([u8; Mids::LEN]);
+
+impl Mids {
+    const MID_LEN: usize = 3;
+    pub(super) const LEN: usize = 2 * Self::MID_LEN;
+
+    pub(super) fn from_bytes(bytes: [u8; Self::LEN]) -> Option<Self> {
+        let mids = Self(bytes);
+        (bytes.iter().all(u8::is_ascii_alphanumeric) && mids.audio() != mids.application())
+            .then_some(mids)
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+
+    fn audio(&self) -> &str {
+        self.text(0)
+    }
+
+    fn application(&self) -> &str {
+        self.text(Self::MID_LEN)
+    }
+
+    fn text(&self, start: usize) -> &str {
+        std::str::from_utf8(&self.0[start..start + Self::MID_LEN]).expect("mids are ASCII")
+    }
+}
+
+pub(super) fn offer_mids(offer: &SdpOffer) -> Option<Mids> {
+    let mids: String = offer
+        .media_lines
+        .iter()
+        .map(|line| line.mid().to_string())
+        .collect();
+    Mids::from_bytes(mids.into_bytes().try_into().ok()?)
+}
+
+pub(super) fn rebuild_offer(media: &PeerMedia, credentials: &IceCreds, mids: &Mids) -> String {
+    rebuild(media, credentials, mids, "actpass")
+}
+
+pub(super) fn rebuild_answer(media: &PeerMedia, credentials: &IceCreds, mids: &Mids) -> String {
+    rebuild(media, credentials, mids, "passive")
+}
+
+fn rebuild(media: &PeerMedia, credentials: &IceCreds, mids: &Mids, setup: &str) -> String {
+    let IceCreds { ufrag, pass } = credentials;
+    let fingerprint = media
+        .fingerprint()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let transport = [
+        format!("a=ice-ufrag:{ufrag}"),
+        format!("a=ice-pwd:{pass}"),
+        "a=ice-options:trickle".to_owned(),
+        format!("a=fingerprint:sha-256 {fingerprint}"),
+        format!("a=setup:{setup}"),
+    ];
+    let candidates = media.candidates().enumerate().map(|(index, address)| {
+        let (kind, preference) = if index < media.hosts().len() {
+            ("typ host", 126_u32)
+        } else {
+            ("typ srflx raddr 0.0.0.0 rport 0", 100)
+        };
+        let priority = preference << 24 | (65_535 - index as u32) << 8 | 255;
+        format!(
+            "a=candidate:{index} 1 udp {priority} {} {} {kind} ufrag {ufrag}",
+            address.ip(),
+            address.port()
+        )
+    });
+    let (audio, application) = (mids.audio(), mids.application());
+    let mut lines = vec![
+        "v=0".to_owned(),
+        "o=- 1 1 IN IP4 0.0.0.0".to_owned(),
+        "s=-".to_owned(),
+        "t=0 0".to_owned(),
+        format!("a=group:BUNDLE {audio} {application}"),
+        "a=extmap-allow-mixed".to_owned(),
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111".to_owned(),
+        "c=IN IP4 0.0.0.0".to_owned(),
+    ];
+    lines.extend(candidates);
+    lines.extend(transport.iter().cloned());
+    lines.extend([
+        format!("a=mid:{audio}"),
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level".to_owned(),
+        "a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time".to_owned(),
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+            .to_owned(),
+        "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid".to_owned(),
+        "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id".to_owned(),
+        "a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id".to_owned(),
+        "a=sendrecv".to_owned(),
+        "a=rtcp-mux".to_owned(),
+        "a=rtpmap:111 opus/48000/2".to_owned(),
+        ALLOWED_RTCP_FEEDBACK.to_owned(),
+        "a=fmtp:111 minptime=10;stereo=0;sprop-stereo=0;useinbandfec=0;usedtx=0".to_owned(),
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel".to_owned(),
+        "c=IN IP4 0.0.0.0".to_owned(),
+    ]);
+    lines.extend(transport);
+    lines.extend([
+        format!("a=mid:{application}"),
+        "a=sctp-port:5000".to_owned(),
+        "a=max-message-size:262144".to_owned(),
+    ]);
+    format!("{}\r\n", lines.join("\r\n"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +176,7 @@ impl ValidatedOffer {
 pub(super) struct ValidatedAnswer {
     sdp: SdpAnswer,
     candidate_addresses: Vec<SocketAddr>,
+    fingerprint: Vec<u8>,
 }
 
 impl ValidatedAnswer {
@@ -67,12 +184,17 @@ impl ValidatedAnswer {
         let text = TextProfile::validate(sdp, SdpKind::Answer)?;
         let sdp = SdpAnswer::from_sdp_string(sdp).map_err(|_| Error::Malformed)?;
         let profile = ParsedProfile::from_answer(&sdp)?;
-        profile.validate(text.candidate_count)?;
+        let fingerprint = profile.validate(text.candidate_count)?.bytes.clone();
         let candidate_addresses = profile.candidates.iter().map(Candidate::addr).collect();
         Ok(Self {
             sdp,
             candidate_addresses,
+            fingerprint,
         })
+    }
+
+    pub(super) fn is_from(&self, fingerprint: &[u8; FINGERPRINT_LEN]) -> bool {
+        self.fingerprint == fingerprint
     }
 
     pub(super) fn candidate_addresses(&self) -> &[SocketAddr] {
@@ -320,7 +442,11 @@ fn validate_candidate_components(lines: &[&str]) -> Result<usize, Error> {
 }
 
 fn validate_candidate_fields(candidate: &Candidate) -> Result<(), Error> {
-    if candidate.kind() != CandidateKind::Host || candidate.proto() != Protocol::Udp {
+    if !matches!(
+        candidate.kind(),
+        CandidateKind::Host | CandidateKind::ServerReflexive
+    ) || candidate.proto() != Protocol::Udp
+    {
         return Err(Error::Unsupported);
     }
     let IpAddr::V4(ip) = candidate.addr().ip() else {
@@ -454,7 +580,7 @@ impl ParsedProfile {
         })
     }
 
-    fn validate(&self, candidate_count: usize) -> Result<(), Error> {
+    fn validate(&self, candidate_count: usize) -> Result<&Fingerprint, Error> {
         if self.audio_type != "audio"
             || self.audio_proto != "UDP/TLS/RTP/SAVPF"
             || self.audio_disabled
@@ -471,8 +597,9 @@ impl ParsedProfile {
             return Err(Error::Unsupported);
         }
         self.validate_codec()?;
-        let ice = self.validate_transport()?;
-        self.validate_candidates(candidate_count, ice)
+        let (ice, fingerprint) = self.validate_transport()?;
+        self.validate_candidates(candidate_count, ice)?;
+        Ok(fingerprint)
     }
 
     fn validate_codec(&self) -> Result<(), Error> {
@@ -504,7 +631,7 @@ impl ParsedProfile {
         Ok(())
     }
 
-    fn validate_transport(&self) -> Result<&IceCreds, Error> {
+    fn validate_transport(&self) -> Result<(&IceCreds, &Fingerprint), Error> {
         shared_value(
             self.session_setup.as_ref(),
             self.audio_setup.as_ref(),
@@ -526,7 +653,7 @@ impl ParsedProfile {
         if ice.ufrag.is_empty() || ice.pass.is_empty() {
             return Err(Error::Unsupported);
         }
-        Ok(ice)
+        Ok((ice, fingerprint))
     }
 
     fn validate_candidates(&self, candidate_count: usize, ice: &IceCreds) -> Result<(), Error> {
@@ -1034,7 +1161,8 @@ mod tests {
     fn disallowed_candidate_classes_are_rejected_before_application() {
         let substitutions = [
             (4, "::1"),
-            (7, "srflx"),
+            (7, "relay"),
+            (7, "prflx"),
             (2, "tcp"),
             (4, "0.0.0.0"),
             (4, "239.1.2.3"),

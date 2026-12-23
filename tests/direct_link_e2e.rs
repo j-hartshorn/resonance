@@ -492,9 +492,11 @@ impl TestCapability {
         let payload = URL_SAFE_NO_PAD
             .decode(uri.strip_prefix(CAPABILITY_PREFIX).unwrap())
             .unwrap();
-        assert_eq!(payload[0], 1);
+        assert_eq!(payload[0], 2);
         let endpoint_count = usize::from(payload[1]);
-        assert_eq!(payload.len(), 2 + endpoint_count * 6 + 32);
+        let media = &payload[2 + endpoint_count * 6..];
+        let media_len = 2 + usize::from(media[0] + media[1]) * 6 + 32;
+        assert_eq!(media.len(), media_len + 32);
         let endpoints = payload[2..2 + endpoint_count * 6]
             .as_chunks::<6>()
             .0
@@ -506,7 +508,7 @@ impl TestCapability {
                 )
             })
             .collect();
-        let secret: [u8; 32] = payload[2 + endpoint_count * 6..].try_into().unwrap();
+        let secret: [u8; 32] = media[media_len..].try_into().unwrap();
         Self {
             uri: uri.to_owned(),
             endpoints,
@@ -528,7 +530,7 @@ impl TestCapability {
 
 fn derive<const N: usize>(secret: &[u8; 32], info: &[u8]) -> [u8; N] {
     let mut output = [0; N];
-    Hkdf::<Sha256>::new(Some(b"resonance/direct-link/v1"), secret)
+    Hkdf::<Sha256>::new(Some(b"resonance/direct-link/v2"), secret)
         .expand(info, &mut output)
         .unwrap();
     output

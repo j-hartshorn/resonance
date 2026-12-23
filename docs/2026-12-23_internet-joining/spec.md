@@ -1,6 +1,6 @@
 # Spec: Joining over the open internet
 
-> **Draft.** Reviewed twice by an independent agent and revised. Reusable codes and reconnecting were added afterwards at the user's request and have not been reviewed. Awaiting user approval.
+> **Approved; Phase 1 in progress.** The reconnecting design was simplified during implementation: a lost call keeps its connection and waits, instead of starting numbered attempts.
 
 ## Context
 
@@ -69,9 +69,9 @@ Automatic redials after a lost direct call keep today's behaviour and never prod
 A reply code starts with `resonance://reply/`, is roughly 170 characters, and carries a random 16-byte nonce, the joiner's candidates, its certificate fingerprint, and the two media identifiers from its offer, followed by an authentication tag.
 
 - The tag covers the whole reply and the complete link, under a key derived from the link secret for this purpose only. A code for another link, or a changed code, fails.
-- Both sides derive the ICE credentials for each role from the link secret, the nonce, and an attempt number, with separate labels. The username starts with the attempt number in clear, so the joiner can tell which attempt is calling.
+- Both sides derive the ICE credentials for each role from the link secret and the nonce, with separate labels.
 - Each side rebuilds the other's SDP from a fixed template and passes it through the existing SDP validation, so the media profile, roles, and control channel stay the same as a direct call. The joiner remains the offerer.
-- A code identifies one guest and stays valid while that guest's app keeps waiting or connected. Pasting it again starts the next attempt. This is safe because only the minter can paste a code, and only the guest holding the matching private key can complete the call it starts.
+- A code identifies one guest and stays valid while that guest's app keeps waiting. If an attempt never reached the guest, pasting the same code starts another. This is safe because only the minter can paste a code, and only the guest holding the matching private key can complete the call it starts.
 
 **Trust boundary.** The link is still the credential. Anyone holding it can join, by either route, and anyone who can replace it before it reaches the guest can impersonate the minter, as today. A reply code alone admits nobody. Someone who sees both codes could race to join, but cannot decrypt a call between the two real peers.
 
@@ -80,7 +80,7 @@ A reply code starts with `resonance://reply/`, is roughly 170 characters, and ca
 1. The joiner shows its code and sends a small packet from its default-route socket, or its highest-ranked bound socket when there is none, to each of the minter's candidates every 5 s. This opens its own router for the minter.
 2. The minter pastes the code. A valid code takes the same single vacancy that TCP joins use. If the vacancy is reserved or occupied, the paste is refused with "busy" or "full".
 3. The minter starts ICE immediately. Its first checks open its own router.
-4. The joiner starts ICE on the first authenticated contact: a STUN binding request from one of the minter's candidates, with a username for a newer attempt than any it has seen and a valid integrity check under that attempt's password. Everything else is ignored and leaves the joiner waiting. str0m exposes the parsing and verification this needs (`is-0.10.0/src/stun.rs:392`).
+4. The joiner starts ICE on the first authenticated contact: a STUN binding request from one of the minter's candidates, with this code's username and a valid integrity check under its password. Everything else is ignored and leaves the joiner waiting. str0m exposes the parsing and verification this needs (`is-0.10.0/src/stun.rs:392`). Until then the joiner's engine is not polled, because polling starts DTLS's 40 s connection timer.
 5. The call is ready when the existing secure-readiness rules pass. Nothing is announced and no audio is played before then.
 
 **Clocks.** The two sides cannot see each other until packets flow, so each has its own:
@@ -89,29 +89,27 @@ A reply code starts with `resonance://reply/`, is roughly 170 characters, and ca
 | --- | --- | --- | --- |
 | Minter | valid paste | 10 s without secure readiness | "Could not connect"; vacancy released; same link keeps listening |
 | Joiner, no contact | code shown | 10 min | "Nobody connected"; code abandoned |
-| Joiner, after contact | first authenticated contact | 10 s without secure readiness | "Could not connect"; keeps waiting with the same code |
+| Joiner, after contact | first authenticated contact | 10 s without secure readiness | "Could not connect"; shows a new code for the same link |
 
-After a failed attempt the minter can paste the same code again. If the joiner has cancelled or expired, the minter cannot know, so pasting simply fails after 10 s.
+After an attempt that never reached the joiner, the minter can paste the same code again. If the joiner has cancelled or expired, the minter cannot know, so pasting simply fails after 10 s.
 
 ### Reconnecting after a hiccup
 
-Interruptions shorter than ICE's roughly 25 s limit continue the same call, as the outage tests already show. Beyond that, a call that used a reply code reconnects without anyone copying anything:
+A call that used a reply code keeps its encrypted connection through an interruption and resumes it. ICE is told to keep checking a silent path for about 10 minutes instead of giving up after about 25 s. Its checks, sent every 3 s by both sides, also reopen both routers. No codes, new handshake, or attempt bookkeeping are involved. Direct calls keep today's shorter limit and automatic redial.
 
-- The minter keeps the guest's accepted code and starts the next attempt itself, with the existing redial backoff.
-- The joiner returns to waiting on the same sockets and keeps sending its small packets.
-- If the minter notices the loss first, its new attempt number tells the joiner to drop the old connection and start again.
-- Both show "Reconnecting" for up to 10 minutes. A deliberate leave ends the call at once, with no reconnecting.
-- The seat is not held between attempts. If someone else takes it, the reconnecting guest is told the room is full.
-
-When reconnecting begins, each side checks its public address again:
+- Both sides report "Reconnecting" after 5 s of silence, and "Reconnected" when packets return.
+- A deliberate leave ends the call at once.
+- While reconnecting, each side checks its public address again:
 
 | What changed | What happens |
 | --- | --- |
-| Nothing | Reconnects by itself |
+| Nothing | The same call resumes |
 | Guest's address | Guest's app shows a new reply code for the **same link** |
 | Minter's address | The link is stale, and the minter is asked to share a new one |
 
-The last case cannot be avoided without a server or a forwarded port, because the link holds the only address the guest knows. UPnP is the likely later fix. In the future group room, members still connected to both people can pass on a changed address, so most of these cases should heal by themselves.
+- While reconnecting, the minter can paste a new code, which replaces the interrupted guest. Otherwise a guest who restarted the app would find the room full.
+
+The last case in the table cannot be avoided without a server or a forwarded port, because the link holds the only address the guest knows. UPnP is a possible later help, although the user's own router advertises it without a working description page. In the future group room, members still connected to both people can pass on a changed address.
 
 ### Interface
 
@@ -134,7 +132,8 @@ This spec takes over three tasks from the paused `docs/2026-10-05_real-network-r
 - **Public STUN servers by default.** This is a small outside dependency, consistent with "no managed servers". Rejected: running our own, and asking users to look up their address.
 - **Rebuild SDP rather than use str0m's direct API.** It keeps one media path and one validator for both routes. The cost is a fixed template that must match str0m's output, so a test compares it with a real offer and answer.
 - **STUN from one socket.** Rejected: asking from every address, which adds candidates and traffic for routes that rarely differ.
-- **Reusable codes, not single-use.** An earlier draft spent each code after one attempt, which forced new codes after every hiccup for little protection. Attempt numbers keep separate attempts apart instead.
+- **Reusable codes, not single-use.** An earlier draft spent each code after one attempt, which forced new codes after every hiccup for little protection. 
+- **Wait, rather than reconnect.** An earlier draft started numbered new attempts after a loss. Keeping one patient connection needs no extra protocol and cannot leave two attempts overlapping. The cost is that a guest whose app has died holds the seat until replaced or for 10 minutes.
 - **Keep signalling manual.** Rejected: a public message service to pass the reply automatically. It would remove the paste, but adds a dependency that sees who is calling and when.
 
 ## Risks / unknowns
@@ -143,7 +142,6 @@ This spec takes over three tasks from the paused `docs/2026-10-05_real-network-r
 - **Mapping lifetime while waiting.** Some routers forget an idle mapping within 30 s. The repeat interval must beat that, and the simulation should use a short timeout to prove it.
 - **Two people on the same LAN using public candidates.** Some routers cannot loop traffic back to themselves. Private candidates must stay in both codes so this still connects.
 - **Guests behind strict networks.** Mobile hotspots and corporate Wi-Fi often fail. If that proves common, UPnP and then a relay are the next options.
-- **Two connections overlapping.** The minter may start a new attempt while the joiner still believes the old one is alive. Attempt numbers are meant to settle this and must be proven in process, with each side noticing the loss first.
 - **Template drift.** A str0m upgrade could change the SDP it generates. The comparison test catches that before release.
 - **Default route through a VPN.** The public address would then be the VPN's. The call may still work, and the log shows what was used.
 
@@ -151,8 +149,8 @@ This spec takes over three tasks from the paused `docs/2026-10-05_real-network-r
 
 Each phase is one PR.
 
-1. **Headless call between two homes.** An in-process test comes first. It goes from codes alone to two-way audio and control, through the production engine and SDP validation, copying nothing else between the peers, and covers a second attempt with the same code. Then come STUN discovery, link v2, reply codes through files, their log events, and the router topology below. *Demonstrable:* `just verify-topology` connects two headless peers behind separate routers.
-2. **The same call from the TUI.** Non-blocking join, both windows, reconnecting, messages, and the stale-link notice. *Demonstrable:* existing app test doubles drive both roles through copy, paste, cancel, expiry, refusal, retry, and reconnecting without audio devices. A manual run on this Mac connects the TUI to a headless peer in OrbStack.
+1. **Headless call between two homes.** An in-process test comes first. It goes from codes alone to two-way audio and control, through the production engine and SDP validation, copying nothing else between the peers, and covers a slow paste and a minute without network. Then come STUN discovery, link v2, reply codes through files, their log events, and the router topology below. *Demonstrable:* `just verify-topology` connects two headless peers behind separate routers.
+2. **The same call from the TUI.** Non-blocking join, both windows, reconnecting messages, a new code after the guest's address changes, replacing an interrupted guest, and the stale-link notice. *Demonstrable:* existing app test doubles drive both roles through copy, paste, cancel, expiry, refusal, retry, and reconnecting without audio devices. A manual run on this Mac connects the TUI to a headless peer in OrbStack.
 
 **Router topology.** Each home is a private Docker network behind its own router container. Private addresses are never routed between homes, and the test first proves that. All routers filter by address and port.
 
@@ -176,8 +174,8 @@ Router UDP state expires after 30 s in every fixture. A separate check proves an
 - With no STUN server reachable, minting takes at most 2 s longer and LAN calls still connect.
 - A silent router (dropped connection attempts) leads to a reply code. An authenticated busy, full, or rejected result does not, and neither does an automatic redial.
 - After a failed attempt, the same code pasted again connects once the route works.
-- With both public addresses unchanged, a 60 s outage ends in a reconnected call with audio both ways and nothing copied. The same link and code are used throughout.
-- If the guest's router gets a new public address, the guest is shown a new code and reconnects through the same link. If the minter's does, the minter is told the link is stale.
+- With both public addresses unchanged, a 60 s outage ends with the same call resumed, audio both ways, and nothing copied.
+- If either public address changes during an interruption, that is detected and logged (Phase 1). The guest is then shown a new code for the same link, and the minter is told the link is stale (Phase 2).
 - A deliberate leave by either side is not followed by reconnecting, and the link then admits another guest.
 - Changed codes and codes for another link are refused. Substituting either fingerprint fails before any announcement or audio, on the direct route as well as by reply code. A binding request with the right username but a bad integrity check leaves the joiner waiting. A fresh code then connects through the same listener.
 - A paste during a TCP join, or while a call is active, is refused and does not disturb it.

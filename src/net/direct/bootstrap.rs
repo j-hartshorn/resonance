@@ -882,6 +882,10 @@ pub(super) struct Joiner {
 }
 
 impl Joiner {
+    pub(super) fn capability(&self) -> &Capability {
+        &self.capability
+    }
+
     pub(super) fn new(capability: Capability) -> Self {
         Self {
             capability,
@@ -1258,11 +1262,11 @@ impl BootstrapServer {
     pub(super) async fn accept(&self) -> Result<Accepted, Error> {
         let (stream, _) = self.listener.accept().await.map_err(Error::from)?;
         match self.connection_limit.try_acquire() {
-            Some(permit) => Ok(Accepted::Connection(AcceptedConnection {
+            Some(permit) => Ok(Accepted::Connection(Box::new(AcceptedConnection {
                 stream,
                 minter: self.minter.clone(),
                 _permit: permit,
-            })),
+            }))),
             None => {
                 drop(stream);
                 Ok(Accepted::Capacity)
@@ -1284,7 +1288,7 @@ impl fmt::Display for BootstrapServer {
 }
 
 pub(super) enum Accepted {
-    Connection(AcceptedConnection),
+    Connection(Box<AcceptedConnection>),
     Capacity,
 }
 
@@ -1456,9 +1460,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::duplex;
 
-    const VECTOR_URI: &str =
-        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
-    const HELLO_HEX: &str = "000000795253423101c34fee66b8d6f05b7417a586b15620a0202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f000000000000000000000000000000000000000000000000000000000000000000000000073654bfd12b92a212b3b81ff7507571f1c7427ba998a5da85b512026204f86c";
+    const VECTOR_URI: &str = "resonance://join/AgJ_AAABG1nAqAEC__8BAcCoAQIXcMsAcQUXcSAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const HELLO_HEX: &str = "000000795253423101713154ea822f1030724f708448988867202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000000000000000000000000000000000000000000000000000000000000007b669c0184d752f740febd344b898cef91b50c4344d45cde42f730f412eadecd";
     const SHORT: Duration = Duration::from_millis(30);
 
     #[test]
@@ -1513,7 +1516,7 @@ mod tests {
             Err(Error::Malformed)
         );
 
-        let wrong_secret = Capability::mint([endpoint(9_001)]).unwrap();
+        let wrong_secret = Capability::mint_test([endpoint(9_001)]).unwrap();
         assert_eq!(
             decode(&encoded, &wrong_secret, Direction::JoinerToMinter),
             Err(Error::Authentication)
@@ -1847,7 +1850,7 @@ mod tests {
     async fn busy_is_retryable_and_full_is_terminal() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let admission = Admission::new();
         let mut reservation = ready(admission.admit(Instant::now()));
         reservation
@@ -1880,7 +1883,7 @@ mod tests {
         let _occupancy = reservation.commit(Instant::now()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let server = BootstrapServer::with_settings(
             listener,
             capability.clone(),
@@ -1913,7 +1916,7 @@ mod tests {
     async fn authenticated_handler_reject_releases_reservation() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let admission = Admission::new();
         let server = BootstrapServer::with_settings(
             listener,
@@ -1951,7 +1954,7 @@ mod tests {
         let valid_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let decoy_endpoint = decoy_listener.local_addr().unwrap();
         let valid_endpoint = valid_listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(decoy_endpoint), v4(valid_endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(decoy_endpoint), v4(valid_endpoint)]).unwrap();
         let decoy_capability = capability.clone();
         let decoy_seen = Arc::new(tokio::sync::Notify::new());
         let decoy_signal = decoy_seen.clone();
@@ -2002,7 +2005,7 @@ mod tests {
     async fn parallel_endpoint_attempts_use_distinct_nonzero_nonces() {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let capability = Capability::mint([
+        let capability = Capability::mint_test([
             v4(first.local_addr().unwrap()),
             v4(second.local_addr().unwrap()),
         ])
@@ -2048,7 +2051,7 @@ mod tests {
     async fn sibling_busy_does_not_preempt_the_reserved_endpoint_answer() {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let capability = Capability::mint([
+        let capability = Capability::mint_test([
             v4(first.local_addr().unwrap()),
             v4(second.local_addr().unwrap()),
         ])
@@ -2104,7 +2107,7 @@ mod tests {
     async fn ready_path_failure_outweighs_sibling_busy() {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let capability = Capability::mint([
+        let capability = Capability::mint_test([
             v4(first.local_addr().unwrap()),
             v4(second.local_addr().unwrap()),
         ])
@@ -2161,7 +2164,7 @@ mod tests {
         let silent = v4(silent_listener.local_addr().unwrap());
         let answering = v4(answering_listener.local_addr().unwrap());
         drop(refused_listener);
-        let capability = Capability::mint([refused, silent, answering]).unwrap();
+        let capability = Capability::mint_test([refused, silent, answering]).unwrap();
         let (silent_accepted, accepted) = tokio::sync::oneshot::channel();
         let silent_task = tokio::spawn(async move {
             let (mut stream, _) = silent_listener.accept().await.unwrap();
@@ -2228,7 +2231,7 @@ mod tests {
     async fn every_refused_endpoint_is_recorded_before_an_unreachable_result() {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let capability = Capability::mint([
+        let capability = Capability::mint_test([
             v4(first.local_addr().unwrap()),
             v4(second.local_addr().unwrap()),
         ])
@@ -2259,7 +2262,7 @@ mod tests {
     async fn successful_authenticated_offer_answer_uses_real_tcp() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let admission = Admission::new();
         let server = BootstrapServer::with_settings(
             listener,
@@ -2492,7 +2495,7 @@ mod tests {
         let (server, _capability, endpoint) = loopback_server(admission.clone(), settings).await;
         let called = Arc::new(AtomicBool::new(false));
         let task = spawn_spy_connection(server, Arc::clone(&called));
-        let wrong_capability = Capability::mint([v4(endpoint)]).unwrap();
+        let wrong_capability = Capability::mint_test([v4(endpoint)]).unwrap();
         assert!(
             test_joiner_with_settings(wrong_capability, settings)
                 .offer("offer".to_owned())
@@ -2793,7 +2796,7 @@ mod tests {
     async fn ninth_open_connection_is_closed_at_capacity() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let server =
             BootstrapServer::with_settings(listener, capability, Admission::new(), test_settings());
         let mut clients = Vec::new();
@@ -2891,7 +2894,7 @@ mod tests {
     ) -> (Arc<BootstrapServer>, Capability, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let capability = Capability::mint([v4(endpoint)]).unwrap();
+        let capability = Capability::mint_test([v4(endpoint)]).unwrap();
         let server =
             BootstrapServer::with_settings(listener, capability.clone(), admission, settings);
         (Arc::new(server), capability, endpoint)

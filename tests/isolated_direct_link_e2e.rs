@@ -42,14 +42,19 @@ fn capability_contains_minter_ip(
         .decode(encoded)
         .map_err(|_| InvalidCapability)?;
     if URL_SAFE_NO_PAD.encode(&payload) != encoded
-        || payload.first() != Some(&1)
+        || payload.first() != Some(&2)
         || payload.len() < 2
     {
         return Err(InvalidCapability);
     }
 
     let endpoint_count = usize::from(payload[1]);
-    if !(1..=16).contains(&endpoint_count) || payload.len() != 2 + endpoint_count * 6 + 32 {
+    let media = payload
+        .get(2 + endpoint_count * 6..)
+        .filter(|media| media.len() >= 2)
+        .ok_or(InvalidCapability)?;
+    let candidate_count = usize::from(media[0]) + usize::from(media[1]);
+    if !(1..=16).contains(&endpoint_count) || media.len() != 2 + candidate_count * 6 + 32 + 32 {
         return Err(InvalidCapability);
     }
 
@@ -1045,11 +1050,12 @@ fn terminate_and_reap(child: &mut Child) {
 }
 
 fn capability_uri(endpoints: &[[u8; 4]], secret: [u8; 32]) -> String {
-    let mut payload = vec![1, endpoints.len() as u8];
+    let mut payload = vec![2, endpoints.len() as u8];
     for endpoint in endpoints {
         payload.extend_from_slice(endpoint);
         payload.extend_from_slice(&9000_u16.to_be_bytes());
     }
+    payload.extend_from_slice(&[0; 2 + 32]);
     payload.extend_from_slice(&secret);
     format!("{CAPABILITY_PREFIX}{}", URL_SAFE_NO_PAD.encode(payload))
 }

@@ -367,7 +367,9 @@ impl JoinerState {
             }
             Err(RuntimeJoinError::Busy) => self.schedule_retry(context),
             Err(RuntimeJoinError::Full) => self.phase = JoinerPhase::RoomFull,
-            Err(RuntimeJoinError::Rejected(_)) => self.phase = JoinerPhase::Rejected,
+            Err(RuntimeJoinError::Rejected(_) | RuntimeJoinError::UnexpectedPeer) => {
+                self.phase = JoinerPhase::Rejected;
+            }
             Err(RuntimeJoinError::Unreachable) => {
                 if recovery {
                     self.schedule_retry(context);
@@ -733,8 +735,7 @@ mod tests {
     use super::*;
 
     const FAKE_URI: &str = "resonance://join/private-test-capability";
-    const VALID_URI: &str =
-        "resonance://join/AQJ_AAABG1nAqAEC__8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw";
+    const VALID_URI: &str = "resonance://join/AgJ_AAABG1nAqAEC__8BAcCoAQIXcMsAcQUXcSAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const PEER_ADDRESS: SocketAddr =
         SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7000));
 
@@ -1178,9 +1179,10 @@ mod tests {
 
     #[test]
     fn disconnected_joiner_replacement_delegates_the_exact_second_target() {
-        let second = Capability::mint([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7002)])
-            .unwrap()
-            .to_uri();
+        let second =
+            Capability::mint_test([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7002)])
+                .unwrap()
+                .to_uri();
         let (mut session, fake) = fake_session_with_join([], [Ok(()), Ok(())]);
 
         session.join(VALID_URI).unwrap();
@@ -1378,9 +1380,10 @@ mod tests {
 
     #[test]
     fn target_replacement_resets_backoff_before_redialling_the_new_link() {
-        let second = Capability::mint([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7004)])
-            .unwrap()
-            .to_uri();
+        let second =
+            Capability::mint_test([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7004)])
+                .unwrap()
+                .to_uri();
         let (mut session, fake, clock) = fake_session_with_recovery(
             [],
             [
@@ -1541,9 +1544,10 @@ mod tests {
 
     #[test]
     fn busy_valid_join_is_destructive_but_the_joiner_role_is_reusable() {
-        let second = Capability::mint([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7003)])
-            .unwrap()
-            .to_uri();
+        let second =
+            Capability::mint_test([std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7003)])
+                .unwrap()
+                .to_uri();
         let (mut session, fake) = fake_session_with_join(
             [Ok(FAKE_URI.to_owned())],
             [Err(RuntimeJoinError::Busy), Ok(())],
