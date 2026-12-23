@@ -17,6 +17,7 @@ pub enum LinkModalView<'a> {
     },
     PreparingLink,
     Reply {
+        intro: &'a str,
         code: &'a str,
         copy: CopyState,
         minutes_left: u64,
@@ -44,17 +45,14 @@ impl Widget for LinkModalView<'_> {
                 render_text(area, buf, " Link ", &["Preparing your link", "[Esc] close"])
             }
             Self::Reply {
+                intro,
                 code,
                 copy,
                 minutes_left,
                 strict_router,
             } => {
                 let expiry = format!("{}. Expires in {minutes_left} min.", copy_status(copy));
-                let mut paragraphs = vec![
-                    "Send this reply code to the person who invited you:",
-                    code,
-                    &expiry,
-                ];
+                let mut paragraphs = vec![intro, code, &expiry];
                 if strict_router {
                     paragraphs.push("Your network may block direct calls.");
                 }
@@ -611,6 +609,7 @@ mod tests {
 
     fn reply_view(strict_router: bool) -> LinkModalView<'static> {
         LinkModalView::Reply {
+            intro: "Send this reply code to the person who invited you:",
             code: REPLY,
             copy: CopyState::Copied,
             minutes_left: 10,

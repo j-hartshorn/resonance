@@ -131,10 +131,15 @@ pub(crate) enum DirectStatus {
 pub(crate) enum Notice {
     LinkFailed,
     GuestNotReached,
-    HostNotReached,
     NobodyConnected,
-    GuestAddressChanged,
     LinkStale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyReason {
+    NoDirectRoute,
+    ConnectionFailed,
+    NetworkChanged,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -142,6 +147,7 @@ pub(crate) struct PendingReply {
     pub(crate) code: String,
     pub(crate) expires: Instant,
     pub(crate) strict_router: bool,
+    pub(crate) reason: ReplyReason,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -437,7 +443,7 @@ struct MinterState {
 
 enum JoinerPhase {
     Connecting,
-    PreparingReply,
+    PreparingReply(ReplyReason),
     AwaitingPaste(PendingReply),
     Ended,
     RetryAt(Instant),
@@ -676,7 +682,7 @@ impl DirectSession {
                     };
                     joiner.attempt_id = attempt_id;
                     if route_absent && !joiner.redialling {
-                        self.request_reply(None);
+                        self.request_reply(ReplyReason::NoDirectRoute);
                     } else {
                         let redialling = joiner.redialling;
                         joiner.apply_activation(result, redialling, self.recovery.as_mut());
@@ -685,13 +691,16 @@ impl DirectSession {
                 Activated::Replied(result) => {
                     let expires = self.recovery.now() + REPLY_LIFETIME;
                     let strict_router = self.worker_mut().strict_router();
-                    if let ApplicationRole::Joiner(joiner) = &mut self.role {
+                    if let ApplicationRole::Joiner(joiner) = &mut self.role
+                        && let JoinerPhase::PreparingReply(reason) = joiner.phase
+                    {
                         joiner.attempt_id = attempt_id;
                         joiner.phase = match result {
                             Ok(code) => JoinerPhase::AwaitingPaste(PendingReply {
                                 code,
                                 expires,
                                 strict_router,
+                                reason,
                             }),
                             Err(_) => JoinerPhase::Unreachable,
                         };
@@ -701,15 +710,14 @@ impl DirectSession {
         }
     }
 
-    fn request_reply(&mut self, notice: Option<Notice>) {
+    fn request_reply(&mut self, reason: ReplyReason) {
         let ApplicationRole::Joiner(joiner) = &mut self.role else {
             return;
         };
         joiner.by_reply = true;
         joiner.connected = false;
-        joiner.phase = JoinerPhase::PreparingReply;
+        joiner.phase = JoinerPhase::PreparingReply(reason);
         let target = joiner.target.to_uri();
-        self.notice = notice.or(self.notice);
         self.worker_mut().retire_role();
         if self.worker_mut().begin_reply(&target).is_err()
             && let ApplicationRole::Joiner(joiner) = &mut self.role
@@ -843,7 +851,7 @@ impl DirectSession {
                 self.notice = Some(Notice::NobodyConnected);
             }
             JoinerPhase::AwaitingPaste(_) if over => {
-                self.request_reply(Some(Notice::HostNotReached));
+                self.request_reply(ReplyReason::ConnectionFailed);
             }
             JoinerPhase::Connecting if over => joiner.phase = JoinerPhase::Ended,
             _ => {}
@@ -875,7 +883,7 @@ impl DirectSession {
             }
             minter.link_stale = changed;
         } else if changed {
-            self.request_reply(Some(Notice::GuestAddressChanged));
+            self.request_reply(ReplyReason::NetworkChanged);
         }
     }
 
@@ -1036,7 +1044,7 @@ fn project_status(role: &ApplicationRole, worker: WorkerStatus, contacted: bool)
                 JoinerPhase::Connecting if joiner.connected || joiner.retrying => {
                     DirectStatus::Redialling { desired_muted }
                 }
-                JoinerPhase::Connecting | JoinerPhase::PreparingReply => {
+                JoinerPhase::Connecting | JoinerPhase::PreparingReply(_) => {
                     DirectStatus::Connecting { desired_muted }
                 }
                 JoinerPhase::AwaitingPaste(_) if contacted => {
@@ -2363,6 +2371,10 @@ mod tests {
         }
     }
 
+    fn reason(session: &DirectSession) -> Option<ReplyReason> {
+        session.pending_reply().map(|reply| reply.reason)
+    }
+
     fn code(session: &DirectSession) -> Option<&str> {
         session.pending_reply().map(|reply| reply.code.as_str())
     }
@@ -2410,6 +2422,7 @@ mod tests {
             DirectStatus::AwaitingPaste { .. }
         ));
         assert!(code(&session).unwrap().ends_with("code-1"));
+        assert_eq!(reason(&session), Some(ReplyReason::NoDirectRoute));
 
         fake.0.lock().unwrap().contacted = true;
         assert!(matches!(session.status(), DirectStatus::Connecting { .. }));
@@ -2454,7 +2467,7 @@ mod tests {
         fake.fail_attempt(failure);
         session.status();
         assert!(code(&session).unwrap().ends_with("code-2"));
-        assert_eq!(session.take_notice(), Some(Notice::HostNotReached));
+        assert_eq!(reason(&session), Some(ReplyReason::ConnectionFailed));
         assert_eq!(fake.join_activations(), 1);
 
         clock.advance(REPLY_LIFETIME);
@@ -2482,7 +2495,7 @@ mod tests {
             session.status(),
             DirectStatus::AwaitingPaste { .. }
         ));
-        assert_eq!(session.take_notice(), Some(Notice::GuestAddressChanged));
+        assert_eq!(reason(&session), Some(ReplyReason::NetworkChanged));
         assert_eq!(fake.0.lock().unwrap().reply_targets, [VALID_URI, VALID_URI]);
     }
 
@@ -2595,7 +2608,7 @@ mod tests {
         let link = Capability::parse(host.link().unwrap()).unwrap();
 
         guest.role = ApplicationRole::Joiner(JoinerState::new(link, 0));
-        guest.request_reply(None);
+        guest.request_reply(ReplyReason::NoDirectRoute);
         wait_for(|| {
             guest.status();
             guest.pending_reply().is_some()

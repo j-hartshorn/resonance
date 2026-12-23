@@ -92,6 +92,163 @@ fn a_call_between_homes_resumes_after_a_minute_offline() {
 }
 
 #[test]
+#[ignore = "requires Docker"]
+fn the_app_connects_recovers_and_moves_between_homes() {
+    run_homes("friendly", "friendly", 1, |homes| {
+        let (host, guest) = (App::open(homes, "minter")?, App::open(homes, "joiner")?);
+        host.press("l")?;
+        let link = host.wait_for_code("join")?;
+        host.press("Escape")?;
+        guest.enter_code("j", "[Enter] join", &link)?;
+        let code = guest.wait_for_code("reply")?;
+
+        host.enter_code("r", "Paste reply code", "not a code")?;
+        host.wait_for("not for this link")?;
+        host.press("Escape")?;
+        host.enter_code("r", "Paste reply code", &code)?;
+        host.wait_for("Securely connected")?;
+        guest.wait_for("Securely connected")?;
+        guest.press("m")?;
+        host.wait_for("(muted)")?;
+
+        homes.exec(&["ip", "-n", "joiner-router", "link", "set", "inside", "down"])?;
+        host.wait_for("Reconnecting")?;
+        guest.wait_for("Reconnecting")?;
+        homes.exec(&["ip", "-n", "joiner-router", "link", "set", "inside", "up"])?;
+        host.wait_for("Securely connected")?;
+        guest.wait_for("Securely connected")?;
+
+        homes.exec(&["homes.sh", "move", "joiner", "12"])?;
+        guest.wait_for("Your network changed.")?;
+        let moved_code = guest.wait_for_code("reply")?;
+        if moved_code == code {
+            return Err("the guest's new network gave the old code".to_owned());
+        }
+        host.enter_code("r", "Paste reply code", &moved_code)?;
+        host.wait_for("Securely connected")?;
+        guest.wait_for("Securely connected")?;
+
+        guest.press("q")?;
+        guest.wait_for("exited 0")?;
+        host.wait_for("Relistening")?;
+        host.press("q")?;
+        host.wait_for("exited 0")?;
+        for (app, codes) in [(&host, [&link, &code]), (&guest, [&code, &moved_code])] {
+            let log = homes.exec(&[
+                "sh",
+                "-c",
+                &format!("cat /tmp/{}/resonance-*.jsonl", app.home),
+            ])?;
+            if log.contains("resonance://") || codes.iter().any(|code| log.contains(*code)) {
+                return Err(format!("{} logged a code", app.home));
+            }
+        }
+        Ok(())
+    });
+}
+
+struct App<'a> {
+    homes: &'a Homes,
+    home: &'static str,
+}
+
+impl<'a> App<'a> {
+    fn open(homes: &'a Homes, home: &'static str) -> Result<Self, String> {
+        let command = format!(
+            "mkdir -p /tmp/{home}; cd /tmp/{home}; ip netns exec {home} resonance; \
+             echo exited $?; sleep 600"
+        );
+        homes.exec(&[
+            "env",
+            "LANG=C.UTF-8",
+            "TERM=xterm-256color",
+            "tmux",
+            "-u",
+            "new-session",
+            "-d",
+            "-s",
+            home,
+            "-x",
+            "120",
+            "-y",
+            "24",
+            &command,
+        ])?;
+        let app = Self { homes, home };
+        app.wait_for("Idle")?;
+        Ok(app)
+    }
+
+    fn screen(&self) -> Result<String, String> {
+        self.homes.exec(&[
+            "env",
+            "LANG=C.UTF-8",
+            "tmux",
+            "capture-pane",
+            "-p",
+            "-t",
+            self.home,
+        ])
+    }
+
+    fn press(&self, key: &str) -> Result<(), String> {
+        self.homes
+            .exec(&["tmux", "send-keys", "-t", self.home, key])
+            .map(|_| ())
+    }
+
+    fn enter_code(&self, key: &str, window: &str, code: &str) -> Result<(), String> {
+        self.press(key)?;
+        self.wait_for(window)?;
+        self.homes.exec(&["tmux", "set-buffer", code])?;
+        self.homes
+            .exec(&["tmux", "paste-buffer", "-p", "-t", self.home])?;
+        self.press("Enter")
+    }
+
+    fn wait_for(&self, text: &str) -> Result<(), String> {
+        self.wait_until(text, |screen| screen.contains(text).then_some(()))
+    }
+
+    fn wait_for_code(&self, kind: &str) -> Result<String, String> {
+        let prefix = format!("resonance://{kind}/");
+        self.wait_until(&prefix, |screen| {
+            let rows: Vec<_> = screen
+                .lines()
+                .filter_map(|line| {
+                    line.split('│')
+                        .map(str::trim)
+                        .find(|cell| is_code_row(cell))
+                })
+                .collect();
+            let code = rows.concat();
+            code.starts_with(&prefix).then_some(code)
+        })
+    }
+
+    fn wait_until<T>(&self, wanted: &str, found: impl Fn(&str) -> Option<T>) -> Result<T, String> {
+        let deadline = Instant::now() + HOUSEHOLD_DEADLINE * 2;
+        loop {
+            let screen = self.screen()?;
+            if let Some(found) = found(&screen) {
+                return Ok(found);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{} never showed {wanted}:\n{screen}", self.home));
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn is_code_row(cell: &str) -> bool {
+    cell.len() >= 20
+        && cell
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":/_-".contains(&byte))
+}
+
+#[test]
 fn a_steady_tone_must_be_the_right_one_and_unbroken() {
     let dir = TempDir::new(&unique_prefix()).unwrap();
     let sink = dir.file("sink.wav");
@@ -150,11 +307,22 @@ fn run(
     source_secs: usize,
     scenario: impl FnOnce(&Homes) -> Result<(), String>,
 ) {
+    run_homes(minter_router, joiner_router, source_secs, |homes| {
+        scenario(homes)?;
+        homes.assert_codes_stay_private()
+    });
+}
+
+fn run_homes(
+    minter_router: &str,
+    joiner_router: &str,
+    source_secs: usize,
+    scenario: impl FnOnce(&Homes) -> Result<(), String>,
+) {
     let outcome = Homes::start(minter_router, joiner_router, source_secs).and_then(|mut homes| {
         let outcome = homes
             .assert_isolated()
             .and_then(|()| scenario(&homes))
-            .and_then(|()| homes.assert_codes_stay_private())
             .map_err(|error| format!("{error}\n{}", homes.failure_logs()));
         finish_with_cleanup(outcome, homes.cleanup())
     });
@@ -192,6 +360,10 @@ impl Homes {
                 "run",
                 "--detach",
                 "--privileged",
+                "--add-host",
+                "stun.cloudflare.com:198.51.100.5",
+                "--add-host",
+                "stun.l.google.com:198.51.100.5",
                 "--name",
                 &homes.container,
                 "--mount",

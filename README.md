@@ -11,6 +11,12 @@ cargo build
 cargo run
 ```
 
+## Calling someone
+
+Press `l` for a link and send it to the other person. They press `j` and paste it. If they cannot reach you directly, their app shows a reply code: they send it back, and you press `r` and paste it. Wear headphones.
+
+Each side asks a public STUN server (Cloudflare, then Google) for its own public address. Some strict networks, such as certain mobile and office ones, cannot connect.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

@@ -97,7 +97,8 @@ Two outage scenarios interrupt the joiner's network for three seconds mid-call, 
 - two friendly routers connect with one pasted code, and both sides hear each other;
 - a code pasted after 60 seconds connects through two layers of router, with both router mappings still alive and an unrefreshed one gone;
 - a strict router on one or both sides makes the attempt fail after 10 seconds, with the link still listening;
-- a call resumes after the guest is offline for 60 seconds, with nothing copied again.
+- a call resumes after the guest is offline for 60 seconds, with nothing copied again;
+- the full app, run for both people in scripted terminals with a silent sound card, goes from link to reply code to call, refuses a wrong code, passes on mute, shows an interruption and recovery, gives the guest a new code when their public address changes, and quits cleanly.
 
 Every scenario first proves that neither home can reach the other directly, and last that no code or key reached a log. "Strict" means the router picks a new public port for each destination. These fixtures do not claim to cover every real router.
 
@@ -159,7 +160,7 @@ The `resonance-isolated-direct-link-e2e` image may remain as normal Docker build
 
 ## Joining over the internet
 
-Add `--reply FILE` on both hosts when they cannot reach each other directly. If no endpoint in the link answers, the joiner writes a reply code to its file and waits up to 10 minutes. Copy that file to the minter's `--reply` path and the call connects. `--reply` makes each side ask a public STUN server for its own public address: Cloudflare and Google by default, or the one given by `--stun`. Without `--reply`, no outside server is contacted. The TUI does not offer reply codes yet.
+Add `--reply FILE` on both hosts when they cannot reach each other directly. If no endpoint in the link answers, the joiner writes a reply code to its file and waits up to 10 minutes. Copy that file to the minter's `--reply` path and the call connects. `--reply` makes each side ask a public STUN server for its own public address: Cloudflare and Google by default, or the one given by `--stun`. Headless runs without `--reply` contact no outside server. The app always looks up its public address when it prepares a link or a reply code, but not when a guest connects directly.
 
 ## Optional physical-LAN diagnostic
 

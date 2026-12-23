@@ -1,6 +1,6 @@
 # Spec: Joining over the open internet
 
-> **Approved; Phase 1 implemented.** The reconnecting design was simplified during implementation: a lost call keeps its connection and waits, instead of starting numbered attempts.
+> **Approved; both phases implemented.** The reconnecting design was simplified during implementation: a lost call keeps its connection and waits, instead of starting numbered attempts.
 
 ## Context
 
@@ -46,7 +46,7 @@ This delivers the fallback already settled in `docs/decisions.md`, decision 1: d
 
 A STUN request goes out from the UDP socket bound to the default-route address, and the public address it learns becomes one server-reflexive candidate whose base is that socket. It is not a new socket. The servers are `stun.cloudflare.com:3478` and `stun.l.google.com:19302`; two different answers suggest a strict router. Resonance parses these replies itself, because `is` accepts only authenticated ICE messages.
 
-- Headless runs ask only when `--reply` is given. The TUI starts asking in Phase 2.
+- Headless runs ask only when `--reply` is given. The app asks whenever it prepares a link or a reply code.
 - The minter asks when minting. The joiner asks only once it needs a reply code, so a joiner that connects directly never contacts a STUN server.
 - Name lookup and both requests share a 2 s budget and never run on the UI thread. On failure the call continues with the addresses it has.
 - If the two servers report different addresses, the first server's answer is advertised and the strict-router warning is set.
@@ -116,7 +116,10 @@ The last case in the table cannot be avoided without a server or a forwarded por
 ### Interface
 
 - **Joiner:** a window shows "Send this reply code to the person who invited you", with a copy action, the time left, and a cancel action.
-- **Minter:** while listening, `[r]` opens a paste editor. A failed attempt shows a message and leaves the link listening.
+- **Minter:** while listening or reconnecting, `[r]` opens a paste editor. A failed attempt shows a message and leaves the link listening.
+- **Reasons:** a replacement code says why it is needed inside the window, because a message beside it was easy to miss.
+- **Leaving a dead call:** while reconnecting, either side can start a new link or join, which ends the interrupted call.
+- **Ended calls:** a reply-code call that ends shows "Call ended" and does not redial.
 - **Possible strict router:** the window adds "Your network may block direct calls". It is a warning, not a refusal.
 - **Headless:** `--reply FILE` works for both roles. A joiner writes its code there when one is needed. A minter reads one when it appears, reports a failed attempt as an event, and waits for a different code. Without `--reply`, an unreachable headless joiner exits `1` as today.
 - **Tests:** `--stun HOST:PORT` replaces both servers, so no automated test contacts the internet.
@@ -152,7 +155,7 @@ This spec takes over three tasks from the paused `docs/2026-10-05_real-network-r
 Each phase is one PR.
 
 1. **Headless call between two homes.** An in-process test comes first. It goes from codes alone to two-way audio and control, through the production engine and SDP validation, copying nothing else between the peers, and covers a slow paste and a minute without network. Then come STUN discovery, link v2, reply codes through files, their log events, and the router topology below. *Demonstrable:* `just verify-topology` connects two headless peers behind separate routers.
-2. **The same call from the TUI.** Non-blocking join, both windows, reconnecting messages, a new code after the guest's address changes, replacing an interrupted guest, and the stale-link notice. *Demonstrable:* existing app test doubles drive both roles through copy, paste, cancel, expiry, refusal, retry, and reconnecting without audio devices. A manual run on this Mac connects the TUI to a headless peer in OrbStack.
+2. **The same call from the TUI.** Non-blocking join, both windows, reconnecting messages, a new code after the guest's address changes, replacing an interrupted guest, and the stale-link notice. *Demonstrable:* existing app test doubles drive both roles through copy, paste, cancel, expiry, refusal, retry, and reconnecting without audio devices. The full app also runs for both people in the simulated homes, in scripted terminals with a silent sound card.
 
 **Router topology.** Each home is a network namespace behind its own router namespace, all inside one container, with coturn as the STUN server. Private addresses are never routed between homes, and the test first proves that. All routers filter by address and port.
 

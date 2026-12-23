@@ -28,7 +28,7 @@ use crate::dsp::{VisualMode, Visualiser};
 use crate::headless::events::EventWriter;
 use crate::net::direct::{
     Diagnosed, DirectCounters, DirectSession, DirectStatus, MintError, Notice, PendingReply,
-    ReplyError, SessionJoinError, Stamped, WorkerError, WorkerEvent,
+    ReplyError, ReplyReason, SessionJoinError, Stamped, WorkerError, WorkerEvent,
 };
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
@@ -581,6 +581,7 @@ impl App {
             LinkModal::PreparingLink => ui::LinkModalView::PreparingLink,
             LinkModal::ReadOnly(link) => ui::LinkModalView::ReadOnly { link, copy },
             LinkModal::Reply(reply) => ui::LinkModalView::Reply {
+                intro: reply_intro(reply.reason),
                 code: &reply.code,
                 copy,
                 minutes_left: minutes_until(reply.expires, Instant::now()),
@@ -1102,15 +1103,25 @@ fn disconnected_state(status: DirectStatus) -> ui::DirectState {
     }
 }
 
+fn reply_intro(reason: ReplyReason) -> &'static str {
+    match reason {
+        ReplyReason::NoDirectRoute => "Send this reply code to the person who invited you:",
+        ReplyReason::ConnectionFailed => {
+            "Could not connect. Send this new code to the person who invited you:"
+        }
+        ReplyReason::NetworkChanged => {
+            "Your network changed. Send this new code to the person who invited you:"
+        }
+    }
+}
+
 fn notice_message(notice: Notice) -> &'static str {
     match notice {
         Notice::LinkFailed => "Could not start direct-link listening.",
         Notice::GuestNotReached => {
             "Could not reach your guest. Paste their code again, or ask for a new one."
         }
-        Notice::HostNotReached => "Could not connect. Send this new code instead.",
         Notice::NobodyConnected => "Nobody used your code in time. Join again for a new one.",
-        Notice::GuestAddressChanged => "Your network changed. Send this new code instead.",
         Notice::LinkStale => "Your network changed. Press l to share a new link.",
     }
 }
@@ -1352,8 +1363,8 @@ mod tests {
     use crate::headless::events::EventWriter;
     use crate::net::direct::{
         BootstrapResult, Diagnosed, Diagnostic, DirectCounters, DirectError, DirectSeat,
-        DirectStatus, JoinError, MintError, Notice, PendingReply, ReplyError, SessionJoinError,
-        Stamped, WorkerError, WorkerErrorCategory, WorkerEvent, WorkerExit,
+        DirectStatus, JoinError, MintError, Notice, PendingReply, ReplyError, ReplyReason,
+        SessionJoinError, Stamped, WorkerError, WorkerErrorCategory, WorkerEvent, WorkerExit,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
@@ -4890,6 +4901,7 @@ mod tests {
             code: code.to_owned(),
             expires: Instant::now() + Duration::from_secs(600),
             strict_router: false,
+            reason: ReplyReason::NoDirectRoute,
         }
     }
 
@@ -4981,17 +4993,19 @@ mod tests {
 
         {
             let mut state = fake.0.lock().unwrap();
-            state.reply = Some(reply("second"));
-            state.notice = Some(Notice::GuestAddressChanged);
+            state.reply = Some(PendingReply {
+                reason: ReplyReason::NetworkChanged,
+                ..reply("second")
+            });
         }
         assert_eq!(
             app.refresh_direct(Instant::now()),
             Some(AppAction::Copy("second".to_owned()))
         );
-        assert_eq!(
-            app.direct_view().unwrap().message,
-            Some("Your network changed. Send this new code instead.")
-        );
+        assert!(matches!(
+            app.link_modal(CopyState::Copied),
+            Some(ui::LinkModalView::Reply { intro, .. }) if intro.starts_with("Your network changed.")
+        ));
 
         fake.0.lock().unwrap().reply = None;
         fake.set_status(secure(false));

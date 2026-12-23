@@ -39,7 +39,7 @@ pub(crate) use runtime::{
 #[allow(unused_imports)]
 pub(crate) use session::{
     DirectCounters, DirectSeat, DirectSession, DirectStatus, MintError, Notice, PendingReply,
-    SessionJoinError,
+    ReplyReason, SessionJoinError,
 };
 #[allow(dead_code)]
 mod sdp;

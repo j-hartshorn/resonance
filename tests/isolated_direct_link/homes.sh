@@ -33,6 +33,17 @@ make_router() { # <namespace> <masquerade-options>
     ip netns exec "$1" iptables -t nat -A POSTROUTING -o outside -j MASQUERADE $2
 }
 
+# Moves a home to a new public address, as when a guest changes network.
+if [ "${1:-}" = move ]; then # move <home> <number>
+    moved=$INTERNET.$((110 + $3))
+    ip -n "$2-router" address flush dev outside
+    ip -n "$2-router" address add "$moved/32" dev outside
+    ip -n net route add "$moved/32" dev "$2"
+    ip -n "$2-router" route add "$INTERNET.0/24" via "$INTERNET.$3" dev outside onlink
+    ip netns exec "$2-router" conntrack -F
+    exit
+fi
+
 make_home() { # <name> <number> <kind>
     router=$1-router
     options=
