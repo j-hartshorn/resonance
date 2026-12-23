@@ -458,6 +458,8 @@ impl Homes {
             "netns",
             "exec",
             home,
+            "timeout",
+            "1",
             "turnutils_stunclient",
             "198.51.100.5",
         ])?;
