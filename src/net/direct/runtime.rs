@@ -453,6 +453,10 @@ impl DirectHandle {
         self.worker.as_ref().map_or(0, Handle::receive_errors)
     }
 
+    pub(crate) fn send_failures(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::send_failures)
+    }
+
     pub(crate) fn worker_error(&self) -> Option<WorkerError> {
         self.worker.as_ref().and_then(Handle::worker_error)
     }
@@ -780,6 +784,10 @@ impl Handle {
         self.state.receive_errors.load(Ordering::Relaxed)
     }
 
+    pub(super) fn send_failures(&self) -> u64 {
+        self.state.send_failures.load(Ordering::Relaxed)
+    }
+
     pub(super) fn worker_error(&self) -> Option<WorkerError> {
         self.state.error()
     }
@@ -964,11 +972,6 @@ impl Handle {
     #[cfg(test)]
     fn inject_receive_errors(&self, errno: i32, count: usize) -> Result<(), WorkerError> {
         self.send(Command::InjectReceiveErrors { errno, count })
-    }
-
-    #[cfg(test)]
-    fn send_failure_count(&self) -> u64 {
-        self.state.send_failures.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -4239,7 +4242,7 @@ mod tests {
 
         assert_eq!(minter.retire_role(), Ok(()));
         assert!(!trace.send_errors_pending());
-        assert_eq!(minter.worker.as_ref().unwrap().send_failure_count(), 1);
+        assert_eq!(minter.worker.as_ref().unwrap().send_failures(), 1);
         minter.worker.as_ref().unwrap().barrier().unwrap();
         assert_eq!(minter.connection(), ConnectionState::Idle);
         assert_eq!(minter.worker_error(), None);
@@ -6172,7 +6175,7 @@ mod tests {
         assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
         assert_eq!(minter.handle.connection(), ConnectionState::SecureReady);
         assert_eq!(joiner.handle.worker_error(), None);
-        assert_eq!(joiner.handle.send_failure_count(), 3);
+        assert_eq!(joiner.handle.send_failures(), 3);
         shutdown_pair(joiner, minter);
     }
 
@@ -6200,7 +6203,7 @@ mod tests {
             wait_for(|| !joiner.trace.send_errors_pending());
         }
         joiner.handle.barrier().unwrap();
-        assert_eq!(joiner.handle.send_failure_count(), 3);
+        assert_eq!(joiner.handle.send_failures(), 3);
         assert_eq!(
             send_failures_in(&joiner.handle.drain_diagnostics()),
             [
@@ -6220,7 +6223,7 @@ mod tests {
         wait_for(|| !joiner.trace.send_errors_pending());
         joiner.handle.barrier().unwrap();
 
-        assert_eq!(joiner.handle.send_failure_count(), 5);
+        assert_eq!(joiner.handle.send_failures(), 5);
         assert_eq!(
             send_failures_in(&joiner.handle.drain_diagnostics()),
             [failure(0, Errno::ACCESS), failure(1, Errno::HOSTUNREACH)]

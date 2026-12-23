@@ -733,6 +733,7 @@ struct Event {
     seat: Option<u8>,
     overflows: Option<(u64, u64)>,
     receive_errors: Option<u64>,
+    send_failures: Option<u64>,
 }
 
 fn parse_events(contents: &str) -> Vec<Event> {
@@ -752,6 +753,8 @@ fn parse_events(contents: &str) -> Vec<Event> {
             });
             let receive_errors =
                 (name == "stats").then(|| field(line, "receive_errors").parse().unwrap());
+            let send_failures =
+                (name == "stats").then(|| field(line, "send_failures").parse().unwrap());
             Event {
                 raw: line.to_owned(),
                 name,
@@ -759,6 +762,7 @@ fn parse_events(contents: &str) -> Vec<Event> {
                 seat,
                 overflows,
                 receive_errors,
+                send_failures,
             }
         })
         .collect()
@@ -1025,8 +1029,8 @@ fn assert_zero_overflows(events: &[Event], label: &str) {
         events
             .iter()
             .filter(|event| event.name == "stats")
-            .all(|event| event.receive_errors.is_some()),
-        "{label} stats lack receive_errors"
+            .all(|event| event.receive_errors.is_some() && event.send_failures.is_some()),
+        "{label} stats lack socket error counters"
     );
     assert!(
         stats

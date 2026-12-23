@@ -339,6 +339,7 @@ fn write_stats<W: io::Write>(
         0,
         0,
         handle.receive_errors(),
+        handle.send_failures(),
     )?;
     writer.flush()
 }
@@ -1133,7 +1134,7 @@ mod tests {
         assert_eq!(
             writer.into_inner(),
             b"{\"event\":\"stats\",\"t\":0,\"underruns\":2,\"outbound_overflows\":0,\
-              \"playout_overflows\":0,\"malformed\":0,\"stale\":0,\"receive_errors\":3}\n"
+              \"playout_overflows\":0,\"malformed\":0,\"stale\":0,\"receive_errors\":3,\"send_failures\":0}\n"
         );
         handle.shutdown().value.unwrap();
     }

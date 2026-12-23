@@ -300,6 +300,7 @@ impl SessionLog {
                 0,
                 0,
                 counters.receive_errors,
+                counters.send_failures,
             )?;
             flush = true;
         }
@@ -4262,6 +4263,7 @@ mod tests {
             outbound_overflows: 2,
             playout_overflows: 3,
             receive_errors: 4,
+            send_failures: 5,
         });
         app.refresh_direct(at(1000));
         app.refresh_direct(at(1500));
@@ -4280,7 +4282,7 @@ mod tests {
              {\"event\":\"peer_connected\",\"t\":40}\n\
              {\"event\":\"peer_muted\",\"t\":50,\"muted\":true}\n\
              {\"event\":\"stats\",\"t\":1000,\"underruns\":1,\"outbound_overflows\":2,\
-             \"playout_overflows\":3,\"malformed\":0,\"stale\":0,\"receive_errors\":4}\n\
+             \"playout_overflows\":3,\"malformed\":0,\"stale\":0,\"receive_errors\":4,\"send_failures\":5}\n\
              {\"event\":\"status\",\"t\":1600,\"status\":\"relistening\"}\n\
              {\"event\":\"peer_lost\",\"t\":1600}\n"
         );

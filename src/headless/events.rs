@@ -195,10 +195,11 @@ impl<W: io::Write> EventWriter<W> {
         malformed: u64,
         stale: u64,
         receive_errors: u64,
+        send_failures: u64,
     ) -> io::Result<()> {
         writeln!(
             self.out,
-            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"malformed\":{malformed},\"stale\":{stale},\"receive_errors\":{receive_errors}}}",
+            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"malformed\":{malformed},\"stale\":{stale},\"receive_errors\":{receive_errors},\"send_failures\":{send_failures}}}",
             self.millis(now)
         )
     }
@@ -626,12 +627,12 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
-            writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
+            writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
         }
         assert_eq!(
             buf,
             b"{\"event\":\"stats\",\"t\":0,\"underruns\":1,\"outbound_overflows\":2,\
-              \"playout_overflows\":3,\"malformed\":4,\"stale\":5,\"receive_errors\":6}\n"
+              \"playout_overflows\":3,\"malformed\":4,\"stale\":5,\"receive_errors\":6,\"send_failures\":7}\n"
         );
     }
 
@@ -1150,7 +1151,7 @@ mod tests {
             writer.peer_connected(start).unwrap();
             writer.peer_lost(start).unwrap();
             writer.peer_muted(start, true).unwrap();
-            writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
+            writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
             writer
                 .diagnostics(&stamped(start, every_diagnostic_family()))
                 .unwrap();
@@ -1247,7 +1248,7 @@ mod tests {
         writer.peer_connected(start).unwrap();
         writer.peer_lost(start).unwrap();
         writer.flush().unwrap();
-        writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
+        writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
         writer.flush().unwrap();
 
         assert_eq!(warnings.get(), 1);

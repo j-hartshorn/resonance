@@ -120,6 +120,7 @@ pub(crate) struct DirectCounters {
     pub(crate) outbound_overflows: u64,
     pub(crate) playout_overflows: u64,
     pub(crate) receive_errors: u64,
+    pub(crate) send_failures: u64,
 }
 
 impl DirectStatus {
@@ -159,6 +160,7 @@ trait WorkerPort {
     fn outbound_overflows(&self) -> u64;
     fn playout_overflows(&self) -> u64;
     fn receive_errors(&self) -> u64;
+    fn send_failures(&self) -> u64;
     fn drain_events(&mut self) -> Vec<WorkerEvent>;
     fn drain_diagnostics(&mut self) -> Vec<Stamped>;
     fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>>;
@@ -234,6 +236,10 @@ impl WorkerPort for RuntimeWorker {
 
     fn receive_errors(&self) -> u64 {
         self.0.receive_errors()
+    }
+
+    fn send_failures(&self) -> u64 {
+        self.0.send_failures()
     }
 
     fn drain_events(&mut self) -> Vec<WorkerEvent> {
@@ -569,6 +575,7 @@ impl DirectSession {
             outbound_overflows: worker.outbound_overflows(),
             playout_overflows: worker.playout_overflows(),
             receive_errors: worker.receive_errors(),
+            send_failures: worker.send_failures(),
         }
     }
 
@@ -753,6 +760,7 @@ mod tests {
         outbound_overflows: u64,
         playout_overflows: u64,
         receive_errors: u64,
+        send_failures: u64,
         events: Vec<WorkerEvent>,
     }
 
@@ -782,6 +790,7 @@ mod tests {
                 outbound_overflows: 0,
                 playout_overflows: 0,
                 receive_errors: 0,
+                send_failures: 0,
                 events: Vec::new(),
             }
         }
@@ -983,6 +992,10 @@ mod tests {
             self.0.lock().unwrap().receive_errors
         }
 
+        fn send_failures(&self) -> u64 {
+            self.0.lock().unwrap().send_failures
+        }
+
         fn drain_events(&mut self) -> Vec<WorkerEvent> {
             let mut state = self.0.lock().unwrap();
             state.drains += 1;
@@ -1079,6 +1092,7 @@ mod tests {
             state.outbound_overflows = 5;
             state.playout_overflows = 7;
             state.receive_errors = 9;
+            state.send_failures = 11;
         }
         underruns.fetch_add(1, Ordering::Relaxed);
 
@@ -1089,6 +1103,7 @@ mod tests {
                 outbound_overflows: 5,
                 playout_overflows: 7,
                 receive_errors: 9,
+                send_failures: 11,
             }
         );
     }
