@@ -1,6 +1,6 @@
 # Spec: Real-network resilience for the direct pair link
 
-> **Approved.** Agent spec review and simplification gates passed; approved by the user for implementation.
+> **Paused after Task 7.** Tasks 1-4, 6, and 7 are delivered; Task 5 is not started. `docs/2026-12-23_internet-joining/spec.md` takes over Tasks 11, 12, and 14 and reverses the decision against Docker fault tests. The remaining tasks wait for evidence from real calls.
 
 ## Context
 
