@@ -96,9 +96,10 @@ After an attempt that never reached the joiner, the minter can paste the same co
 
 ### Reconnecting after a hiccup
 
-A call that used a reply code keeps its encrypted connection through an interruption and resumes it. ICE is told to keep checking a silent path for about 10 minutes instead of giving up after about 25 s. Its checks, sent every 3 s by both sides, also reopen both routers. No codes, new handshake, or attempt bookkeeping are involved. Direct calls keep today's shorter limit and automatic redial.
+A call that used a reply code keeps its encrypted connection through an interruption and resumes it. ICE is told to keep checking a silent path for about 10 minutes instead of giving up after about 25 s. Its checks, sent every 5 s by both sides, also reopen both routers. No codes, new handshake, or attempt bookkeeping are involved. Direct calls keep today's shorter limit and automatic redial.
 
-- Both sides report "Reconnecting" after 5 s of silence, and "Reconnected" when packets return.
+- Both sides report "Reconnecting" after 12 s without a confirmed round trip, and "Reconnected" when round trips resume. Merely receiving packets proves nothing, because an outage can affect one direction only.
+- Audio stops being sent while reconnecting. Otherwise more than 32,768 lost packets, about 5.5 minutes, would make str0m discard everything that followed.
 - A deliberate leave ends the call at once.
 - While reconnecting, each side checks its public address again:
 

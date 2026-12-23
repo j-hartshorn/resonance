@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 pub(super) const MAX_HOSTS: usize = 8;
@@ -8,7 +9,7 @@ const ADDRESS_LEN: usize = 6;
 pub(super) const MAX_ENCODED_LEN: usize =
     HEADER_LEN + (MAX_HOSTS + 1) * ADDRESS_LEN + FINGERPRINT_LEN;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PeerMedia {
     hosts: Vec<SocketAddrV4>,
     public: Option<SocketAddrV4>,
@@ -106,7 +107,18 @@ impl PeerMedia {
     }
 }
 
-fn usable(address: SocketAddrV4) -> bool {
+impl fmt::Debug for PeerMedia {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PeerMedia")
+            .field("hosts", &self.hosts)
+            .field("public", &self.public)
+            .field("fingerprint", &"<redacted>")
+            .finish()
+    }
+}
+
+pub(super) fn usable(address: SocketAddrV4) -> bool {
     let ip = address.ip();
     address.port() != 0
         && !ip.is_unspecified()
@@ -147,6 +159,13 @@ mod tests {
             bytes.extend_from_slice(b"rest");
             assert_eq!(PeerMedia::decode(&bytes), Ok((media, b"rest".as_slice())));
         }
+    }
+
+    #[test]
+    fn debug_hides_the_fingerprint() {
+        let media = PeerMedia::new(vec![address(2, 1)], None, [173; 32]).unwrap();
+
+        assert!(!format!("{media:?}").contains("173"));
     }
 
     #[test]

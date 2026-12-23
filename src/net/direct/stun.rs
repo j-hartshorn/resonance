@@ -3,6 +3,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs as _, UdpSocket
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::peer_media::usable;
+
 const HEADER_LEN: usize = 20;
 const ID_LEN: usize = 12;
 const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
@@ -51,10 +53,8 @@ impl RequestId {
                 };
                 let [m0, m1, m2, m3] = MAGIC_COOKIE;
                 let port = u16::from_be_bytes([port_high ^ m0, port_low ^ m1]);
-                return Some(SocketAddrV4::new(
-                    Ipv4Addr::new(a ^ m0, b ^ m1, c ^ m2, d ^ m3),
-                    port,
-                ));
+                let ip = Ipv4Addr::new(a ^ m0, b ^ m1, c ^ m2, d ^ m3);
+                return Some(SocketAddrV4::new(ip, port)).filter(|address| usable(*address));
             }
             attributes = rest.get(length.next_multiple_of(4)..)?;
         }
@@ -82,7 +82,7 @@ fn observe_within(
         return Ok(Observation::default());
     }
     let deadline = Instant::now() + budget;
-    let servers = resolve(servers, deadline);
+    let servers = resolve(servers, Instant::now() + budget / 2, lookup);
     socket.set_nonblocking(false)?;
     let answers = ask(socket, &servers, deadline);
     socket.set_read_timeout(None)?;
@@ -99,17 +99,21 @@ fn observe_within(
     })
 }
 
-fn resolve(servers: &[String], deadline: Instant) -> Vec<SocketAddr> {
+fn lookup(server: &str) -> Option<SocketAddr> {
+    server.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)
+}
+
+fn resolve(
+    servers: &[String],
+    deadline: Instant,
+    lookup: fn(&str) -> Option<SocketAddr>,
+) -> Vec<SocketAddr> {
     let (sender, receiver) = mpsc::channel();
     for (index, server) in servers.iter().cloned().enumerate() {
         let sender = sender.clone();
         // Name lookup has no timeout of its own, so a slow one is abandoned with its thread.
         std::thread::spawn(move || {
-            let address = server
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut addresses| addresses.find(SocketAddr::is_ipv4));
-            let _ = sender.send((index, address));
+            let _ = sender.send((index, lookup(&server)));
         });
     }
     drop(sender);
@@ -244,6 +248,39 @@ pub(super) mod tests {
         let strict = observe(&client(), &[first, different]).unwrap();
         assert_eq!(strict.public, Some(public));
         assert!(strict.differs_by_server);
+    }
+
+    #[test]
+    fn an_unusable_answer_counts_as_no_answer() {
+        let id = RequestId([1; 12]);
+        for public in ["203.0.113.7:0", "0.0.0.0:5000", "169.254.0.1:5000"] {
+            let answer = response(&id.request(), public.parse().unwrap());
+            assert_eq!(id.mapped_address(&answer), None);
+        }
+        let (broken, working) = (
+            server("203.0.113.7:0".parse().unwrap()),
+            server(PUBLIC.parse().unwrap()),
+        );
+        let observed = observe(&client(), &[broken, working]).unwrap();
+        assert_eq!(observed.public, Some(PUBLIC.parse().unwrap()));
+        assert!(!observed.differs_by_server);
+    }
+
+    #[test]
+    fn a_stalled_name_lookup_does_not_hide_the_other_server() {
+        let lookup = |server: &str| {
+            if server == "stalled" {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Some("127.0.0.1:1".parse().unwrap())
+        };
+        let servers = ["stalled", "quick"].map(str::to_owned);
+        let started = Instant::now();
+
+        let resolved = resolve(&servers, started + Duration::from_millis(100), lookup);
+
+        assert_eq!(resolved.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

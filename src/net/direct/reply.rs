@@ -6,6 +6,8 @@ use sha2::Sha256;
 use str0m::IceCreds;
 use str0m::crypto::from_feature_flags;
 use str0m::ice::StunMessage;
+#[cfg(test)]
+use str0m::ice::TransId;
 
 use super::Role;
 use super::capability::Capability;
@@ -132,6 +134,19 @@ fn authenticator(link: &Capability, body: &[u8]) -> Hmac<Sha256> {
 }
 
 #[cfg(test)]
+pub(super) fn contact_request(username: (&str, &str), password: &str) -> Vec<u8> {
+    let provider = from_feature_flags().sha1_hmac_provider;
+    let username = format!("{}:{}", username.0, username.1);
+    let mut buffer = [0; 512];
+    let len = StunMessage::binding_request(&username, TransId::new(), true, 1, 1, false)
+        .to_bytes(Some(password.as_bytes()), &mut buffer, |key, parts| {
+            provider.sha1_hmac(key, parts)
+        })
+        .unwrap();
+    buffer[..len].to_vec()
+}
+
+#[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -218,5 +233,25 @@ mod tests {
         }
         assert_eq!(joiner, credentials(&link_a, &[1; 16], Role::Joiner));
         assert_eq!(format!("{:?}", reply()), "Reply(<redacted>)");
+    }
+
+    #[test]
+    fn contact_needs_the_right_username_and_the_right_password() {
+        let link = link(1);
+        let local = reply().credentials(&link, Role::Joiner);
+        let remote = reply().credentials(&link, Role::Minter);
+        let names = (local.ufrag.as_str(), remote.ufrag.as_str());
+
+        let valid = contact_request(names, &local.pass);
+        assert!(is_authenticated_contact(&valid, &local, &remote));
+        for forged in [
+            contact_request(names, &remote.pass),
+            contact_request((names.1, names.0), &local.pass),
+            contact_request((names.0, "other"), &local.pass),
+            valid[..valid.len() - 1].to_vec(),
+            Vec::new(),
+        ] {
+            assert!(!is_authenticated_contact(&forged, &local, &remote));
+        }
     }
 }

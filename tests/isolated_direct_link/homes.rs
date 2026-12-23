@@ -1,6 +1,8 @@
 use super::*;
 
 const STUN: &str = "198.51.100.5:3478";
+const MINTER_HZ: f32 = 440.0;
+const JOINER_HZ: f32 = 1000.0;
 const HOUSEHOLD_DEADLINE: Duration = Duration::from_secs(20);
 const ROUTER_MEMORY: Duration = Duration::from_secs(30);
 const READINESS_LIMIT_MS: std::ops::Range<u64> = 9_500..11_500;
@@ -84,14 +86,62 @@ fn a_call_between_homes_resumes_after_a_minute_offline() {
             {
                 return Err(format!("{home} did not keep one call"));
             }
-            if !has_audible_tail(&homes.file(home, "sink.wav"), RECOVERED_TAIL_SECS)
-                .map_err(|_| "could not read a sink".to_owned())?
-            {
-                return Err(format!("{home} heard nothing after the outage"));
-            }
         }
         Ok(())
     });
+}
+
+#[test]
+fn a_steady_tone_must_be_the_right_one_and_unbroken() {
+    let dir = TempDir::new(&unique_prefix()).unwrap();
+    let sink = dir.file("sink.wav");
+    let secs = RECOVERED_TAIL_SECS + 2;
+    let write = |hz: f32, gap: std::ops::Range<usize>| {
+        let samples: Vec<_> = (0..RATE as usize * secs)
+            .flat_map(|frame| {
+                let level = if gap.contains(&frame) { 0.0 } else { 0.3 };
+                [level * (TAU * hz * frame as f32 / RATE as f32).sin(); 2]
+            })
+            .collect();
+        write_stereo_sink(&sink, &samples);
+        ends_with_steady_tone(&sink, JOINER_HZ, MINTER_HZ).unwrap()
+    };
+    let end = RATE as usize * secs;
+
+    assert!(write(JOINER_HZ, 0..0));
+    assert!(!write(MINTER_HZ, 0..0));
+    assert!(!write(
+        JOINER_HZ,
+        end - 2 * RATE as usize..end - RATE as usize
+    ));
+}
+
+fn ends_with_steady_tone(path: &Path, wanted: f32, unwanted: f32) -> Result<bool, String> {
+    let samples = hound::WavReader::open(path)
+        .and_then(|reader| reader.into_samples::<f32>().collect::<Result<Vec<_>, _>>())
+        .map_err(|_| "could not read a sink".to_owned())?;
+    let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let block = RATE as usize / 2;
+    // The last block holds the end of the source and the room's echo.
+    let end = left.len().saturating_sub(block);
+    let start = end.saturating_sub(RECOVERED_TAIL_SECS * RATE as usize);
+    let blocks = left[start..end].as_chunks::<{ RATE as usize / 2 }>().0;
+    Ok(blocks.len() == RECOVERED_TAIL_SECS * 2
+        && blocks.iter().all(|block| {
+            let heard = tone_level(block, wanted);
+            heard > 0.01 && heard > 10.0 * tone_level(block, unwanted)
+        }))
+}
+
+fn tone_level(samples: &[f32], hz: f32) -> f32 {
+    let (sin, cos) = samples
+        .iter()
+        .enumerate()
+        .fold((0.0, 0.0), |(sin, cos), (index, sample)| {
+            let phase = TAU * hz * index as f32 / RATE as f32;
+            (sin + sample * phase.sin(), cos + sample * phase.cos())
+        });
+    2.0 * sin.hypot(cos) / samples.len() as f32
 }
 
 fn run(
@@ -128,7 +178,7 @@ impl Homes {
         let image = build_image()?;
         let prefix = unique_prefix();
         let temp = TempDir::new(&prefix)?;
-        for (home, hz) in [("minter", 440.0), ("joiner", 1000.0)] {
+        for (home, hz) in [("minter", MINTER_HZ), ("joiner", JOINER_HZ)] {
             fs::create_dir(temp.file(home)).map_err(|_| "could not create a home".to_owned())?;
             write_source(&temp.file(home).join("source.wav"), hz, source_secs)?;
         }
@@ -182,9 +232,15 @@ impl Homes {
     }
 
     fn assert_isolated(&self) -> Result<(), String> {
+        let connects = |home: &str, address: &str| {
+            let dial = format!("ip netns exec {home} timeout 1 bash -c '</dev/tcp/{address}/9'");
+            self.exec(&["bash", "-c", &dial]).is_ok()
+        };
+        if !connects("joiner", "10.12.0.2") {
+            return Err("the joiner's test listener is not running".to_owned());
+        }
         for address in ["10.12.0.2", "198.51.100.112"] {
-            let dial = format!("ip netns exec minter timeout 1 bash -c '</dev/tcp/{address}/9'");
-            if self.exec(&["bash", "-c", &dial]).is_ok() {
+            if connects("minter", address) {
                 return Err(format!("the minter could reach {address} directly"));
             }
         }
@@ -380,8 +436,16 @@ impl Call<'_> {
             if homes.exit_code(home)? != Some(0) {
                 return Err(format!("{home} did not exit cleanly"));
             }
-            inspect_peer_audio(&homes.file(home, "sink.wav"))
-                .map_err(|_| format!("{home} heard no valid audio"))?;
+            let sink = homes.file(home, "sink.wav");
+            inspect_peer_audio(&sink).map_err(|_| format!("{home} heard no valid audio"))?;
+            let (own, other) = if home == "minter" {
+                (MINTER_HZ, JOINER_HZ)
+            } else {
+                (JOINER_HZ, MINTER_HZ)
+            };
+            if !ends_with_steady_tone(&sink, other, own)? {
+                return Err(format!("{home} did not steadily hear the other person"));
+            }
         }
         if homes.file("minter", "link").exists() || homes.file("joiner", "reply").exists() {
             return Err("a published code was left behind".to_owned());

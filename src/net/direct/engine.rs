@@ -3,7 +3,7 @@ use std::fmt;
 use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use str0m::change::SdpPendingOffer;
 use str0m::channel::{ChannelData, ChannelId};
@@ -98,6 +98,8 @@ pub(super) enum EngineEvent {
         peer_address: SocketAddr,
     },
     PeerMuted(bool),
+    Interrupted,
+    Resumed,
     IceState(IceState),
     Media {
         time: MediaTime,
@@ -116,6 +118,9 @@ pub(super) struct Engine {
     events: Vec<EngineEvent>,
     audio_mid: Option<Mid>,
     held: bool,
+    round_trips: u64,
+    last_round_trip: Instant,
+    interrupted: bool,
     pending_offer: Option<SdpPendingOffer>,
     offered_control_channel: Option<ChannelId>,
     control_channel: Option<ChannelId>,
@@ -135,8 +140,11 @@ pub(super) struct Engine {
     gaps: u64,
 }
 
-// At str0m's 3 s maximum interval this keeps checking a silent path for about 10 minutes.
-const PATIENT_STUN_RETRANSMITS: usize = 200;
+// Together these keep checking a silent path for about 10 minutes. `is` overflows past 120 retransmits.
+const PATIENT_STUN_RETRANSMITS: usize = 120;
+const PATIENT_STUN_INTERVAL: Duration = Duration::from_secs(5);
+const ROUND_TRIP_REPORT: Duration = Duration::from_secs(1);
+const INTERRUPTED_AFTER: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Default)]
 pub(super) struct EngineOptions {
@@ -153,6 +161,8 @@ impl EngineOptions {
         if let Some(credentials) = self.reply_credentials {
             config = config.set_local_ice_credentials(credentials);
             config.set_max_stun_retransmits(PATIENT_STUN_RETRANSMITS);
+            config.set_max_stun_rto(PATIENT_STUN_INTERVAL);
+            config = config.set_stats_interval(Some(ROUND_TRIP_REPORT));
         }
         config
     }
@@ -211,6 +221,9 @@ impl Engine {
             events: Vec::new(),
             audio_mid: None,
             held,
+            round_trips: 0,
+            last_round_trip: now,
+            interrupted: false,
             pending_offer: None,
             offered_control_channel: None,
             control_channel: None,
@@ -341,7 +354,7 @@ impl Engine {
     }
 
     pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
-        if self.ready && !self.local_muted {
+        if self.sends_audio() {
             self.outbound.push(samples);
             self.write_available_packets()?;
         }
@@ -349,11 +362,34 @@ impl Engine {
     }
 
     pub(super) fn finish(&mut self) -> Result<(), Error> {
-        if self.ready && !self.local_muted {
+        if self.sends_audio() {
             self.outbound.finish();
             self.write_available_packets()?;
         }
         Ok(())
+    }
+
+    fn sends_audio(&self) -> bool {
+        self.ready && !self.local_muted && !self.interrupted
+    }
+
+    // Audio stops while nothing is confirmed, because 32,768 lost packets would make str0m
+    // mistake later ones for old ones.
+    fn observe_round_trips(&mut self, round_trips: u64) {
+        if round_trips != self.round_trips {
+            self.round_trips = round_trips;
+            self.last_round_trip = self.now;
+            if std::mem::take(&mut self.interrupted) {
+                self.events.push(EngineEvent::Resumed);
+            }
+        } else if self.ready
+            && !self.interrupted
+            && self.now.duration_since(self.last_round_trip) >= INTERRUPTED_AFTER
+        {
+            self.interrupted = true;
+            self.outbound.reset_for_mute();
+            self.events.push(EngineEvent::Interrupted);
+        }
     }
 
     pub(super) fn set_muted(&mut self, muted: bool) -> Result<(), Error> {
@@ -528,6 +564,12 @@ impl Engine {
                     Ok(EventEffect::None)
                 }
             }
+            Event::PeerStats(stats) => {
+                if let Some(pair) = stats.selected_candidate_pair {
+                    self.observe_round_trips(pair.responses_received);
+                }
+                Ok(EventEffect::None)
+            }
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
             {
@@ -654,7 +696,6 @@ impl Engine {
 mod tests {
     use std::f32::consts::TAU;
     use std::sync::atomic::AtomicU64;
-    use std::time::Duration;
 
     use ringbuf::HeapCons;
     use ringbuf::traits::{Consumer, Observer, Split};
@@ -1762,6 +1803,15 @@ mod tests {
         events: Vec<EngineEvent>,
     }
 
+    impl Home {
+        fn interruptions(&self) -> usize {
+            self.events
+                .iter()
+                .filter(|event| **event == EngineEvent::Interrupted)
+                .count()
+        }
+    }
+
     struct WaitingJoiner {
         link: Capability,
         reply: Reply,
@@ -1772,11 +1822,13 @@ mod tests {
         minter: Home,
         waiting: Option<WaitingJoiner>,
         now: Instant,
-        connected: bool,
+        guest_reaches_minter: bool,
+        minter_reaches_guest: bool,
     }
 
     const FILTER_LIFETIME: Duration = Duration::from_secs(30);
 
+    #[allow(clippy::too_many_arguments)]
     fn home(
         now: Instant,
         role: Role,
@@ -1784,6 +1836,7 @@ mod tests {
         credentials: IceCreds,
         host: &str,
         public: &str,
+        spares: usize,
     ) -> Home {
         let LiveCore { reset, .. } = live_core(48_000, 1, 1, 1, 1);
         let (playout, consumer) = ringbuf::HeapRb::<[f32; 5]>::new(1 << 16).split();
@@ -1801,7 +1854,7 @@ mod tests {
         let mut engine = Engine::new(now, role, options, 48_000, inbound).unwrap();
         let (host, public) = (host.parse().unwrap(), public.parse().unwrap());
         assert!(engine.add_local_candidate(host).unwrap());
-        for spare in spare_hosts(host) {
+        for spare in spare_hosts(host, spares) {
             assert!(engine.add_local_candidate(spare.into()).unwrap());
         }
         engine.add_public_candidate(public, host).unwrap();
@@ -1816,12 +1869,12 @@ mod tests {
     }
 
     // Fills the address limit, so the public route must survive ICE's pair limit.
-    fn spare_hosts(host: SocketAddr) -> impl Iterator<Item = SocketAddrV4> {
+    fn spare_hosts(host: SocketAddr, spares: usize) -> impl Iterator<Item = SocketAddrV4> {
         let SocketAddr::V4(host) = host else {
             panic!("IPv4 expected")
         };
         let [a, b, c, _] = host.ip().octets();
-        (1..MAX_HOSTS as u8)
+        (1..=spares as u8)
             .map(move |spare| SocketAddrV4::new([a, b, c, 100 + spare].into(), host.port()))
     }
 
@@ -1834,11 +1887,15 @@ mod tests {
         const MINTER: (&str, &str) = ("10.91.0.2:5001", "198.51.100.91:6001");
 
         // Only the link and reply text cross between the two sides.
-        fn paste_after(delay: Duration, tamper: impl FnOnce(PeerMedia, Role) -> PeerMedia) -> Self {
+        fn paste_after(
+            delay: Duration,
+            spares: usize,
+            tamper: impl FnOnce(PeerMedia, Role) -> PeerMedia,
+        ) -> Self {
             let tamper = std::cell::RefCell::new(Some(tamper));
             let media = |role, identity: &Identity, (host, public)| {
                 let hosts = std::iter::once(v4(host))
-                    .chain(spare_hosts(v4(host).into()))
+                    .chain(spare_hosts(v4(host).into(), spares))
                     .collect();
                 let media =
                     PeerMedia::new(hosts, Some(v4(public)), identity.fingerprint()).unwrap();
@@ -1867,6 +1924,7 @@ mod tests {
                 joiner_credentials,
                 Self::JOINER.0,
                 Self::JOINER.1,
+                spares,
             );
             let offer = joiner.engine.create_offer().unwrap();
             let reply = Reply::new(
@@ -1886,6 +1944,7 @@ mod tests {
                 pasted.credentials(&own_link, Role::Minter),
                 Self::MINTER.0,
                 Self::MINTER.1,
+                spares,
             );
             let offer = sdp::rebuild_offer(
                 pasted.media(),
@@ -1905,7 +1964,8 @@ mod tests {
                     reply,
                 }),
                 now,
-                connected: true,
+                guest_reaches_minter: true,
+                minter_reaches_guest: true,
             }
         }
 
@@ -1913,7 +1973,7 @@ mod tests {
             let end = self.now + duration;
             let mut next_probe = self.now;
             while self.now < end {
-                if self.waiting.is_some() && self.now >= next_probe && self.connected {
+                if self.waiting.is_some() && self.now >= next_probe && self.guest_reaches_minter {
                     let minter = self.minter.public;
                     self.joiner.allowed.push((minter, self.now));
                     next_probe = self.now + Duration::from_secs(5);
@@ -1929,20 +1989,34 @@ mod tests {
                     }
                     home.events.extend(home.engine.take_events());
                 }
-                self.now += Duration::from_millis(5);
+                let next_timeout = [&self.joiner, &self.minter]
+                    .iter()
+                    .filter_map(|home| home.engine.next_timeout())
+                    .chain(self.waiting.is_some().then_some(next_probe))
+                    .min()
+                    .unwrap_or(end);
+                self.now = next_timeout.clamp(
+                    self.now + Duration::from_millis(5),
+                    end.max(self.now + Duration::from_millis(5)),
+                );
             }
             Ok(())
         }
 
         fn exchange(&mut self) -> Result<(), Error> {
             for from_joiner in [true, false] {
+                let delivered = if from_joiner {
+                    self.guest_reaches_minter
+                } else {
+                    self.minter_reaches_guest
+                };
                 let (from, to) = if from_joiner {
                     (&mut self.joiner, &mut self.minter)
                 } else {
                     (&mut self.minter, &mut self.joiner)
                 };
                 for transmit in from.engine.take_transmits() {
-                    if !self.connected
+                    if !delivered
                         || transmit.source != from.host
                         || transmit.destination != to.public
                     {
@@ -1962,10 +2036,6 @@ mod tests {
                         if !reply::is_authenticated_contact(&transmit.contents, &local, &remote) {
                             continue;
                         }
-                        let mut forged = transmit.contents.to_vec();
-                        *forged.last_mut().unwrap() ^= 1;
-                        forged[30] ^= 1;
-                        assert!(!reply::is_authenticated_contact(&forged, &local, &remote));
                         let answer = sdp::rebuild_answer(link.media(), &remote, reply.mids());
                         let answer =
                             ValidatedAnswer::parse(&answer).expect("rebuilt answer validates");
@@ -1981,6 +2051,11 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn set_connected(&mut self, guest_reaches_minter: bool, minter_reaches_guest: bool) {
+            self.guest_reaches_minter = guest_reaches_minter;
+            self.minter_reaches_guest = minter_reaches_guest;
         }
 
         fn both_ready(&self) -> bool {
@@ -2012,7 +2087,8 @@ mod tests {
 
     #[test]
     fn a_link_and_reply_code_alone_connect_two_homes_after_a_slow_paste() {
-        let mut homes = TwoHomes::paste_after(Duration::from_secs(9 * 60), |media, _| media);
+        let mut homes =
+            TwoHomes::paste_after(Duration::from_secs(9 * 60), MAX_HOSTS - 1, |media, _| media);
 
         homes.run(Duration::from_secs(5)).unwrap();
 
@@ -2022,13 +2098,13 @@ mod tests {
 
     #[test]
     fn a_reply_code_call_resumes_after_a_minute_without_network() {
-        let mut homes = TwoHomes::paste_after(Duration::ZERO, |media, _| media);
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
         homes.run(Duration::from_secs(5)).unwrap();
         assert!(homes.both_ready());
 
-        homes.connected = false;
+        homes.set_connected(false, false);
         homes.run(Duration::from_secs(60)).unwrap();
-        homes.connected = true;
+        homes.set_connected(true, true);
         homes.run(Duration::from_secs(10)).unwrap();
 
         homes.assert_audio_and_control_both_ways();
@@ -2036,7 +2112,7 @@ mod tests {
 
     #[test]
     fn a_substituted_reply_fingerprint_never_becomes_ready() {
-        let mut homes = TwoHomes::paste_after(Duration::ZERO, |media, _| {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| {
             PeerMedia::new(media.hosts().to_vec(), media.public(), [0; 32]).unwrap()
         });
 
@@ -2044,5 +2120,71 @@ mod tests {
 
         assert!(!ready(&homes.joiner.events) && !ready(&homes.minter.events));
         assert!(homes.joiner.playout.is_empty() && homes.minter.playout.is_empty());
+    }
+
+    impl TwoHomes {
+        fn talk_for(&mut self, duration: Duration) -> Result<(), Error> {
+            let end = self.now + duration;
+            const FRAMES_PER_BURST: u32 = 50;
+            let frame = pcm_frame(0);
+            while self.now < end {
+                for home in [&mut self.joiner, &mut self.minter] {
+                    home.engine.advance_now(self.now);
+                    for _ in 0..FRAMES_PER_BURST {
+                        home.engine.push_samples(&frame)?;
+                    }
+                    drain_playout(&mut home.playout);
+                }
+                self.run(Duration::from_millis(10) * FRAMES_PER_BURST)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_healthy_reply_code_call_outlasts_the_patience_window() {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
+        homes.run(Duration::from_secs(5)).unwrap();
+        homes.run(Duration::from_secs(15 * 60)).unwrap();
+
+        homes.assert_audio_and_control_both_ways();
+    }
+
+    #[test]
+    fn audio_returns_after_eight_minutes_offline_while_both_keep_talking() {
+        for (guest_reaches_minter, minter_reaches_guest) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
+            homes.run(Duration::from_secs(5)).unwrap();
+            homes.talk_for(Duration::from_millis(500)).unwrap();
+
+            homes.set_connected(guest_reaches_minter, minter_reaches_guest);
+            homes.run(INTERRUPTED_AFTER * 2).unwrap();
+            homes.talk_for(Duration::from_secs(8 * 60)).unwrap();
+            for home in [&homes.joiner, &homes.minter] {
+                assert_eq!(home.interruptions(), 1);
+            }
+            homes.set_connected(true, true);
+            homes.run(Duration::from_secs(10)).unwrap();
+
+            homes.assert_audio_and_control_both_ways();
+        }
+    }
+
+    #[test]
+    fn a_guest_who_never_returns_is_given_up_after_about_ten_minutes() {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
+        homes.run(Duration::from_secs(5)).unwrap();
+        homes.set_connected(false, false);
+        let lost = homes.now;
+
+        assert!(homes.run(Duration::from_secs(20 * 60)).is_err());
+
+        let waited = homes.now - lost;
+        assert!(
+            (Duration::from_secs(9 * 60)..Duration::from_secs(12 * 60)).contains(&waited),
+            "gave up after {waited:?}"
+        );
     }
 }

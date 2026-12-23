@@ -1331,4 +1331,52 @@ mod tests {
             "127.0.0.1:5000".parse::<SocketAddr>().unwrap()
         );
     }
+
+    fn comparable(sdp: &str) -> Vec<&str> {
+        let varies = ["o=", "a=candidate:", "a=ssrc:", "a=msid"];
+        let mut lines: Vec<_> = sdp
+            .lines()
+            .filter(|line| !varies.iter().any(|prefix| line.starts_with(prefix)))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    fn rebuilt_sdp_matches_what_str0m_generates() {
+        let identity = crate::net::direct::identity::Identity::generate().unwrap();
+        let credentials = IceCreds {
+            ufrag: "0011223344556677".to_owned(),
+            pass: "00112233445566778899aabbccddeeff".to_owned(),
+        };
+        let address = "192.168.1.2:5000".parse().unwrap();
+        let build = || {
+            let mut rtc = rtc_config()
+                .set_dtls_cert(identity.certificate())
+                .set_local_ice_credentials(credentials.clone())
+                .build(Instant::now());
+            rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+            rtc
+        };
+        let SocketAddr::V4(host) = address else {
+            panic!("IPv4 expected")
+        };
+        let media = PeerMedia::new(vec![host], None, identity.fingerprint()).unwrap();
+
+        let offer = create_offer(&mut build()).0.to_sdp_string();
+        let validated = ValidatedOffer::parse(&offer).unwrap();
+        let mids = validated.mids().unwrap();
+        let answer = accept_offer(&mut build(), validated)
+            .unwrap()
+            .to_sdp_string();
+
+        assert_eq!(
+            comparable(&rebuild_offer(&media, &credentials, &mids)),
+            comparable(&offer)
+        );
+        assert_eq!(
+            comparable(&rebuild_answer(&media, &credentials, &mids)),
+            comparable(&answer)
+        );
+    }
 }

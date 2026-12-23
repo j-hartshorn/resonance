@@ -65,7 +65,6 @@ const PUBLIC_REFRESH: Duration = Duration::from_secs(15);
 const PUBLIC_REFRESH: Duration = Duration::from_millis(50);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const REPLY_LIFETIME: Duration = Duration::from_secs(10 * 60);
-const SILENCE_BEFORE_INTERRUPTED: Duration = Duration::from_secs(5);
 
 pub(crate) const DEFAULT_STUN_SERVERS: [&str; 2] =
     ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
@@ -656,6 +655,10 @@ impl DirectHandle {
     }
 
     pub(crate) fn create_reply(&mut self, uri: &str) -> Result<ReplyCode, JoinError> {
+        self.create_reply_for(uri, REPLY_LIFETIME)
+    }
+
+    fn create_reply_for(&mut self, uri: &str, lifetime: Duration) -> Result<ReplyCode, JoinError> {
         let link = Capability::parse(uri).map_err(|_| JoinError::InvalidCapability)?;
         if !self
             .retire_role_for_switch()
@@ -671,7 +674,7 @@ impl DirectHandle {
         self.diagnostics.extend(diagnostics);
         let sockets = sockets.map_err(|_| JoinError::Setup)?;
         let public = learn_public_route(&sockets, &worker.stun_servers, &mut self.diagnostics);
-        match worker.await_reply_contact(link.clone(), sockets, public) {
+        match worker.await_reply_contact(link.clone(), sockets, public, lifetime) {
             Ok(code) => {
                 self.capability = Some(link);
                 self.diagnostics
@@ -1030,6 +1033,7 @@ impl Handle {
         link: Capability,
         sockets: Vec<StdUdpSocket>,
         public: Option<PublicRoute>,
+        lifetime: Duration,
     ) -> Result<ReplyCode, WorkerError> {
         let setup = || error(WorkerErrorCategory::Configuration);
         let nonce = Reply::fresh_nonce().map_err(|_| setup())?;
@@ -1044,8 +1048,9 @@ impl Handle {
         let mids = offer.mids().ok_or_else(setup)?;
         let reply = Reply::new(nonce, mids, self.media().map_err(|_| setup())?);
         let code = ReplyCode(reply.encode(&link));
+        let expires = Instant::now() + lifetime;
         self.request_value(|sender| Command::AwaitContact {
-            waiting: Box::new(WaitingForContact::new(&link, &reply, Instant::now())),
+            waiting: Box::new(WaitingForContact::new(&link, &reply, expires)),
             reply: sender,
         })?;
         Ok(code)
@@ -1420,6 +1425,8 @@ enum Command {
         reply: SyncSender<Result<(), WorkerError>>,
     },
     #[cfg(test)]
+    SendRawTo(Vec<u8>, SocketAddr),
+    #[cfg(test)]
     TriggerFatalIo,
     #[cfg(test)]
     InvalidateAudioSender,
@@ -1452,15 +1459,15 @@ struct WaitingForContact {
 }
 
 impl WaitingForContact {
-    fn new(link: &Capability, reply: &Reply, now: Instant) -> Self {
+    fn new(link: &Capability, reply: &Reply, expires: Instant) -> Self {
         let remote = reply.credentials(link, Role::Minter);
         Self {
             minter: link.media().candidates().collect(),
             local: reply.credentials(link, Role::Joiner),
             answer: sdp::rebuild_answer(link.media(), &remote, reply.mids()),
             remote,
-            next_probe: now,
-            expires: now + REPLY_LIFETIME,
+            next_probe: Instant::now(),
+            expires,
         }
     }
 
@@ -2298,7 +2305,6 @@ struct Core<'a> {
     refresh: PublicRefresh,
     waiting: Option<Box<WaitingForContact>>,
     reply_attempt: bool,
-    last_received: Instant,
     interrupted: bool,
     engine: Option<Box<Engine>>,
     inbound: Option<InboundRenderer>,
@@ -2360,7 +2366,6 @@ impl<'a> Core<'a> {
             },
             waiting: None,
             reply_attempt: false,
-            last_received: Instant::now(),
             interrupted: false,
             engine: None,
             inbound: Some(inbound),
@@ -2683,11 +2688,7 @@ impl<'a> Core<'a> {
             .waiting
             .as_ref()
             .map(|waiting| waiting.next_probe.min(waiting.expires));
-        let silence = (self.reply_attempt
-            && !self.interrupted
-            && self.state.connection() == ConnectionState::SecureReady)
-            .then(|| self.last_received + SILENCE_BEFORE_INTERRUPTED);
-        [refresh, waiting, silence].into_iter().flatten().min()
+        [refresh, waiting].into_iter().flatten().min()
     }
 
     async fn upkeep(&mut self, now: Instant) -> Result<(), WorkerError> {
@@ -2697,17 +2698,6 @@ impl<'a> Core<'a> {
             .is_some_and(|waiting| waiting.expires <= now)
         {
             return Err(error(WorkerErrorCategory::Timeout));
-        }
-        if self.reply_attempt
-            && !self.interrupted
-            && self.state.connection() == ConnectionState::SecureReady
-            && self.last_received + SILENCE_BEFORE_INTERRUPTED <= now
-        {
-            self.interrupted = true;
-            self.refresh.next = now;
-            self.diagnose(Diagnostic::Interrupted {
-                attempt: self.attempt_id,
-            });
         }
         if let Some(waiting) = self
             .waiting
@@ -2869,6 +2859,11 @@ impl<'a> Core<'a> {
                 Ok(false)
             }
             Command::SetMuted { role_id, muted } => self.set_muted(role_id, muted).await,
+            #[cfg(test)]
+            Command::SendRawTo(contents, destination) => {
+                let _ = self.sockets[0].send_to(&contents, destination).await;
+                Ok(true)
+            }
             #[cfg(test)]
             Command::InjectReceiveErrors { errno, count } => {
                 self.injected_receive_errors
@@ -3130,9 +3125,9 @@ impl<'a> Core<'a> {
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
             #[cfg(test)]
-            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
-                unreachable!()
-            }
+            Command::InjectReceiveErrors { .. }
+            | Command::FloodDiagnostics { .. }
+            | Command::SendRawTo(..) => unreachable!(),
         }
     }
 
@@ -3239,9 +3234,9 @@ impl<'a> Core<'a> {
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
             #[cfg(test)]
-            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
-                unreachable!()
-            }
+            Command::InjectReceiveErrors { .. }
+            | Command::FloodDiagnostics { .. }
+            | Command::SendRawTo(..) => unreachable!(),
         }
     }
 
@@ -3368,9 +3363,9 @@ impl<'a> Core<'a> {
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
             #[cfg(test)]
-            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
-                unreachable!()
-            }
+            Command::InjectReceiveErrors { .. }
+            | Command::FloodDiagnostics { .. }
+            | Command::SendRawTo(..) => unreachable!(),
         }
     }
 
@@ -3427,10 +3422,9 @@ impl<'a> Core<'a> {
         destination: SocketAddr,
         contents: &[u8],
     ) -> Result<bool, WorkerError> {
-        if let Some(waiting) = self
-            .waiting
-            .take_if(|waiting| waiting.is_contact(source, contents))
-        {
+        if let Some(waiting) = self.waiting.take_if(|waiting| {
+            waiting.expires > Instant::now() && waiting.is_contact(source, contents)
+        }) {
             self.begin_contact(&waiting)?;
         }
         if self.waiting.is_some() {
@@ -3445,12 +3439,6 @@ impl<'a> Core<'a> {
             source,
             destination,
         });
-        self.last_received = Instant::now();
-        if std::mem::take(&mut self.interrupted) {
-            self.diagnose(Diagnostic::Resumed {
-                attempt: self.attempt_id,
-            });
-        }
         match self
             .engine_mut()?
             .handle_datagram(Instant::now(), source, destination, contents)
@@ -3649,6 +3637,19 @@ impl<'a> Core<'a> {
                     attempt: self.attempt_id,
                     state,
                 }),
+                EngineEvent::Interrupted => {
+                    self.interrupted = true;
+                    self.refresh.next = Instant::now();
+                    self.diagnose(Diagnostic::Interrupted {
+                        attempt: self.attempt_id,
+                    });
+                }
+                EngineEvent::Resumed => {
+                    self.interrupted = false;
+                    self.diagnose(Diagnostic::Resumed {
+                        attempt: self.attempt_id,
+                    });
+                }
                 EngineEvent::SecureReady {
                     local_seat,
                     peer_seat,
@@ -3686,6 +3687,14 @@ impl<'a> Core<'a> {
                 }
                 EngineEvent::Closed if self.relisten && self.one_session_consumed() => {
                     self.publish_closed();
+                    return Ok(true);
+                }
+                EngineEvent::Closed
+                    if self.reply_attempt
+                        && self.role == Some(Role::Minter)
+                        && self.state.connection() == ConnectionState::Waiting =>
+                {
+                    self.expire_reservation().await?;
                     return Ok(true);
                 }
                 EngineEvent::Closed if self.relisten => {
@@ -3993,6 +4002,7 @@ impl<'a> Core<'a> {
 
     fn publish_failure(&mut self, worker_error: WorkerError) {
         self.state.invalidate_capture();
+        self.end_reply_attempt();
         self.lease = None;
         self.readiness_deadline = None;
         self.reservation = None;
@@ -7951,5 +7961,99 @@ mod tests {
         assert!(!absent(BootstrapResult::Busy, EndpointOutcome::Busy));
         assert!(!absent(BootstrapResult::Full, EndpointOutcome::Full));
         assert!(!direct_route_absent(&[]));
+    }
+
+    #[test]
+    fn an_unused_reply_code_expires_once_and_leaves_the_worker_responsive() {
+        let (input, _) = direct_worker_input();
+        let (minter, link) = mint_loopback(input).unwrap();
+        let (input, _) = direct_worker_input();
+        let mut joiner = start_idle(input).unwrap();
+        joiner
+            .create_reply_for(&link.uri(), Duration::from_millis(100))
+            .unwrap();
+
+        wait_for(|| joiner.connection() == ConnectionState::Failed);
+        thread::sleep(Duration::from_millis(100));
+
+        assert_eq!(
+            joiner.worker_error(),
+            Some(error(WorkerErrorCategory::Timeout))
+        );
+        let failures = unstamped(&joiner.drain_diagnostics())
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic, Diagnostic::AttemptFailed { .. }))
+            .count();
+        assert_eq!(failures, 1);
+        let started = Instant::now();
+        joiner.create_reply(&link.uri()).unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_forged_first_contact_leaves_the_guest_waiting_for_the_real_one() {
+        let (input, _) = direct_worker_input();
+        let (mut minter, link) = mint_loopback(input).unwrap();
+        let (mut joiner, code, _) = waiting_joiner(&link.uri());
+        let reply = Reply::parse(code.as_str(), &link.capability).unwrap();
+        let local = reply.credentials(&link.capability, Role::Joiner);
+        let remote = reply.credentials(&link.capability, Role::Minter);
+        let forged = reply::contact_request((&local.ufrag, &remote.ufrag), &remote.pass);
+        let guest = joiner.worker.as_ref().unwrap().local_address();
+        let worker = minter.worker.as_ref().unwrap();
+        worker.send(Command::SendRawTo(forged, guest)).unwrap();
+        worker.barrier().unwrap();
+        joiner.worker.as_ref().unwrap().barrier().unwrap();
+
+        assert_eq!(joiner.connection(), ConnectionState::Waiting);
+        assert!(
+            !unstamped(&joiner.drain_diagnostics())
+                .contains(&Diagnostic::ReplyContact { attempt: 0 })
+        );
+
+        minter.accept_reply(code.as_str()).unwrap();
+        wait_for(|| both_ready(&minter, &joiner));
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
+    }
+
+    #[test]
+    fn a_guest_leaving_before_readiness_frees_the_seat_without_ending_the_link() {
+        let (input, _) = direct_worker_input();
+        let (mut minter, link) = mint_loopback(input).unwrap();
+        let trace = Trace::default();
+        let is_dtls_data: PacketMatch = |contents| contents.first() == Some(&23);
+        for _ in 0..1000 {
+            trace.fail_next_send(is_dtls_data, Errno::HOSTUNREACH);
+        }
+        let (input, _) = direct_worker_input();
+        let mut leaver = DirectHandle {
+            worker: Some(start_inner(input.into_worker(), Some(trace)).unwrap()),
+            signalling: None,
+            capability: None,
+            diagnostics: Vec::new(),
+        };
+        let code = leaver.create_reply(&link.uri()).unwrap();
+        minter.accept_reply(code.as_str()).unwrap();
+        drain_until(&mut minter, &Diagnostic::DtlsConnected { attempt: 0 });
+        drain_until(&mut leaver, &Diagnostic::DtlsConnected { attempt: 0 });
+
+        let _ = leaver.shutdown();
+        drain_until(&mut minter, &Diagnostic::ReplyFailed { attempt: 0 });
+
+        assert_eq!(minter.connection(), ConnectionState::Waiting);
+        assert!(
+            !minter
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::Closed { .. }))
+        );
+        let (joiner, code, _) = waiting_joiner(&link.uri());
+        minter.accept_reply(code.as_str()).unwrap();
+        wait_for(|| both_ready(&minter, &joiner));
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 }

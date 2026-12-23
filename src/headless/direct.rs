@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::time::interval;
 
@@ -97,7 +97,7 @@ pub(crate) async fn run_joiner<W: io::Write>(
 struct ReplyInbox {
     path: PathBuf,
     next_poll: Instant,
-    handled: Option<String>,
+    handled: Option<(String, SystemTime)>,
 }
 
 impl ReplyInbox {
@@ -114,13 +114,15 @@ impl ReplyInbox {
             return;
         }
         self.next_poll = now + REPLY_POLL;
-        let Some(code) = read_reply(&self.path).filter(|code| self.handled.as_ref() != Some(code))
+        let written = std::fs::metadata(&self.path).and_then(|file| file.modified());
+        let Some(submission) = read_reply(&self.path)
+            .zip(written.ok())
+            .filter(|submission| self.handled.as_ref() != Some(submission))
         else {
             return;
         };
-        if accept(&code) != Err(ReplyError::Busy) {
-            self.handled = Some(code);
-        }
+        let _ = accept(&submission.0);
+        self.handled = Some(submission);
     }
 }
 
@@ -262,7 +264,7 @@ async fn run<W: io::Write>(
     loop {
         ticker.tick().await;
         let now = Instant::now();
-        if let Some(replies) = replies.as_mut().filter(|_| lifecycle.awaiting_peer()) {
+        if let Some(replies) = replies.as_mut().filter(|_| !lifecycle.draining()) {
             replies.poll(now, |code| handle.accept_reply(code));
         }
         let diagnostics = handle.drain_diagnostics();
@@ -632,10 +634,6 @@ impl Lifecycle {
         self.finish_signalled = true;
         self.begin_drain(now);
         true
-    }
-
-    fn awaiting_peer(&self) -> bool {
-        self.active_attempt.is_none() && !self.draining()
     }
 
     fn draining(&self) -> bool {
@@ -1420,5 +1418,33 @@ mod tests {
             let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn each_reply_submission_is_tried_once_even_when_refused() {
+        let fixture = Fixture::new("reply-inbox");
+        let path = fixture.path().join("reply");
+        let start = Instant::now();
+        let mut inbox = ReplyInbox::new(path.clone());
+        let mut tried = Vec::new();
+        let mut poll = |millis| {
+            inbox.poll(at(start, millis), |code| {
+                tried.push(code.to_owned());
+                Err(ReplyError::Busy)
+            })
+        };
+
+        poll(1_000);
+        fs::write(&path, "first").unwrap();
+        poll(2_000);
+        poll(3_000);
+        std::thread::sleep(Duration::from_millis(5));
+        fs::write(&path, "first").unwrap();
+        poll(4_000);
+        fs::write(&path, "second").unwrap();
+        poll(4_001);
+        poll(5_000);
+
+        assert_eq!(tried, ["first", "first", "second"]);
     }
 }

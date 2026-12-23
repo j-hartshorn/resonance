@@ -63,5 +63,6 @@ new_namespace net 1
 make_home minter 11 "$1"
 make_home joiner 12 "$2"
 ip -n net address add "$INTERNET.5/32" dev lo
+ip netns exec joiner socat TCP-LISTEN:9,fork,reuseaddr SYSTEM:true &
 exec ip netns exec net turnserver -n --stun-only --no-cli --log-file stdout \
     --listening-ip "$INTERNET.5" --listening-port 3478
