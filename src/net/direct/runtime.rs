@@ -161,6 +161,7 @@ struct PublishedState {
     peer_muted: AtomicBool,
     gaps: AtomicU64,
     receive_errors: AtomicU64,
+    send_failures: AtomicU64,
     dropped_diagnostics: AtomicU64,
     error: AtomicU8,
     local_seat: AtomicU8,
@@ -180,6 +181,7 @@ impl PublishedState {
             peer_muted: AtomicBool::new(false),
             gaps: AtomicU64::new(0),
             receive_errors: AtomicU64::new(0),
+            send_failures: AtomicU64::new(0),
             dropped_diagnostics: AtomicU64::new(0),
             error: AtomicU8::new(0),
             local_seat: AtomicU8::new(NO_SEAT),
@@ -962,6 +964,11 @@ impl Handle {
     #[cfg(test)]
     fn inject_receive_errors(&self, errno: i32, count: usize) -> Result<(), WorkerError> {
         self.send(Command::InjectReceiveErrors { errno, count })
+    }
+
+    #[cfg(test)]
+    fn send_failure_count(&self) -> u64 {
+        self.state.send_failures.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1895,6 +1902,7 @@ struct Core<'a> {
     events: HeapProd<WorkerEvent>,
     diagnostics: &'a mut HeapProd<Stamped>,
     seen_receive_errors: Vec<(AttemptId, Option<i32>, SocketAddr)>,
+    seen_send_failures: Vec<(AttemptId, Option<i32>, SocketAddr, SocketAddr)>,
     state: Arc<PublishedState>,
     engine: Option<Box<Engine>>,
     inbound: Option<InboundRenderer>,
@@ -1946,6 +1954,7 @@ impl<'a> Core<'a> {
             events,
             diagnostics,
             seen_receive_errors: Vec::new(),
+            seen_send_failures: Vec::new(),
             state,
             engine: None,
             inbound: Some(inbound),
@@ -2033,12 +2042,9 @@ impl<'a> Core<'a> {
         let mut result = Ok(());
         if let Some(mut old) = self.engine.take() {
             let _ = old.close();
-            let old_remotes = std::mem::take(&mut self.remote_candidates);
             let transmits = old.take_transmits();
-            if !old_remotes.is_empty() {
-                result = self
-                    .send_transmits(transmits, &old_remotes, SendPhase::Teardown)
-                    .await;
+            if !self.remote_candidates.is_empty() {
+                result = self.send_transmits(transmits).await;
             }
             self.inbound = Some((*old).into_inbound());
         }
@@ -2807,12 +2813,10 @@ impl<'a> Core<'a> {
             {
                 self.flush_engine().await
             }
-            Err(_) => match self.flush_engine().await {
-                Err(worker_error) if worker_error.category == WorkerErrorCategory::Io => {
-                    Err(worker_error)
-                }
-                _ => Err(error(WorkerErrorCategory::Engine)),
-            },
+            Err(_) => {
+                let _ = self.flush_engine().await;
+                Err(error(WorkerErrorCategory::Engine))
+            }
         }
     }
 
@@ -2888,6 +2892,23 @@ impl<'a> Core<'a> {
         }
     }
 
+    fn record_send_failure(&mut self, local: SocketAddr, remote: SocketAddr, errno: Option<i32>) {
+        self.state.send_failures.fetch_add(1, Ordering::Relaxed);
+        let attempt = self.attempt_id;
+        self.seen_send_failures
+            .retain(|(seen_attempt, ..)| *seen_attempt == attempt);
+        let key = (attempt, errno, local, remote);
+        if !self.seen_send_failures.contains(&key) {
+            self.seen_send_failures.push(key);
+            self.diagnose(Diagnostic::SendFailure {
+                attempt,
+                local,
+                remote,
+                errno,
+            });
+        }
+    }
+
     async fn handle_timeout(&mut self) -> Result<bool, WorkerError> {
         #[cfg(test)]
         self.record(RouteTrace::Timeout);
@@ -2898,31 +2919,20 @@ impl<'a> Core<'a> {
     }
 
     async fn flush_engine(&mut self) -> Result<bool, WorkerError> {
-        self.flush_engine_phase(SendPhase::Active).await
-    }
-
-    async fn flush_engine_teardown(&mut self) -> Result<bool, WorkerError> {
-        self.flush_engine_phase(SendPhase::Teardown).await
-    }
-
-    async fn flush_engine_phase(&mut self, phase: SendPhase) -> Result<bool, WorkerError> {
         let transmits = self.engine_mut()?.take_transmits();
-        self.send_transmits(transmits, &self.remote_candidates, phase)
-            .await?;
+        self.send_transmits(transmits).await?;
         self.publish_engine_events().await
     }
 
-    async fn send_transmits(
-        &self,
-        transmits: Vec<Transmit>,
-        remote_candidates: &[SocketAddr],
-        phase: SendPhase,
-    ) -> Result<(), WorkerError> {
+    async fn send_transmits(&mut self, transmits: Vec<Transmit>) -> Result<(), WorkerError> {
         for transmit in transmits {
             let socket_index =
-                validate_transmit(&transmit, &self.local_addresses, remote_candidates)?;
-            let result = self.send_transmit(socket_index, &transmit, phase).await;
-            classify_send_result(phase, &transmit.contents, result)?;
+                validate_transmit(&transmit, &self.local_addresses, &self.remote_candidates)?;
+            let result = self.send_transmit(socket_index, &transmit).await;
+            if !matches!(result, Ok(sent) if sent == transmit.contents.len()) {
+                let errno = result.err().and_then(|io_error| io_error.raw_os_error());
+                self.record_send_failure(transmit.source, transmit.destination, errno);
+            }
             #[cfg(test)]
             self.record(RouteTrace::Transmit {
                 protocol: transmit.proto,
@@ -2935,17 +2945,12 @@ impl<'a> Core<'a> {
         Ok(())
     }
 
-    async fn send_transmit(
-        &self,
-        socket_index: usize,
-        transmit: &Transmit,
-        _phase: SendPhase,
-    ) -> io::Result<usize> {
+    async fn send_transmit(&self, socket_index: usize, transmit: &Transmit) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(io_error) = self
             .trace
             .as_ref()
-            .and_then(|trace| trace.take_teardown_close_notify_error(_phase, &transmit.contents))
+            .and_then(|trace| trace.take_send_error(&transmit.contents))
         {
             return Err(io_error);
         }
@@ -3207,12 +3212,9 @@ impl<'a> Core<'a> {
         let mut result = Ok(());
         if let Some(mut old) = self.engine.take() {
             let _ = old.close();
-            let old_remotes = std::mem::take(&mut self.remote_candidates);
             let transmits = old.take_transmits();
-            if !old_remotes.is_empty() {
-                result = self
-                    .send_transmits(transmits, &old_remotes, SendPhase::Teardown)
-                    .await;
+            if !self.remote_candidates.is_empty() {
+                result = self.send_transmits(transmits).await;
             }
             self.inbound = Some((*old).into_inbound());
         }
@@ -3238,12 +3240,11 @@ impl<'a> Core<'a> {
             .take()
             .ok_or_else(|| error(WorkerErrorCategory::Engine))?;
         let _ = old.close();
-        let old_remotes = std::mem::take(&mut self.remote_candidates);
         let transmits = old.take_transmits();
-        if !old_remotes.is_empty() {
-            self.send_transmits(transmits, &old_remotes, SendPhase::Teardown)
-                .await?;
+        if !self.remote_candidates.is_empty() {
+            self.send_transmits(transmits).await?;
         }
+        self.remote_candidates.clear();
         let inbound = (*old).into_inbound();
         self.lease = None;
         self.readiness_deadline = None;
@@ -3283,7 +3284,7 @@ impl<'a> Core<'a> {
             .close()
             .map_err(|_| error(WorkerErrorCategory::Engine))?;
         if !self.remote_candidates.is_empty() {
-            let _ = self.flush_engine_teardown().await?;
+            let _ = self.flush_engine().await?;
         } else {
             self.engine_mut()?.take_transmits();
             let _ = self.publish_engine_events().await?;
@@ -3493,43 +3494,6 @@ fn candidate_set(candidates: &[SocketAddr]) -> Result<Vec<SocketAddr>, WorkerErr
     Ok(candidates.to_vec())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SendPhase {
-    Active,
-    Teardown,
-}
-
-fn classify_send_result(
-    phase: SendPhase,
-    contents: &[u8],
-    result: io::Result<usize>,
-) -> Result<(), WorkerError> {
-    match result {
-        Ok(sent) if sent == contents.len() => Ok(()),
-        Err(io_error)
-            if is_candidate_send_error(&io_error)
-                && (phase == SendPhase::Teardown || is_stun(contents)) =>
-        {
-            Ok(())
-        }
-        Err(io_error) => Err(io_failure(&io_error)),
-        Ok(_) => Err(error(WorkerErrorCategory::Io)),
-    }
-}
-
-fn is_stun(contents: &[u8]) -> bool {
-    contents.len() >= 20
-        && contents[0] & 0b1100_0000 == 0
-        && contents[4..8] == [0x21, 0x12, 0xa4, 0x42]
-}
-
-fn is_candidate_send_error(error: &io::Error) -> bool {
-    is_candidate_route_error(error)
-        || [Errno::ADDRNOTAVAIL, Errno::INVAL]
-            .iter()
-            .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
-}
-
 fn is_candidate_route_error(error: &io::Error) -> bool {
     let Some(raw) = error.raw_os_error() else {
         return false;
@@ -3593,7 +3557,20 @@ fn io_failure(io_error: &io::Error) -> WorkerError {
 #[derive(Clone, Default)]
 struct Trace {
     entries: Arc<std::sync::Mutex<Vec<RouteTrace>>>,
-    teardown_close_notify_error: Arc<std::sync::Mutex<Option<i32>>>,
+    send_errors: Arc<std::sync::Mutex<Vec<(PacketMatch, i32)>>>,
+}
+
+#[cfg(test)]
+type PacketMatch = fn(&[u8]) -> bool;
+
+#[cfg(test)]
+fn is_close_notify(contents: &[u8]) -> bool {
+    contents.starts_with(&[21, 0xfe, 0xfd])
+}
+
+#[cfg(test)]
+fn is_media(contents: &[u8]) -> bool {
+    contents.len() > 1 && contents[0] & 0b1100_0000 == 0b1000_0000 && contents[1] & 0x7f == 111
 }
 
 #[cfg(test)]
@@ -3606,30 +3583,23 @@ impl Trace {
         self.entries.lock().unwrap().clone()
     }
 
-    fn fail_next_teardown_close_notify(&self, errno: Errno) {
-        self.teardown_close_notify_error
+    fn fail_next_send(&self, matches: PacketMatch, errno: Errno) {
+        self.send_errors
             .lock()
             .unwrap()
-            .replace(errno.raw_os_error());
+            .push((matches, errno.raw_os_error()));
     }
 
-    fn take_teardown_close_notify_error(
-        &self,
-        phase: SendPhase,
-        contents: &[u8],
-    ) -> Option<io::Error> {
-        if phase != SendPhase::Teardown || !contents.starts_with(&[21, 0xfe, 0xfd]) {
-            return None;
-        }
-        self.teardown_close_notify_error
-            .lock()
-            .unwrap()
-            .take()
-            .map(io::Error::from_raw_os_error)
+    fn take_send_error(&self, contents: &[u8]) -> Option<io::Error> {
+        let mut send_errors = self.send_errors.lock().unwrap();
+        let index = send_errors
+            .iter()
+            .position(|(matches, _)| matches(contents))?;
+        Some(io::Error::from_raw_os_error(send_errors.remove(index).1))
     }
 
-    fn teardown_close_notify_error_pending(&self) -> bool {
-        self.teardown_close_notify_error.lock().unwrap().is_some()
+    fn send_errors_pending(&self) -> bool {
+        !self.send_errors.lock().unwrap().is_empty()
     }
 }
 
@@ -4255,7 +4225,7 @@ mod tests {
     }
 
     #[test]
-    fn fatal_teardown_send_retires_to_reusable_idle() {
+    fn failed_teardown_send_retires_to_reusable_idle() {
         let trace = Trace::default();
         let (input, _) = direct_worker_input();
         let (mut minter, capability) = mint_traced(input, trace.clone());
@@ -4265,15 +4235,11 @@ mod tests {
             minter.connection() == ConnectionState::SecureReady
                 && joiner.connection() == ConnectionState::SecureReady
         });
-        trace.fail_next_teardown_close_notify(Errno::ACCESS);
+        trace.fail_next_send(is_close_notify, Errno::ACCESS);
 
-        assert_eq!(
-            minter.retire_role(),
-            Err(WorkerError {
-                errno: Some(Errno::ACCESS.raw_os_error()),
-                ..error(WorkerErrorCategory::Io)
-            })
-        );
+        assert_eq!(minter.retire_role(), Ok(()));
+        assert!(!trace.send_errors_pending());
+        assert_eq!(minter.worker.as_ref().unwrap().send_failure_count(), 1);
         minter.worker.as_ref().unwrap().barrier().unwrap();
         assert_eq!(minter.connection(), ConnectionState::Idle);
         assert_eq!(minter.worker_error(), None);
@@ -4882,7 +4848,7 @@ mod tests {
         worker.barrier().unwrap();
         assert!(Instant::now() < lease.deadline());
         assert_eq!(worker.connection(), ConnectionState::Waiting);
-        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+        trace.fail_next_send(is_close_notify, Errno::NETUNREACH);
 
         let retirement_deadline = lease.deadline() + Duration::from_millis(200);
         while worker.attempt_id() == 0 {
@@ -4894,7 +4860,7 @@ mod tests {
         }
         worker.barrier().unwrap();
 
-        assert!(!trace.teardown_close_notify_error_pending());
+        assert!(!trace.send_errors_pending());
         assert_eq!(worker.attempt_id(), 1);
         assert_eq!(worker.connection(), ConnectionState::Waiting);
         assert_eq!(worker.worker_error(), None);
@@ -6179,69 +6145,87 @@ mod tests {
     }
 
     #[test]
-    fn candidate_route_errors_are_ignored_for_stun_or_teardown_only() {
-        let mut stun = [0_u8; 20];
-        stun[0..2].copy_from_slice(&1_u16.to_be_bytes());
-        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
-        let close_notify = [21, 0xfe, 0xfd, 0];
-        assert!(is_stun(&stun));
-        assert!(!is_stun(&close_notify));
-        assert!(!is_stun(&stun[..19]));
-        for errno in [Errno::ADDRNOTAVAIL, Errno::INVAL] {
-            assert!(!is_candidate_route_error(&io::Error::from_raw_os_error(
-                errno.raw_os_error()
-            )));
-        }
+    fn active_media_send_failures_are_lost_packets_and_the_call_continues() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
 
-        for errno in [
-            Errno::ADDRNOTAVAIL,
-            Errno::CONNREFUSED,
-            Errno::CONNRESET,
-            Errno::HOSTDOWN,
-            Errno::HOSTUNREACH,
-            Errno::INVAL,
-            Errno::NETDOWN,
-            Errno::NETUNREACH,
-        ] {
-            let route_error = || io::Error::from_raw_os_error(errno.raw_os_error());
-            assert_eq!(
-                classify_send_result(SendPhase::Active, &close_notify, Err(route_error()),),
-                Err(WorkerError {
-                    errno: Some(errno.raw_os_error()),
-                    ..error(WorkerErrorCategory::Io)
-                })
-            );
-            assert_eq!(
-                classify_send_result(SendPhase::Teardown, &close_notify, Err(route_error()),),
-                Ok(())
-            );
-            assert_eq!(
-                classify_send_result(SendPhase::Active, &stun, Err(route_error())),
-                Ok(())
-            );
+        for (index, errno) in [Errno::HOSTUNREACH, Errno::NOBUFS, Errno::PERM]
+            .into_iter()
+            .enumerate()
+        {
+            joiner.trace.fail_next_send(is_media, errno);
+            joiner.handle.push_samples(&pcm_frame(index)).unwrap();
+            wait_for(|| !joiner.trace.send_errors_pending());
+            joiner.handle.barrier().unwrap();
         }
+        let playout = minter.playout.as_mut().unwrap();
+        assert!(playout.is_empty(), "a failed send still reached the peer");
+
+        for index in 3..8 {
+            joiner.handle.push_samples(&pcm_frame(index)).unwrap();
+        }
+        wait_for(|| !playout.is_empty());
+
+        assert!(!joiner.handle.thread_finished());
+        assert_eq!(joiner.handle.connection(), ConnectionState::SecureReady);
+        assert_eq!(minter.handle.connection(), ConnectionState::SecureReady);
+        assert_eq!(joiner.handle.worker_error(), None);
+        assert_eq!(joiner.handle.send_failure_count(), 3);
+        shutdown_pair(joiner, minter);
     }
 
     #[test]
-    fn local_send_failures_remain_fatal_in_active_and_teardown() {
-        let close_notify = [21, 0xfe, 0xfd, 0];
-        for phase in [SendPhase::Active, SendPhase::Teardown] {
-            assert_eq!(
-                classify_send_result(
-                    phase,
-                    &close_notify,
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "local socket fault",
-                    )),
-                ),
-                Err(error(WorkerErrorCategory::Io))
-            );
-            assert_eq!(
-                classify_send_result(phase, &close_notify, Ok(close_notify.len() - 1)),
-                Err(error(WorkerErrorCategory::Io))
-            );
+    fn send_failures_are_logged_once_per_errno_and_path_per_attempt_and_always_counted() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        let local = joiner.handle.local_address();
+        let remote = minter.handle.local_address();
+        let failure = |attempt, errno: Errno| Diagnostic::SendFailure {
+            attempt,
+            local,
+            remote,
+            errno: Some(errno.raw_os_error()),
+        };
+
+        for (index, errno) in [Errno::HOSTUNREACH, Errno::HOSTUNREACH, Errno::NETUNREACH]
+            .into_iter()
+            .enumerate()
+        {
+            joiner.trace.fail_next_send(is_media, errno);
+            joiner.handle.push_samples(&pcm_frame(index)).unwrap();
+            wait_for(|| !joiner.trace.send_errors_pending());
         }
+        joiner.handle.barrier().unwrap();
+        assert_eq!(joiner.handle.send_failure_count(), 3);
+        assert_eq!(
+            send_failures_in(&joiner.handle.drain_diagnostics()),
+            [
+                failure(0, Errno::HOSTUNREACH),
+                failure(0, Errno::NETUNREACH)
+            ]
+        );
+
+        joiner.trace.fail_next_send(is_close_notify, Errno::ACCESS);
+
+        replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        assert_eq!(joiner.handle.worker_error(), None);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+        joiner.trace.fail_next_send(is_media, Errno::HOSTUNREACH);
+        joiner.handle.push_samples(&pcm_frame(3)).unwrap();
+        wait_for(|| !joiner.trace.send_errors_pending());
+        joiner.handle.barrier().unwrap();
+
+        assert_eq!(joiner.handle.send_failure_count(), 5);
+        assert_eq!(
+            send_failures_in(&joiner.handle.drain_diagnostics()),
+            [failure(0, Errno::ACCESS), failure(1, Errno::HOSTUNREACH)]
+        );
+        shutdown_pair(joiner, minter);
     }
 
     #[test]
@@ -6323,11 +6307,11 @@ mod tests {
         negotiate(&joiner.handle, &minter.handle);
         wait_ready(&joiner.handle, &minter.handle);
         let trace = joiner.trace.clone();
-        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+        trace.fail_next_send(is_close_notify, Errno::NETUNREACH);
 
         joiner.handle.replace_attempt().unwrap();
 
-        assert!(!trace.teardown_close_notify_error_pending());
+        assert!(!trace.send_errors_pending());
         assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
         assert_eq!(joiner.handle.worker_error(), None);
         assert_eq!(joiner.handle.attempt_id(), 1);
@@ -6662,13 +6646,13 @@ mod tests {
         negotiate(&joiner.handle, &minter.handle);
         wait_ready(&joiner.handle, &minter.handle);
         let trace = joiner.trace.clone();
-        trace.fail_next_teardown_close_notify(Errno::NETUNREACH);
+        trace.fail_next_send(is_close_notify, Errno::NETUNREACH);
         let started = Instant::now();
 
         joiner.handle.shutdown().unwrap();
 
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(!trace.teardown_close_notify_error_pending());
+        assert!(!trace.send_errors_pending());
         assert!(trace.entries().iter().any(|entry| matches!(
             entry,
             RouteTrace::Transmit {
@@ -6693,6 +6677,13 @@ mod tests {
             .iter()
             .position(matches)
             .unwrap_or_else(|| panic!("missing diagnostic in {diagnostics:?}"))
+    }
+
+    fn send_failures_in(diagnostics: &[Stamped]) -> Vec<Diagnostic> {
+        unstamped(diagnostics)
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic, Diagnostic::SendFailure { .. }))
+            .collect()
     }
 
     fn receive_errors_in(diagnostics: &[Stamped]) -> Vec<Diagnostic> {

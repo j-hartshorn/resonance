@@ -46,6 +46,12 @@ pub(crate) enum Diagnostic {
         errno: Option<i32>,
         ignored: bool,
     },
+    SendFailure {
+        attempt: u64,
+        local: SocketAddr,
+        remote: SocketAddr,
+        errno: Option<i32>,
+    },
     AttemptFailed {
         attempt: u64,
         error: WorkerError,

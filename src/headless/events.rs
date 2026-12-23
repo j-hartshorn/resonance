@@ -287,6 +287,16 @@ impl<W: io::Write> EventWriter<W> {
                         .unwrap_or_default(),
                     errno_field(*errno)
                 ),
+                Diagnostic::SendFailure {
+                    attempt,
+                    local,
+                    remote,
+                    errno,
+                } => writeln!(
+                    self.out,
+                    "{{\"event\":\"send_failure\",\"t\":{t},\"attempt\":{attempt},\"local\":\"{local}\",\"remote\":\"{remote}\"{}}}",
+                    errno_field(*errno)
+                ),
                 Diagnostic::AttemptFailed { attempt, error } => writeln!(
                     self.out,
                     "{{\"event\":\"attempt_failed\",\"t\":{t},\"attempt\":{attempt},{}}}",
@@ -1016,6 +1026,18 @@ mod tests {
             Diagnostic::WorkerExit(WorkerExit::Error(engine)),
             Diagnostic::WorkerExit(WorkerExit::Panic),
             Diagnostic::LogDropped(17),
+            Diagnostic::SendFailure {
+                attempt: 2,
+                local: peer(6000),
+                remote: peer(6001),
+                errno: Some(65),
+            },
+            Diagnostic::SendFailure {
+                attempt: 2,
+                local: peer(6000),
+                remote: peer(6001),
+                errno: None,
+            },
         ];
         let diagnostics: Vec<Stamped> = diagnostics
             .into_iter()
@@ -1049,7 +1071,9 @@ mod tests {
              {\"event\":\"worker_exit\",\"t\":14,\"reason\":\"error\",\"category\":\"io\",\"errno\":5}\n\
              {\"event\":\"worker_exit\",\"t\":15,\"reason\":\"error\",\"category\":\"engine\"}\n\
              {\"event\":\"worker_exit\",\"t\":16,\"reason\":\"panic\"}\n\
-             {\"event\":\"log_dropped\",\"t\":17,\"count\":17}\n"
+             {\"event\":\"log_dropped\",\"t\":17,\"count\":17}\n\
+             {\"event\":\"send_failure\",\"t\":18,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"remote\":\"127.0.0.1:6001\",\"errno\":65}\n\
+             {\"event\":\"send_failure\",\"t\":19,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"remote\":\"127.0.0.1:6001\"}\n"
         );
     }
 
