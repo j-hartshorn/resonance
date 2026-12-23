@@ -63,6 +63,7 @@ const MAX_ADDRESSES: usize = 16;
 const PUBLIC_REFRESH: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const PUBLIC_REFRESH: Duration = Duration::from_millis(50);
+const PUBLIC_RECHECK: Duration = Duration::from_secs(6);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const REPLY_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
@@ -3078,7 +3079,7 @@ impl<'a> Core<'a> {
             let differs = address != public.address;
             let confirmed = differs && self.refresh.suspicious;
             if differs && !confirmed {
-                self.refresh.next = Instant::now() + PROBE_INTERVAL.min(PUBLIC_REFRESH);
+                self.refresh.next = Instant::now() + PUBLIC_RECHECK.min(PUBLIC_REFRESH);
             }
             self.refresh.suspicious = differs;
             let reported = self.state.public_changed.swap(confirmed, Ordering::AcqRel);
