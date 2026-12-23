@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
+const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE) [--reply FILE [--stun HOST:PORT]]";
 const ERROR_EXIT: i32 = 2;
 pub(crate) const MAX_INPUT_FILES: usize = 5;
 
@@ -15,6 +15,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
     let mut events: Option<PathBuf> = None;
     let mut mint_link: Option<PathBuf> = None;
     let mut join_link: Option<PathBuf> = None;
+    let mut reply: Option<PathBuf> = None;
+    let mut stun: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--render-to" {
             if render_to.is_some() {
@@ -100,6 +102,28 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 return Err(CliError::new("Missing value for --join-link."));
             }
             join_link = Some(PathBuf::from(value));
+        } else if arg == "--reply" {
+            if reply.is_some() {
+                return Err(CliError::new("Only one --reply argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --reply."))?;
+            if value == "--reply" {
+                return Err(CliError::new("Missing value for --reply."));
+            }
+            reply = Some(PathBuf::from(value));
+        } else if arg == "--stun" {
+            if stun.is_some() {
+                return Err(CliError::new("Only one --stun argument is allowed."));
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| CliError::new("Missing value for --stun."))?;
+            if value == "--stun" {
+                return Err(CliError::new("Missing value for --stun."));
+            }
+            stun = Some(value.to_string_lossy().into_owned());
         } else {
             return Err(CliError::new(format!(
                 "Unexpected argument '{}'.",
@@ -123,6 +147,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
         if join_link.is_some() {
             return Err(CliError::new("--join-link requires --headless."));
         }
+        if reply.is_some() {
+            return Err(CliError::new("--reply requires --headless."));
+        }
+    }
+    if stun.is_some() && reply.is_none() {
+        return Err(CliError::new("--stun requires --reply."));
     }
     if mint_link.is_some() && join_link.is_some() {
         return Err(CliError::new(
@@ -145,6 +175,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Launch, CliErr
                 sink,
                 events,
                 mode,
+                reply,
+                stun,
             })
             .ok_or_else(|| CliError::new("--headless requires --source."));
     }
@@ -184,6 +216,8 @@ pub enum Launch {
         sink: Option<PathBuf>,
         events: Option<PathBuf>,
         mode: DirectMode,
+        reply: Option<PathBuf>,
+        stun: Option<String>,
     },
 }
 
@@ -214,7 +248,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)";
+    const USAGE: &str = "Usage: resonance [--input-file FILE]... [--render-to FILE]\n       resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE) [--reply FILE [--stun HOST:PORT]]";
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -748,6 +782,8 @@ mod tests {
                 sink: Some(PathBuf::from("out.wav")),
                 events: Some(PathBuf::from("events.jsonl")),
                 mode: super::DirectMode::Mint(PathBuf::from("links/room")),
+                reply: None,
+                stun: None,
             })
         );
         assert_eq!(
@@ -763,6 +799,8 @@ mod tests {
                 sink: None,
                 events: None,
                 mode: super::DirectMode::Join(PathBuf::from("links/room")),
+                reply: None,
+                stun: None,
             })
         );
     }
@@ -880,6 +918,51 @@ mod tests {
             let error = err(&items);
             assert_eq!(error.report(), format!("{reason}\n{USAGE}"));
             assert_eq!(error.code(), 2);
+        }
+    }
+
+    #[test]
+    fn reply_and_stun_are_carried_by_direct_headless_mode() {
+        let base = [
+            "--headless",
+            "--source",
+            "a.wav",
+            "--join-link",
+            "room",
+            "--reply",
+            "code",
+        ];
+        let Ok(Launch::DirectHeadless { reply, stun, .. }) = parse(args(&base)) else {
+            panic!("direct headless expected")
+        };
+        assert_eq!((reply, stun), (Some(PathBuf::from("code")), None));
+        let Ok(Launch::DirectHeadless { stun, .. }) =
+            parse(args(&[&base[..], &["--stun", "10.0.0.1:3478"]].concat()))
+        else {
+            panic!("direct headless expected")
+        };
+        assert_eq!(stun.as_deref(), Some("10.0.0.1:3478"));
+    }
+
+    #[test]
+    fn misplaced_reply_and_stun_are_usage_errors() {
+        for (items, reason) in [
+            (&["--reply", "code"][..], "--reply requires --headless."),
+            (&["--reply"][..], "Missing value for --reply."),
+            (
+                &[
+                    "--headless",
+                    "--source",
+                    "a",
+                    "--mint-link",
+                    "b",
+                    "--stun",
+                    "c:1",
+                ][..],
+                "--stun requires --reply.",
+            ),
+        ] {
+            assert_eq!(err(items).report(), format!("{reason}\n{USAGE}"));
         }
     }
 }

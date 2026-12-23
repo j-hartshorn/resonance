@@ -154,32 +154,7 @@ impl Capability {
     }
 
     pub(super) fn replace_file(&self, destination: &Path) -> Result<(), FileError> {
-        self.replace_file_impl(destination, || {})
-    }
-
-    fn replace_file_impl(
-        &self,
-        destination: &Path,
-        after_temporary_created: impl FnOnce(),
-    ) -> Result<(), FileError> {
-        let destination = DirectoryEntry::open(destination)?;
-        destination.check_replaceable()?;
-        let (mut temporary, mut file) = destination.create_temporary()?;
-        after_temporary_created();
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(self.to_uri().as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        destination.check_replaceable()?;
-        renameat(
-            &destination.directory,
-            &temporary.name,
-            &destination.directory,
-            &destination.name,
-        )
-        .map_err(FileError::from_errno)?;
-        temporary.keep();
-        Ok(())
+        replace_file(&self.to_uri(), destination, || {})
     }
 
     #[cfg(test)]
@@ -188,81 +163,11 @@ impl Capability {
         destination: &Path,
         after_temporary_created: impl FnOnce(),
     ) -> Result<(), FileError> {
-        self.replace_file_impl(destination, after_temporary_created)
+        replace_file(&self.to_uri(), destination, after_temporary_created)
     }
 
     pub(super) fn cleanup_file(&self, destination: &Path) -> Result<Cleanup, FileError> {
-        self.cleanup_file_impl(destination, |_| {}, |_| {})
-    }
-
-    fn cleanup_file_impl(
-        &self,
-        destination: &Path,
-        before_capture: impl FnOnce(&OsStr),
-        before_remove: impl FnOnce(&OsStr),
-    ) -> Result<Cleanup, FileError> {
-        let destination = DirectoryEntry::open(destination)?;
-        before_capture(&destination.name);
-        let Some(mut quarantine) = QuarantinedEntry::capture(destination)? else {
-            return Ok(Cleanup::Missing);
-        };
-
-        let descriptor = match openat(
-            &quarantine.destination.directory,
-            &quarantine.name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(descriptor) => descriptor,
-            Err(_) => return quarantine.restore_not_owned(),
-        };
-        let opened = fstat(&descriptor).map_err(FileError::from_errno)?;
-        if !FileType::from_raw_mode(opened.st_mode).is_file() {
-            return quarantine.restore_not_owned();
-        }
-
-        let expected = self.to_uri();
-        let mut actual = Vec::with_capacity(expected.len() + 1);
-        let file = File::from(descriptor);
-        if let Err(error) = (&file)
-            .take((expected.len() + 1) as u64)
-            .read_to_end(&mut actual)
-        {
-            quarantine.restore()?;
-            return Err(error.into());
-        }
-        if actual != expected.as_bytes() {
-            return quarantine.restore_not_owned();
-        }
-
-        before_remove(&quarantine.name);
-        let current = match statat(
-            &quarantine.destination.directory,
-            &quarantine.name,
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(current) => current,
-            Err(rustix::io::Errno::NOENT) => return Ok(Cleanup::NotOwned),
-            Err(error) => {
-                quarantine.restore()?;
-                return Err(FileError::from_errno(error));
-            }
-        };
-        if !FileType::from_raw_mode(current.st_mode).is_file()
-            || current.st_dev != opened.st_dev
-            || current.st_ino != opened.st_ino
-        {
-            return quarantine.restore_not_owned();
-        }
-
-        unlinkat(
-            &quarantine.destination.directory,
-            &quarantine.name,
-            AtFlags::empty(),
-        )
-        .map_err(FileError::from_errno)?;
-        quarantine.keep_removed();
-        Ok(Cleanup::Removed)
+        cleanup_file(&self.to_uri(), destination, |_| {}, |_| {})
     }
 
     #[cfg(test)]
@@ -272,7 +177,7 @@ impl Capability {
         before_capture: impl FnOnce(&OsStr),
         before_remove: impl FnOnce(&OsStr),
     ) -> Result<Cleanup, FileError> {
-        self.cleanup_file_impl(destination, before_capture, before_remove)
+        cleanup_file(&self.to_uri(), destination, before_capture, before_remove)
     }
 
     pub(super) fn derive<const N: usize>(&self, info: &[u8]) -> [u8; N] {
@@ -282,6 +187,100 @@ impl Capability {
             .expect("fixed HKDF output length is valid");
         output
     }
+}
+
+pub(super) fn replace_file(
+    contents: &str,
+    destination: &Path,
+    after_temporary_created: impl FnOnce(),
+) -> Result<(), FileError> {
+    let destination = DirectoryEntry::open(destination)?;
+    destination.check_replaceable()?;
+    let (mut temporary, mut file) = destination.create_temporary()?;
+    after_temporary_created();
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    destination.check_replaceable()?;
+    renameat(
+        &destination.directory,
+        &temporary.name,
+        &destination.directory,
+        &destination.name,
+    )
+    .map_err(FileError::from_errno)?;
+    temporary.keep();
+    Ok(())
+}
+
+pub(super) fn cleanup_file(
+    expected: &str,
+    destination: &Path,
+    before_capture: impl FnOnce(&OsStr),
+    before_remove: impl FnOnce(&OsStr),
+) -> Result<Cleanup, FileError> {
+    let destination = DirectoryEntry::open(destination)?;
+    before_capture(&destination.name);
+    let Some(mut quarantine) = QuarantinedEntry::capture(destination)? else {
+        return Ok(Cleanup::Missing);
+    };
+
+    let descriptor = match openat(
+        &quarantine.destination.directory,
+        &quarantine.name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(_) => return quarantine.restore_not_owned(),
+    };
+    let opened = fstat(&descriptor).map_err(FileError::from_errno)?;
+    if !FileType::from_raw_mode(opened.st_mode).is_file() {
+        return quarantine.restore_not_owned();
+    }
+
+    let mut actual = Vec::with_capacity(expected.len() + 1);
+    let file = File::from(descriptor);
+    if let Err(error) = (&file)
+        .take((expected.len() + 1) as u64)
+        .read_to_end(&mut actual)
+    {
+        quarantine.restore()?;
+        return Err(error.into());
+    }
+    if actual != expected.as_bytes() {
+        return quarantine.restore_not_owned();
+    }
+
+    before_remove(&quarantine.name);
+    let current = match statat(
+        &quarantine.destination.directory,
+        &quarantine.name,
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(current) => current,
+        Err(rustix::io::Errno::NOENT) => return Ok(Cleanup::NotOwned),
+        Err(error) => {
+            quarantine.restore()?;
+            return Err(FileError::from_errno(error));
+        }
+    };
+    if !FileType::from_raw_mode(current.st_mode).is_file()
+        || current.st_dev != opened.st_dev
+        || current.st_ino != opened.st_ino
+    {
+        return quarantine.restore_not_owned();
+    }
+
+    unlinkat(
+        &quarantine.destination.directory,
+        &quarantine.name,
+        AtFlags::empty(),
+    )
+    .map_err(FileError::from_errno)?;
+    quarantine.keep_removed();
+    Ok(Cleanup::Removed)
 }
 
 impl fmt::Debug for Capability {

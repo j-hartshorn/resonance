@@ -30,10 +30,10 @@ pub(crate) use diagnostic::{
 };
 #[allow(unused_imports)]
 pub(crate) use runtime::{
-    ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,
-    SessionInput, WorkerError, WorkerErrorCategory, WorkerEvent, discover_ipv4_addresses, join,
-    join_file, join_loopback, join_loopback_file, mint_loopback, prepare_mint,
-    prepare_mint_loopback, start_idle,
+    ConnectionState, DEFAULT_STUN_SERVERS, DirectError, DirectHandle, JoinError, MintedCapability,
+    PreparedMinter, ReplyCode, ReplyError, SessionInput, WorkerError, WorkerErrorCategory,
+    WorkerEvent, discover_ipv4_addresses, join, join_file, join_file_or_reply, join_loopback,
+    join_loopback_file, mint_loopback, prepare_mint, prepare_mint_loopback, read_reply, start_idle,
 };
 #[allow(unused_imports)]
 pub(crate) use session::{

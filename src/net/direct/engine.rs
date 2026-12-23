@@ -18,7 +18,7 @@ use super::Role;
 use super::control::{self, Message};
 use super::diagnostic::IceState;
 use super::identity::Identity;
-use super::sdp::{self, Mids, ValidatedAnswer, ValidatedOffer};
+use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 use crate::audio::codec;
 use crate::net::peer_audio::{InboundRenderer, OutboundSender};
 use crate::seat::Direction;
@@ -115,7 +115,6 @@ pub(super) struct Engine {
     transmits: Vec<Transmit>,
     events: Vec<EngineEvent>,
     audio_mid: Option<Mid>,
-    offered_mids: Option<Mids>,
     held: bool,
     pending_offer: Option<SdpPendingOffer>,
     offered_control_channel: Option<ChannelId>,
@@ -211,7 +210,6 @@ impl Engine {
             transmits: Vec::new(),
             events: Vec::new(),
             audio_mid: None,
-            offered_mids: None,
             held,
             pending_offer: None,
             offered_control_channel: None,
@@ -260,17 +258,12 @@ impl Engine {
         })
     }
 
-    pub(super) fn offered_mids(&self) -> Option<Mids> {
-        self.offered_mids
-    }
-
     pub(super) fn create_offer(&mut self) -> Result<String, Error> {
         if self.role != Role::Joiner || self.offered_control_channel.is_some() {
             return Err(Error::Control);
         }
         let (offer, pending, channel_id) = self.mutate(|rtc| Ok(sdp::create_offer(rtc)))?;
         self.audio_mid = Some(offer.media_lines[0].mid());
-        self.offered_mids = sdp::offer_mids(&offer);
         self.pending_offer = Some(pending);
         self.offered_control_channel = Some(channel_id);
         Ok(offer.to_sdp_string())
@@ -386,8 +379,8 @@ impl Engine {
         self.mutate(|rtc| Ok(rtc.close()?))
     }
 
-    pub(super) fn next_timeout(&self) -> Instant {
-        self.next_timeout
+    pub(super) fn next_timeout(&self) -> Option<Instant> {
+        (!self.held).then_some(self.next_timeout)
     }
 
     pub(super) fn take_transmits(&mut self) -> Vec<Transmit> {
@@ -826,12 +819,16 @@ mod tests {
                 return Ok(());
             }
 
-            let deadline = self.left.next_timeout().min(self.right.next_timeout());
+            let deadline = self
+                .left
+                .next_timeout()
+                .unwrap()
+                .min(self.right.next_timeout().unwrap());
             self.now = deadline.max(self.now + Duration::from_millis(1));
-            if self.left.next_timeout() <= self.now {
+            if self.left.next_timeout().unwrap() <= self.now {
                 self.left.handle_timeout(self.now)?;
             }
-            if self.right.next_timeout() <= self.now {
+            if self.right.next_timeout().unwrap() <= self.now {
                 self.right.handle_timeout(self.now)?;
             }
             self.harvest_events();
@@ -918,7 +915,7 @@ mod tests {
                 rtp.is_empty(),
                 "one encoded frame produces at most one RTP datagram"
             );
-            let deadline = pair.left.next_timeout();
+            let deadline = pair.left.next_timeout().unwrap();
             pair.now = deadline.max(pair.now + Duration::from_millis(1));
             pair.left.handle_timeout(pair.now).unwrap();
         }
@@ -1223,7 +1220,7 @@ mod tests {
             if !media_transmits.is_empty() {
                 break;
             }
-            let deadline = pair.left.next_timeout();
+            let deadline = pair.left.next_timeout().unwrap();
             pair.now = deadline.max(pair.now + Duration::from_millis(1));
             pair.left.handle_timeout(pair.now).unwrap();
         }
@@ -1732,9 +1729,9 @@ mod tests {
         let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
 
-        let left_timeout = pair.left.next_timeout();
+        let left_timeout = pair.left.next_timeout().unwrap();
         pair.left.handle_timeout(left_timeout).unwrap();
-        let right_timeout = pair.right.next_timeout();
+        let right_timeout = pair.right.next_timeout().unwrap();
         pair.right.handle_timeout(right_timeout).unwrap();
 
         let frame = pcm_frame(0);
@@ -1856,10 +1853,10 @@ mod tests {
                 Self::JOINER.0,
                 Self::JOINER.1,
             );
-            joiner.engine.create_offer().unwrap();
+            let offer = joiner.engine.create_offer().unwrap();
             let reply = Reply::new(
                 nonce,
-                joiner.engine.offered_mids().unwrap(),
+                ValidatedOffer::parse(&offer).unwrap().mids().unwrap(),
                 media(Role::Joiner, &joiner_identity, Self::JOINER),
             );
             let reply_text = reply.encode(&guest_link);
@@ -1908,7 +1905,11 @@ mod tests {
                 }
                 self.exchange()?;
                 for home in [&mut self.joiner, &mut self.minter] {
-                    if !home.engine.held && home.engine.next_timeout() <= self.now {
+                    if home
+                        .engine
+                        .next_timeout()
+                        .is_some_and(|next| next <= self.now)
+                    {
                         home.engine.handle_timeout(self.now)?;
                     }
                     home.events.extend(home.engine.take_events());

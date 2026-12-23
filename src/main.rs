@@ -46,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
             sink,
             events,
             mode,
+            reply,
+            stun,
         } => {
             return match run_direct_headless(
                 start,
@@ -53,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
                 sink.as_deref(),
                 events.as_deref(),
                 mode,
+                reply.as_deref(),
+                stun.as_deref(),
             )
             .await
             {
@@ -128,6 +132,8 @@ async fn run_direct_headless(
     sink_path: Option<&Path>,
     events_path: Option<&Path>,
     mode: &DirectMode,
+    reply_path: Option<&Path>,
+    stun_server: Option<&str>,
 ) -> Result<(), String> {
     let mut events = EventWriter::new(start, open_headless_log(events_path)?);
     events
@@ -174,6 +180,7 @@ async fn run_direct_headless(
         playout,
         reset,
         playout_overflows: Arc::new(AtomicU64::new(0)),
+        stun_servers: stun_servers(reply_path, stun_server),
     };
 
     match mode {
@@ -191,6 +198,7 @@ async fn run_direct_headless(
                 prepared,
                 minted,
                 path.clone(),
+                reply_path.map(Path::to_path_buf),
                 source,
                 sink,
                 Some(events),
@@ -200,18 +208,40 @@ async fn run_direct_headless(
             .map_err(|error| error.message())
         }
         DirectMode::Join(path) => {
-            let handle = match net::direct::join_file(input, path) {
-                Ok(handle) => handle,
+            let joined = match reply_path {
+                Some(_) => net::direct::join_file_or_reply(input, path),
+                None => net::direct::join_file(input, path).map(|handle| (handle, None)),
+            };
+            let (handle, code) = match joined {
+                Ok(joined) => joined,
                 Err(Diagnosed { value, diagnostics }) => {
                     let _ = sink.close();
                     write_setup_diagnostics(&mut events, &diagnostics);
                     return Err(format!("Could not join the direct link: {value}."));
                 }
             };
-            headless::direct::run_joiner(start, handle, source, sink, Some(events), underruns)
-                .await
-                .map_err(|error| error.message())
+            headless::direct::run_joiner(
+                start,
+                handle,
+                code.zip(reply_path.map(Path::to_path_buf)),
+                source,
+                sink,
+                Some(events),
+                underruns,
+            )
+            .await
+            .map_err(|error| error.message())
         }
+    }
+}
+
+fn stun_servers(reply_path: Option<&Path>, server: Option<&str>) -> Vec<String> {
+    match (reply_path, server) {
+        (None, _) => Vec::new(),
+        (Some(_), Some(server)) => vec![server.to_owned()],
+        (Some(_), None) => net::direct::DEFAULT_STUN_SERVERS
+            .map(str::to_owned)
+            .to_vec(),
     }
 }
 

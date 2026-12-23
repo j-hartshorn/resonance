@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Instant;
 
 use super::bootstrap::{Error as BootstrapError, RejectReason};
-use super::runtime::WorkerError;
+use super::runtime::{ReplyError, WorkerError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Diagnostic {
@@ -52,6 +52,28 @@ pub(crate) enum Diagnostic {
         remote: SocketAddr,
         errno: Option<i32>,
     },
+    PublicAddress {
+        address: Option<SocketAddrV4>,
+        differs_by_server: bool,
+    },
+    PublicAddressChanged(SocketAddrV4),
+    ReplyCreated,
+    ReplyAccepted {
+        attempt: u64,
+    },
+    ReplyRefused(ReplyError),
+    ReplyFailed {
+        attempt: u64,
+    },
+    ReplyContact {
+        attempt: u64,
+    },
+    Interrupted {
+        attempt: u64,
+    },
+    Resumed {
+        attempt: u64,
+    },
     AttemptFailed {
         attempt: u64,
         error: WorkerError,
@@ -74,6 +96,7 @@ pub(crate) enum EndpointOutcome {
     Busy,
     Full,
     Failed(BootstrapError),
+    FailedAfterReady(BootstrapError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

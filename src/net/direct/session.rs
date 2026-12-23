@@ -1886,6 +1886,7 @@ mod tests {
     fn session_input() -> SessionInput {
         let core = live_core(48_000, 2, 12_000, 1, 1);
         SessionInput {
+            stun_servers: Vec::new(),
             local_addresses: vec![Ipv4Addr::LOCALHOST],
             capture_rate: 48_000,
             output_rate: 48_000,

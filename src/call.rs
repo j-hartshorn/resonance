@@ -117,6 +117,7 @@ pub(crate) fn start() -> Result<Call, CallError> {
                     playout,
                     reset,
                     playout_overflows: Arc::new(AtomicU64::new(0)),
+                    stun_servers: Vec::new(),
                 },
                 underruns,
             )

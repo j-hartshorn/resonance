@@ -56,15 +56,6 @@ impl Mids {
     }
 }
 
-pub(super) fn offer_mids(offer: &SdpOffer) -> Option<Mids> {
-    let mids: String = offer
-        .media_lines
-        .iter()
-        .map(|line| line.mid().to_string())
-        .collect();
-    Mids::from_bytes(mids.into_bytes().try_into().ok()?)
-}
-
 pub(super) fn rebuild_offer(media: &PeerMedia, credentials: &IceCreds, mids: &Mids) -> String {
     rebuild(media, credentials, mids, "actpass")
 }
@@ -162,6 +153,16 @@ impl ValidatedOffer {
             sdp,
             candidate_addresses,
         })
+    }
+
+    pub(super) fn mids(&self) -> Option<Mids> {
+        let mids: String = self
+            .sdp
+            .media_lines
+            .iter()
+            .map(|line| line.mid().to_string())
+            .collect();
+        Mids::from_bytes(mids.into_bytes().try_into().ok()?)
     }
 
     pub(super) fn audio_mid(&self) -> Mid {

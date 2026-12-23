@@ -25,7 +25,7 @@ const ZERO: [u8; 32] = [0; 32];
 const MAX_OPEN_CONNECTIONS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RESERVATION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const RESERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -400,6 +400,19 @@ impl Admission {
         }
     }
 
+    pub(super) fn reserve(&self, now: Instant, timeout: Duration) -> Result<Reservation, Refusal> {
+        match self.admit(now) {
+            AdmissionDecision::Ready(mut reservation) => {
+                reservation
+                    .arm(now, timeout)
+                    .expect("a new reservation is unarmed");
+                Ok(reservation)
+            }
+            AdmissionDecision::Busy => Err(Refusal::Busy),
+            AdmissionDecision::Full => Err(Refusal::Full),
+        }
+    }
+
     fn status(&self, now: Instant) -> AdmissionStatus {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner.expire(now);
@@ -441,6 +454,12 @@ impl AdmissionInner {
             self.state = AdmissionState::Vacant;
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    Busy,
+    Full,
 }
 
 enum AdmissionDecision {
@@ -947,7 +966,7 @@ impl Joiner {
                         ready_failure = Some(
                             ready_failure.map_or(error, |current| preferred_error(current, error)),
                         );
-                        EndpointOutcome::Failed(error)
+                        EndpointOutcome::FailedAfterReady(error)
                     }
                     Attempt::Conversed(false, Err(error)) => {
                         failure = preferred_error(failure, error);

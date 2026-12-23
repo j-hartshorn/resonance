@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::net::direct::{
     BootstrapError, BootstrapResult, Diagnostic, DirectStatus, EndpointOutcome, IceState,
-    RejectReason, SocketKind, Stamped, WorkerError, WorkerErrorCategory, WorkerExit,
+    RejectReason, ReplyError, SocketKind, Stamped, WorkerError, WorkerErrorCategory, WorkerExit,
 };
 
 pub(crate) const GIT_COMMIT: Option<&str> = option_env!("RESONANCE_GIT_COMMIT");
@@ -204,6 +204,13 @@ impl<W: io::Write> EventWriter<W> {
         )
     }
 
+    fn attempt_event(&mut self, name: &str, t: u128, attempt: u64) -> io::Result<()> {
+        writeln!(
+            self.out,
+            "{{\"event\":\"{name}\",\"t\":{t},\"attempt\":{attempt}}}"
+        )
+    }
+
     pub(crate) fn diagnostics(&mut self, diagnostics: &[Stamped]) -> io::Result<()> {
         for Stamped { at, diagnostic } in diagnostics {
             let t = self.millis(*at);
@@ -298,6 +305,41 @@ impl<W: io::Write> EventWriter<W> {
                     "{{\"event\":\"send_failure\",\"t\":{t},\"attempt\":{attempt},\"local\":\"{local}\",\"remote\":\"{remote}\"{}}}",
                     errno_field(*errno)
                 ),
+                Diagnostic::PublicAddress {
+                    address,
+                    differs_by_server,
+                } => writeln!(
+                    self.out,
+                    "{{\"event\":\"public_address\",\"t\":{t}{},\"differs_by_server\":{differs_by_server}}}",
+                    address
+                        .map(|address| format!(",\"address\":\"{address}\""))
+                        .unwrap_or_default()
+                ),
+                Diagnostic::PublicAddressChanged(address) => writeln!(
+                    self.out,
+                    "{{\"event\":\"public_address_changed\",\"t\":{t},\"address\":\"{address}\"}}"
+                ),
+                Diagnostic::ReplyCreated => {
+                    writeln!(self.out, "{{\"event\":\"reply_created\",\"t\":{t}}}")
+                }
+                Diagnostic::ReplyRefused(reason) => writeln!(
+                    self.out,
+                    "{{\"event\":\"reply_refused\",\"t\":{t},\"reason\":\"{}\"}}",
+                    refusal_name(*reason)
+                ),
+                Diagnostic::ReplyAccepted { attempt } => {
+                    self.attempt_event("reply_accepted", t, *attempt)
+                }
+                Diagnostic::ReplyFailed { attempt } => {
+                    self.attempt_event("reply_failed", t, *attempt)
+                }
+                Diagnostic::ReplyContact { attempt } => {
+                    self.attempt_event("reply_contact", t, *attempt)
+                }
+                Diagnostic::Interrupted { attempt } => {
+                    self.attempt_event("interrupted", t, *attempt)
+                }
+                Diagnostic::Resumed { attempt } => self.attempt_event("resumed", t, *attempt),
                 Diagnostic::AttemptFailed { attempt, error } => writeln!(
                     self.out,
                     "{{\"event\":\"attempt_failed\",\"t\":{t},\"attempt\":{attempt},{}}}",
@@ -356,14 +398,16 @@ fn outcome_name(outcome: EndpointOutcome) -> &'static str {
         EndpointOutcome::ConnectFailed(_) => "connect_failed",
         EndpointOutcome::Busy => "busy",
         EndpointOutcome::Full => "full",
-        EndpointOutcome::Failed(BootstrapError::Malformed) => "failed_malformed",
-        EndpointOutcome::Failed(BootstrapError::Authentication) => "failed_authentication",
-        EndpointOutcome::Failed(BootstrapError::Protocol) => "failed_protocol",
-        EndpointOutcome::Failed(BootstrapError::Timeout) => "failed_timeout",
-        EndpointOutcome::Failed(BootstrapError::Connect) => "failed_connect",
-        EndpointOutcome::Failed(BootstrapError::Io) => "failed_io",
-        EndpointOutcome::Failed(BootstrapError::Random) => "failed_random",
-        EndpointOutcome::Failed(BootstrapError::ReservationExpired) => "failed_reservation_expired",
+        EndpointOutcome::Failed(error) | EndpointOutcome::FailedAfterReady(error) => match error {
+            BootstrapError::Malformed => "failed_malformed",
+            BootstrapError::Authentication => "failed_authentication",
+            BootstrapError::Protocol => "failed_protocol",
+            BootstrapError::Timeout => "failed_timeout",
+            BootstrapError::Connect => "failed_connect",
+            BootstrapError::Io => "failed_io",
+            BootstrapError::Random => "failed_random",
+            BootstrapError::ReservationExpired => "failed_reservation_expired",
+        },
     }
 }
 
@@ -420,6 +464,16 @@ fn category_name(category: WorkerErrorCategory) -> &'static str {
         WorkerErrorCategory::Io => "io",
         WorkerErrorCategory::Panic => "panic",
         WorkerErrorCategory::Timeout => "timeout",
+    }
+}
+
+fn refusal_name(reason: ReplyError) -> &'static str {
+    match reason {
+        ReplyError::Invalid => "invalid",
+        ReplyError::Busy => "busy",
+        ReplyError::Full => "full",
+        ReplyError::NotListening => "not_listening",
+        ReplyError::Setup => "setup",
     }
 }
 
@@ -1039,6 +1093,22 @@ mod tests {
                 remote: peer(6001),
                 errno: None,
             },
+            Diagnostic::PublicAddress {
+                address: Some(SocketAddrV4::new(LAN, 6100)),
+                differs_by_server: true,
+            },
+            Diagnostic::PublicAddress {
+                address: None,
+                differs_by_server: false,
+            },
+            Diagnostic::PublicAddressChanged(SocketAddrV4::new(LAN, 6101)),
+            Diagnostic::ReplyCreated,
+            Diagnostic::ReplyAccepted { attempt: 3 },
+            Diagnostic::ReplyRefused(ReplyError::Busy),
+            Diagnostic::ReplyFailed { attempt: 3 },
+            Diagnostic::ReplyContact { attempt: 3 },
+            Diagnostic::Interrupted { attempt: 3 },
+            Diagnostic::Resumed { attempt: 3 },
         ];
         let diagnostics: Vec<Stamped> = diagnostics
             .into_iter()
@@ -1074,7 +1144,17 @@ mod tests {
              {\"event\":\"worker_exit\",\"t\":16,\"reason\":\"panic\"}\n\
              {\"event\":\"log_dropped\",\"t\":17,\"count\":17}\n\
              {\"event\":\"send_failure\",\"t\":18,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"remote\":\"127.0.0.1:6001\",\"errno\":65}\n\
-             {\"event\":\"send_failure\",\"t\":19,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"remote\":\"127.0.0.1:6001\"}\n"
+             {\"event\":\"send_failure\",\"t\":19,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"remote\":\"127.0.0.1:6001\"}\n\
+             {\"event\":\"public_address\",\"t\":20,\"address\":\"192.168.1.20:6100\",\"differs_by_server\":true}\n\
+             {\"event\":\"public_address\",\"t\":21,\"differs_by_server\":false}\n\
+             {\"event\":\"public_address_changed\",\"t\":22,\"address\":\"192.168.1.20:6101\"}\n\
+             {\"event\":\"reply_created\",\"t\":23}\n\
+             {\"event\":\"reply_accepted\",\"t\":24,\"attempt\":3}\n\
+             {\"event\":\"reply_refused\",\"t\":25,\"reason\":\"busy\"}\n\
+             {\"event\":\"reply_failed\",\"t\":26,\"attempt\":3}\n\
+             {\"event\":\"reply_contact\",\"t\":27,\"attempt\":3}\n\
+             {\"event\":\"interrupted\",\"t\":28,\"attempt\":3}\n\
+             {\"event\":\"resumed\",\"t\":29,\"attempt\":3}\n"
         );
     }
 

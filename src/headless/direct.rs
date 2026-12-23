@@ -11,11 +11,12 @@ use crate::headless::sink::{Sink, SinkError};
 use crate::headless::source::Source;
 use crate::net::direct::{
     Cleanup, ConnectionState, Diagnosed, DirectError, DirectHandle, FileError, MintedCapability,
-    PreparedMinter, WorkerError, WorkerEvent,
+    PreparedMinter, ReplyCode, ReplyError, WorkerError, WorkerEvent, read_reply,
 };
 use crate::tuning::PLAYOUT_RING_MS;
 
 const TICK: Duration = Duration::from_millis(10);
+const REPLY_POLL: Duration = Duration::from_millis(100);
 const DRAIN: Duration = Duration::from_millis(PLAYOUT_RING_MS);
 
 #[derive(Debug)]
@@ -47,6 +48,7 @@ pub(crate) async fn run_minter<W: io::Write>(
     prepared: PreparedMinter,
     minted: MintedCapability,
     link_path: PathBuf,
+    reply_path: Option<PathBuf>,
     source: Source,
     sink: Sink,
     mut events: Option<EventWriter<W>>,
@@ -60,7 +62,8 @@ pub(crate) async fn run_minter<W: io::Write>(
             return Err(error);
         }
     };
-    let result = run(start, handle, source, sink, events, underruns).await;
+    let replies = reply_path.map(ReplyInbox::new);
+    let result = run(start, handle, replies, source, sink, events, underruns).await;
     let cleanup = published.cleanup();
     match (result, cleanup) {
         (Err(error), _) => Err(error),
@@ -72,12 +75,53 @@ pub(crate) async fn run_minter<W: io::Write>(
 pub(crate) async fn run_joiner<W: io::Write>(
     start: Instant,
     handle: DirectHandle,
+    reply: Option<(ReplyCode, PathBuf)>,
     source: Source,
     sink: Sink,
     events: Option<EventWriter<W>>,
     underruns: Arc<AtomicU64>,
 ) -> Result<(), HeadlessDirectError> {
-    run(start, handle, source, sink, events, underruns).await
+    if let Some((code, path)) = &reply
+        && let Err(error) = code.replace_file(path)
+    {
+        let _ = sink.close();
+        return Err(HeadlessDirectError::Publish(error));
+    }
+    let result = run(start, handle, None, source, sink, events, underruns).await;
+    if let Some((code, path)) = &reply {
+        let _ = code.cleanup_file(path);
+    }
+    result
+}
+
+struct ReplyInbox {
+    path: PathBuf,
+    next_poll: Instant,
+    handled: Option<String>,
+}
+
+impl ReplyInbox {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            next_poll: Instant::now(),
+            handled: None,
+        }
+    }
+
+    fn poll(&mut self, now: Instant, accept: impl FnOnce(&str) -> Result<(), ReplyError>) {
+        if now < self.next_poll {
+            return;
+        }
+        self.next_poll = now + REPLY_POLL;
+        let Some(code) = read_reply(&self.path).filter(|code| self.handled.as_ref() != Some(code))
+        else {
+            return;
+        };
+        if accept(&code) != Err(ReplyError::Busy) {
+            self.handled = Some(code);
+        }
+    }
 }
 
 fn publish_and_activate<W: io::Write>(
@@ -206,6 +250,7 @@ impl FileSourceEnqueue {
 async fn run<W: io::Write>(
     start: Instant,
     mut handle: DirectHandle,
+    mut replies: Option<ReplyInbox>,
     mut source: Source,
     mut sink: Sink,
     mut events: Option<EventWriter<W>>,
@@ -217,6 +262,9 @@ async fn run<W: io::Write>(
     loop {
         ticker.tick().await;
         let now = Instant::now();
+        if let Some(replies) = replies.as_mut().filter(|_| lifecycle.awaiting_peer()) {
+            replies.poll(now, |code| handle.accept_reply(code));
+        }
         let diagnostics = handle.drain_diagnostics();
         if let Some(writer) = events.as_mut()
             && let Err(error) = writer.diagnostics(&diagnostics)
@@ -586,6 +634,10 @@ impl Lifecycle {
         true
     }
 
+    fn awaiting_peer(&self) -> bool {
+        self.active_attempt.is_none() && !self.draining()
+    }
+
     fn draining(&self) -> bool {
         self.drain_deadline.is_some()
     }
@@ -905,6 +957,7 @@ mod tests {
             playout,
             reset,
             playout_overflows: Arc::new(AtomicU64::new(0)),
+            stun_servers: Vec::new(),
         };
         let (prepared, minted) = prepare_mint_loopback(input).unwrap();
         let endpoint = minted.endpoint();
@@ -931,6 +984,7 @@ mod tests {
                     playout,
                     reset,
                     playout_overflows: Arc::new(AtomicU64::new(0)),
+                    stun_servers: Vec::new(),
                 };
                 match join_loopback(input, &uri) {
                     Ok(joiner) => break (joiner, renderer, underruns),
@@ -953,6 +1007,7 @@ mod tests {
                 .block_on(run_joiner::<Vec<u8>>(
                     start,
                     first,
+                    None,
                     joiner_source,
                     joiner_sink,
                     None,
@@ -982,6 +1037,7 @@ mod tests {
             prepared,
             minted,
             link_path,
+            None,
             source,
             sink,
             Some(EventWriter::new(start, recorded.clone())),
@@ -1330,6 +1386,7 @@ mod tests {
             playout,
             reset,
             playout_overflows: Arc::new(AtomicU64::new(0)),
+            stun_servers: Vec::new(),
         }
     }
 
