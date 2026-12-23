@@ -222,7 +222,7 @@ trait WorkerPort {
     fn begin_joiner(&mut self, uri: &str) -> Result<(), RuntimeJoinError>;
     fn begin_reply(&mut self, uri: &str) -> Result<(), RuntimeJoinError>;
     fn poll_activation(&mut self) -> Option<Activated>;
-    fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError>;
+    fn accept_reply(&mut self, code: &str) -> Result<u64, ReplyError>;
     fn retire_role(&mut self);
     fn contacted(&self) -> bool;
     fn strict_router(&self) -> bool;
@@ -275,7 +275,7 @@ impl WorkerPort for RuntimeWorker {
         })
     }
 
-    fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
+    fn accept_reply(&mut self, code: &str) -> Result<u64, ReplyError> {
         self.0.accept_reply(code)
     }
 
@@ -597,6 +597,7 @@ impl DirectSession {
         if link_is_current && let Some(uri) = &self.cached_uri {
             return Ok(Some(uri.clone()));
         }
+        self.network_changed_at = None;
         let old_role = std::mem::replace(&mut self.role, ApplicationRole::PreparingLink);
         let old_cached_uri = self.cached_uri.take();
         match self.worker_mut().begin_minter() {
@@ -622,8 +623,7 @@ impl DirectSession {
     }
 
     pub(crate) fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
-        self.worker_mut().accept_reply(code)?;
-        let attempt_id = self.worker_mut().attempt_id();
+        let attempt_id = self.worker_mut().accept_reply(code)?;
         if let ApplicationRole::Minter(minter) = &mut self.role {
             minter.pasted_attempt = Some(attempt_id);
         }
@@ -748,6 +748,7 @@ impl DirectSession {
     pub(crate) fn join(&mut self, uri: &str) -> Result<(), SessionJoinError> {
         let target = Capability::parse(uri).map_err(|_| SessionJoinError::InvalidCapability)?;
         self.validate_join_status()?;
+        self.network_changed_at = None;
         let old_role = std::mem::replace(&mut self.role, ApplicationRole::Idle);
         let old_cached_uri = self.cached_uri.take();
         let begun = self.worker_mut().begin_joiner(uri);
@@ -921,6 +922,7 @@ impl DirectSession {
             ApplicationRole::Idle | ApplicationRole::PreparingLink => false,
         };
         if !watching {
+            self.network_changed_at = None;
             return;
         }
         let changed = self.worker_mut().network_changed();
@@ -962,6 +964,8 @@ impl DirectSession {
     }
 
     pub(crate) fn shutdown(mut self) -> Diagnosed<Result<(), WorkerError>> {
+        self.observe_reply_call();
+        self.retire_finished_attempt();
         self.worker
             .take()
             .expect("session worker remains owned")
@@ -1180,6 +1184,7 @@ mod tests {
         strict_router: bool,
         network_changed: bool,
         lacks_public_address: bool,
+        paste_fails_at_once: bool,
     }
 
     impl Default for FakeState {
@@ -1221,6 +1226,7 @@ mod tests {
                 strict_router: false,
                 network_changed: false,
                 lacks_public_address: false,
+                paste_fails_at_once: false,
             }
         }
     }
@@ -1404,10 +1410,14 @@ mod tests {
             state.activated.take()
         }
 
-        fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
+        fn accept_reply(&mut self, code: &str) -> Result<u64, ReplyError> {
             let mut state = self.0.lock().unwrap();
             state.pasted.push(code.to_owned());
-            state.paste_result
+            let attempt_id = state.attempt_id;
+            if state.paste_fails_at_once {
+                state.attempt_id += 1;
+            }
+            state.paste_result.map(|()| attempt_id)
         }
 
         fn retire_role(&mut self) {
@@ -2762,9 +2772,53 @@ mod tests {
 
         assert_eq!(session.mint().unwrap().as_deref(), Some(FAKE_URI));
         assert_eq!(session.take_notice(), Some(Notice::NoPublicAddress));
-        fake.0.lock().unwrap().lacks_public_address = false;
-        fake.0.lock().unwrap().network_changed = true;
         assert_eq!(session.mint().unwrap().as_deref(), Some(second));
-        assert_eq!(session.take_notice(), None);
+        assert_eq!(fake.activations(), 2);
+
+        fake.0.lock().unwrap().lacks_public_address = false;
+        assert_eq!(session.mint().unwrap().as_deref(), Some(second));
+        assert_eq!(fake.activations(), 2);
+    }
+
+    #[test]
+    fn a_paste_that_fails_before_anyone_looks_does_not_hang_on_connecting() {
+        let (mut session, fake) = fake_session([Ok(FAKE_URI.to_owned())]);
+        session.mint().unwrap();
+        fake.0.lock().unwrap().paste_fails_at_once = true;
+
+        session.accept_reply("code").unwrap();
+
+        assert!(matches!(session.status(), DirectStatus::Listening { .. }));
+        assert_eq!(session.take_notice(), Some(Notice::GuestNotReached));
+    }
+
+    #[test]
+    fn a_change_seen_before_a_recovery_does_not_count_towards_the_next_one() {
+        let (mut session, fake, clock) = guest_without_direct_route();
+        fake.0.lock().unwrap().network_changed = true;
+        for interrupted in [true, false, true] {
+            fake.set_status(call(interrupted, DirectSeat::One));
+            clock.advance(NETWORK_SETTLES_AFTER);
+            session.status();
+        }
+
+        assert_eq!(code(&session), None);
+        clock.advance(NETWORK_SETTLES_AFTER);
+        session.status();
+        assert!(code(&session).is_some());
+    }
+
+    #[test]
+    fn quitting_just_after_a_code_expires_is_not_an_error() {
+        let (session, fake, _) = guest_without_direct_route();
+        fake.fail_attempt(WorkerError {
+            category: super::super::runtime::WorkerErrorCategory::Timeout,
+            message: "direct secure readiness timed out",
+            errno: None,
+        });
+
+        session.shutdown().value.unwrap();
+
+        assert_eq!(fake.0.lock().unwrap().retirements, 1);
     }
 }

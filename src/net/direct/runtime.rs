@@ -638,13 +638,17 @@ impl DirectHandle {
             return Err(DirectError::SecurelyConnected);
         }
         let worker = self.worker().map_err(DirectError::Worker)?;
+        let default_route = worker.address_source.default_route();
         let Diagnosed {
             value: pairs,
             diagnostics,
         } = bind_current(&worker.address_source, bind_socket_pairs);
         let route = pairs.map(|pairs| {
             let (sockets, listeners) = pairs.into_iter().unzip();
-            (RouteLookup::start(sockets, &worker.stun_servers), listeners)
+            (
+                RouteLookup::start(sockets, default_route, &worker.stun_servers),
+                listeners,
+            )
         });
         self.diagnostics.extend(diagnostics);
         let (lookup, listeners) = route?;
@@ -699,11 +703,13 @@ impl DirectHandle {
             return Err(JoinError::SecurelyConnected);
         }
         let worker = self.worker.as_ref().ok_or(JoinError::Setup)?;
+        let default_route = worker.address_source.default_route();
         let Diagnosed {
             value: sockets,
             diagnostics,
         } = bind_current(&worker.address_source, bind_udp_for_setup);
-        let lookup = sockets.map(|sockets| RouteLookup::start(sockets, &worker.stun_servers));
+        let lookup =
+            sockets.map(|sockets| RouteLookup::start(sockets, default_route, &worker.stun_servers));
         self.diagnostics.extend(diagnostics);
         self.pending = Some(Pending::Reply {
             lookup: lookup.map_err(|_| JoinError::Setup)?,
@@ -766,6 +772,7 @@ impl DirectHandle {
         route: LocalRoute,
         listeners: Vec<StdTcpListener>,
     ) -> Result<MintedCapability, DirectError> {
+        let default_route = route.default_route;
         let (sockets, public) = self.adopt_route(route);
         let endpoints = listener_endpoints(&listeners)?;
         let worker = self
@@ -775,6 +782,7 @@ impl DirectHandle {
         worker
             .activate_role(Role::Minter, sockets, public, EngineStart::Dormant)
             .map_err(DirectError::Worker)?;
+        worker.default_route = default_route;
         let activated = worker.mint(endpoints).and_then(|capability| {
             SignallingThread::spawn(listeners, capability.clone(), worker.control())
                 .map(|signalling| (capability, signalling))
@@ -813,10 +821,12 @@ impl DirectHandle {
         link: Capability,
         lifetime: Duration,
     ) -> Result<ReplyCode, JoinError> {
+        let default_route = route.default_route;
         let (sockets, public) = self.adopt_route(route);
         let worker = self.worker.as_mut().ok_or(JoinError::Setup)?;
         match worker.await_reply_contact(link.clone(), sockets, public, lifetime) {
             Ok(code) => {
+                worker.default_route = default_route;
                 self.capability = Some(link);
                 self.diagnostics
                     .push(Stamped::now(Diagnostic::ReplyCreated));
@@ -861,7 +871,7 @@ impl DirectHandle {
         self.worker.as_ref().is_some_and(Handle::network_changed)
     }
 
-    pub(crate) fn accept_reply(&mut self, code: &str) -> Result<(), ReplyError> {
+    pub(crate) fn accept_reply(&mut self, code: &str) -> Result<AttemptId, ReplyError> {
         let result = self.try_accept_reply(code, RESERVATION_TIMEOUT);
         if let Err(reason) = result {
             self.diagnostics
@@ -870,7 +880,7 @@ impl DirectHandle {
         result
     }
 
-    fn try_accept_reply(&self, code: &str, timeout: Duration) -> Result<(), ReplyError> {
+    fn try_accept_reply(&self, code: &str, timeout: Duration) -> Result<AttemptId, ReplyError> {
         let (Some(link), Some(signalling)) = (&self.capability, &self.signalling) else {
             return Err(ReplyError::NotListening);
         };
@@ -1595,7 +1605,7 @@ enum Command {
         timeout: Duration,
         offer: String,
         credentials: IceCreds,
-        reply: SyncSender<Result<(), ReplyError>>,
+        reply: SyncSender<Result<AttemptId, ReplyError>>,
     },
     AwaitContact {
         waiting: Box<WaitingForContact>,
@@ -1667,6 +1677,7 @@ impl WaitingForContact {
 }
 
 struct PublicRefresh {
+    suspicious: bool,
     next: Instant,
     pending: Option<RequestId>,
 }
@@ -1831,7 +1842,7 @@ impl PreparedMinter {
             public,
             diagnostic,
             ..
-        } = LocalRoute::learn(sockets, &worker_input.stun_servers);
+        } = LocalRoute::learn(sockets, None, &worker_input.stun_servers);
         let diagnostics = diagnostic.into_iter().collect();
         let worker =
             start_dormant_minter(worker_input, sockets, public).map_err(DirectError::Worker)?;
@@ -2045,13 +2056,18 @@ impl Pending {
 
 struct LocalRoute {
     sockets: Vec<StdUdpSocket>,
+    default_route: Option<Ipv4Addr>,
     public: Option<PublicRoute>,
     differs_by_server: bool,
     diagnostic: Option<Stamped>,
 }
 
 impl LocalRoute {
-    fn learn(sockets: Vec<StdUdpSocket>, servers: &[String]) -> Self {
+    fn learn(
+        sockets: Vec<StdUdpSocket>,
+        default_route: Option<Ipv4Addr>,
+        servers: &[String],
+    ) -> Self {
         let socket = sockets.first().filter(|_| !servers.is_empty());
         let observed = socket.map(|socket| stun::observe(socket, servers).unwrap_or_default());
         let diagnostic = observed.as_ref().map(|observed| {
@@ -2063,6 +2079,7 @@ impl LocalRoute {
         let observed = observed.unwrap_or_default();
         Self {
             sockets,
+            default_route,
             public: observed
                 .server
                 .zip(observed.public)
@@ -2078,10 +2095,14 @@ struct RouteLookup {
 }
 
 impl RouteLookup {
-    fn start(sockets: Vec<StdUdpSocket>, servers: &[String]) -> Self {
+    fn start(
+        sockets: Vec<StdUdpSocket>,
+        default_route: Option<Ipv4Addr>,
+        servers: &[String],
+    ) -> Self {
         let servers = servers.to_vec();
         Self {
-            thread: std::thread::spawn(move || LocalRoute::learn(sockets, &servers)),
+            thread: std::thread::spawn(move || LocalRoute::learn(sockets, default_route, &servers)),
         }
     }
 
@@ -2681,6 +2702,7 @@ impl<'a> Core<'a> {
             identity: None,
             public: None,
             refresh: PublicRefresh {
+                suspicious: false,
                 next: Instant::now(),
                 pending: None,
             },
@@ -2733,6 +2755,7 @@ impl<'a> Core<'a> {
         self.public = public;
         self.state.public_changed.store(false, Ordering::Release);
         self.refresh.next = Instant::now() + PUBLIC_REFRESH;
+        self.refresh.suspicious = false;
         self.sockets = sockets;
         self.local_addresses = local_addresses;
         self.relisten = matches!(engine_start, EngineStart::Dormant);
@@ -3052,9 +3075,14 @@ impl<'a> Core<'a> {
             .and_then(|pending| pending.mapped_address(contents));
         if let Some(address) = observed {
             self.refresh.pending = None;
-            if address != public.address {
-                self.public = Some(PublicRoute { address, ..public });
-                self.state.public_changed.store(true, Ordering::Release);
+            let differs = address != public.address;
+            let confirmed = differs && self.refresh.suspicious;
+            if differs && !confirmed {
+                self.refresh.next = Instant::now() + PROBE_INTERVAL.min(PUBLIC_REFRESH);
+            }
+            self.refresh.suspicious = differs;
+            let reported = self.state.public_changed.swap(confirmed, Ordering::AcqRel);
+            if confirmed && !reported {
                 self.diagnose(Diagnostic::PublicAddressChanged(address));
             }
         }
@@ -3805,7 +3833,7 @@ impl<'a> Core<'a> {
         timeout: Duration,
         offer: String,
         credentials: IceCreds,
-    ) -> Result<(), ReplyError> {
+    ) -> Result<AttemptId, ReplyError> {
         let now = Instant::now();
         let reservation = match self.occupancy.take_if(|_| self.interrupted) {
             Some(lost) => {
@@ -3827,11 +3855,12 @@ impl<'a> Core<'a> {
             .accept_direct_offer(reservation.lease(), offer, Some(credentials))
             .await
             .map_err(|_| ReplyError::Setup)?;
+        let attempt_id = attempt.identity.attempt_id;
         self.diagnose(Diagnostic::ReplyAccepted {
-            attempt: self.attempt_id,
+            attempt: attempt_id,
         });
         self.attach_reservation(attempt.identity, reservation).await;
-        Ok(())
+        Ok(attempt_id)
     }
 
     #[cfg(test)]
@@ -8290,8 +8319,12 @@ mod tests {
         let changed = Diagnostic::PublicAddressChanged(second);
         assert!(!before.contains(&changed));
 
+        assert!(!minter.network_changed());
         *answers.lock().unwrap() = second;
         drain_until(&mut minter, &changed);
+        assert!(minter.network_changed());
+        *answers.lock().unwrap() = first;
+        wait_for(|| !minter.network_changed());
         thread::sleep(PUBLIC_REFRESH * 4);
         assert!(!unstamped(&minter.drain_diagnostics()).contains(&changed));
         minter.shutdown().value.unwrap();
@@ -8605,5 +8638,21 @@ mod tests {
         for handle in [guest, minter] {
             handle.shutdown().value.unwrap();
         }
+    }
+
+    #[test]
+    fn a_network_change_during_the_address_lookup_is_noticed() {
+        let slow = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut input, _) = direct_worker_input();
+        input.stun_servers = vec![slow.local_addr().unwrap().to_string()];
+        let mut handle = start_idle(input).unwrap();
+
+        handle.begin_minter().unwrap();
+        let elsewhere = Ipv4Addr::new(192, 0, 2, 1);
+        handle.worker.as_mut().unwrap().address_source = vec![elsewhere].into();
+        wait_for(|| matches!(handle.poll_activation(), Some(Activation::Minted(Ok(_)))));
+
+        assert!(handle.network_changed());
+        handle.shutdown().value.unwrap();
     }
 }

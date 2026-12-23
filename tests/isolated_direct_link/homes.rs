@@ -138,7 +138,11 @@ fn the_app_connects_recovers_and_moves_between_homes() {
         let codes = [link, code, moved_code].map(|code| payload(&code));
         for app in [&host, &guest] {
             let read_log = format!("cat /tmp/{}/resonance-*.jsonl", app.home);
-            assert_private(app.home, &homes.exec(&["sh", "-c", &read_log])?, &codes)?;
+            assert_private(
+                app.home,
+                &homes.exec_private(&["sh", "-c", &read_log])?,
+                &codes,
+            )?;
         }
         Ok(())
     });
@@ -177,7 +181,7 @@ impl<'a> App<'a> {
     }
 
     fn screen(&self) -> Result<String, String> {
-        self.homes.exec(&[
+        self.homes.exec_private(&[
             "env",
             "LANG=C.UTF-8",
             "tmux",
@@ -225,7 +229,7 @@ impl<'a> App<'a> {
         })?;
         self.wait_for("Copied")?;
         let clipboard = format!("/tmp/{}/clipboard", self.home);
-        if self.homes.exec(&["cat", &clipboard])? != code {
+        if self.homes.exec_private(&["cat", &clipboard])? != code {
             return Err(format!("{} copied something else", self.home));
         }
         Ok(code)
@@ -239,20 +243,11 @@ impl<'a> App<'a> {
                 return Ok(found);
             }
             if Instant::now() >= deadline {
-                let screen: Vec<_> = screen
-                    .lines()
-                    .map(|line| {
-                        match line
-                            .split('│')
-                            .map(str::trim)
-                            .find(|cell| is_code_row(cell))
-                        {
-                            Some(code) => line.replace(code, "<redacted code>"),
-                            None => line.to_owned(),
-                        }
-                    })
-                    .collect();
-                let screen = screen.join("\n");
+                let screen = if screen.contains("resonance://") {
+                    "<screen hidden because it shows a code>"
+                } else {
+                    &screen
+                };
                 return Err(format!("{} never showed {wanted}:\n{screen}", self.home));
             }
             sleep(Duration::from_millis(100));
@@ -425,6 +420,11 @@ impl Homes {
             DOCKER_TIMEOUT,
         )
         .map(|output| output.stdout)
+    }
+
+    fn exec_private(&self, command: &[&str]) -> Result<String, String> {
+        self.exec(command)
+            .map_err(|_| "a command that may show codes failed".to_owned())
     }
 
     fn file(&self, home: &str, name: &str) -> PathBuf {

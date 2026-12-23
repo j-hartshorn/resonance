@@ -263,7 +263,7 @@ async fn run<W: io::Write>(
         ticker.tick().await;
         let now = Instant::now();
         if let Some(replies) = replies.as_mut().filter(|_| !lifecycle.draining()) {
-            replies.poll(now, |code| handle.accept_reply(code));
+            replies.poll(now, |code| handle.accept_reply(code).map(|_| ()));
         }
         let diagnostics = handle.drain_diagnostics();
         if let Some(writer) = events.as_mut()
