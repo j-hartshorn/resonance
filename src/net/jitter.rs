@@ -73,13 +73,14 @@ pub(super) struct JitterBuffer {
     packets: BTreeMap<u64, Packet>,
     state: State,
     next: u64,
-    /// Frames invented while nothing had arrived, not yet matched to a gap or counted as delay.
+    /// Frames invented while nothing had arrived, not yet matched to a gap.
     waited: u64,
     /// Frames to invent without moving on, so that later packets have longer to arrive.
     hold: u64,
     /// Audio invented since a packet was last played.
     invented: u64,
     excess: u64,
+    /// Audio to gather before playing after silence, learned from late packets.
     delay: u64,
     earliest_shortening: Instant,
     review_ends: Instant,
@@ -110,7 +111,7 @@ impl JitterBuffer {
                 let ahead = (sequence as i64 - self.next as i64 + self.hold as i64) * FRAME as i64;
                 let margin = ahead + output.queued as i64 - output.urgent() as i64;
                 if late {
-                    self.wait_longer(now, margin.min(0).unsigned_abs());
+                    self.wait_longer(now, margin.min(0).unsigned_abs(), output);
                 } else {
                     self.review(now, margin);
                 }
@@ -196,7 +197,6 @@ impl JitterBuffer {
         };
         let covered = (first - self.next).min(self.waited);
         self.next += covered;
-        self.set_delay(self.delay + (self.waited - covered) * FRAME);
         self.waited = 0;
         if (first - self.next) * FRAME > LONGEST_CONCEALMENT {
             self.next = first;
@@ -234,12 +234,13 @@ impl JitterBuffer {
         }
     }
 
-    fn wait_longer(&mut self, now: Instant, late_by: u64) {
+    fn wait_longer(&mut self, now: Instant, late_by: u64, output: Output) {
         self.stop_shortening(now);
         let hold = late_by.div_ceil(FRAME).max(1);
-        if self.delay + hold * FRAME <= LONGEST_DELAY {
+        let delay = self.received() + output.queued + (self.hold + hold) * FRAME;
+        if delay <= LONGEST_DELAY {
             self.hold += hold;
-            self.set_delay(self.delay + hold * FRAME);
+            self.set_delay(delay);
         }
     }
 
@@ -305,6 +306,7 @@ mod tests {
         played: Vec<u64>,
         concealed: usize,
         dry: usize,
+        learned_delay: u64,
         delays: Vec<(u64, u64)>,
     }
 
@@ -385,6 +387,7 @@ mod tests {
                 }
             }
         }
+        heard.learned_delay = buffer.delay;
         heard
     }
 
@@ -520,6 +523,20 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_clock_does_not_use_up_the_room_to_adapt() {
+        let packets = 20 * 60 * 100;
+        for late in [0, 25] {
+            let heard = call(packets, |index| {
+                let reordered = if index % 7 == 3 { late } else { 0 };
+                Some(20 + index * 360 / packets + reordered)
+            });
+
+            assert!(heard.learned_delay <= wire_samples(80));
+            assert!(heard.missing(packets) <= 100, "{}", heard.missing(packets));
+        }
+    }
+
+    #[test]
     fn large_device_callbacks_are_always_filled() {
         for callback in [512, 1_024, 1_115, 2_048, 2_230] {
             let heard = call_with_callback(1_000, callback, |index| {
@@ -571,7 +588,7 @@ mod tests {
     fn invented_audio_always_fades_out_after_a_tenth_of_a_second() {
         let start = Instant::now();
         let mut buffer = playing(start);
-        buffer.wait_longer(start, wire_samples(150));
+        buffer.wait_longer(start, wire_samples(150), Output::default());
         buffer.insert(start, 1, Arc::from([1]), Output::default());
 
         let steps: Vec<_> = (0..16)
