@@ -16,6 +16,8 @@ mod reply;
 mod runtime;
 #[allow(dead_code)]
 mod session;
+#[allow(dead_code)]
+mod stun;
 
 #[allow(unused_imports)]
 pub(crate) use bootstrap::{Error as BootstrapError, RejectReason};

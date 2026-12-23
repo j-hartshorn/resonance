@@ -1453,7 +1453,7 @@ impl PreparedMinter {
 
 pub(crate) fn discover_ipv4_addresses() -> Result<Vec<Ipv4Addr>, DirectError> {
     let interfaces = if_addrs::get_if_addrs().map_err(|_| DirectError::Configuration)?;
-    let mut addresses = interfaces
+    let addresses = interfaces
         .into_iter()
         .filter(|interface| interface.is_loopback() || interface.is_oper_up())
         .filter_map(|interface| match interface.addr {
@@ -1461,14 +1461,38 @@ pub(crate) fn discover_ipv4_addresses() -> Result<Vec<Ipv4Addr>, DirectError> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
-    addresses.truncate(MAX_ADDRESSES);
+    let addresses = rank_addresses(addresses, default_route_address());
     if addresses.is_empty() {
         Err(DirectError::Configuration)
     } else {
         Ok(addresses)
     }
+}
+
+fn default_route_address() -> Option<Ipv4Addr> {
+    let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // Connecting a UDP socket picks a route but sends nothing; the target is a documentation address.
+    socket.connect((Ipv4Addr::new(203, 0, 113, 1), 9)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(address) => Some(*address.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+fn rank_addresses(mut addresses: Vec<Ipv4Addr>, default_route: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    if addresses.iter().any(|address| !address.is_loopback()) {
+        addresses.retain(|address| !address.is_loopback());
+    }
+    addresses.sort_unstable_by_key(|address| {
+        (
+            Some(*address) != default_route,
+            !address.is_private(),
+            *address,
+        )
+    });
+    addresses.dedup();
+    addresses.truncate(MAX_HOSTS);
+    addresses
 }
 
 pub(crate) fn start_idle(input: SessionInput) -> Result<DirectHandle, DirectError> {
@@ -2035,7 +2059,7 @@ impl<'a> Core<'a> {
         identity: Identity,
         engine_start: EngineStart,
     ) -> Result<Vec<SocketAddr>, WorkerError> {
-        if self.role.is_some() || sockets.is_empty() || sockets.len() > MAX_ADDRESSES {
+        if self.role.is_some() || sockets.is_empty() || sockets.len() > MAX_HOSTS {
             return Err(error(WorkerErrorCategory::Configuration));
         }
         let sockets = sockets
@@ -3460,10 +3484,13 @@ async fn receive_from_any(
 }
 
 fn normalise_addresses(addresses: &[Ipv4Addr]) -> Result<Vec<Ipv4Addr>, WorkerError> {
-    let mut addresses = addresses.to_vec();
-    addresses.sort_unstable();
-    addresses.dedup();
-    if !(1..=MAX_ADDRESSES).contains(&addresses.len())
+    let mut seen = std::collections::HashSet::new();
+    let addresses: Vec<_> = addresses
+        .iter()
+        .copied()
+        .filter(|address| seen.insert(*address))
+        .collect();
+    if !(1..=MAX_HOSTS).contains(&addresses.len())
         || addresses.iter().any(|address| !usable_ipv4(*address))
     {
         return Err(error(WorkerErrorCategory::Configuration));
@@ -4363,6 +4390,48 @@ mod tests {
     }
 
     #[test]
+    fn addresses_rank_default_route_then_private_then_the_rest_and_cap_at_eight() {
+        let ip = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        let found = [
+            "127.0.0.1",
+            "100.121.91.31",
+            "192.168.139.3",
+            "10.0.0.7",
+            "192.168.0.128",
+            "10.0.0.7",
+            "8.8.4.4",
+        ]
+        .map(ip)
+        .to_vec();
+
+        assert_eq!(
+            rank_addresses(found.clone(), Some(ip("192.168.0.128"))),
+            [
+                "192.168.0.128",
+                "10.0.0.7",
+                "192.168.139.3",
+                "8.8.4.4",
+                "100.121.91.31",
+            ]
+            .map(ip)
+        );
+        assert_eq!(rank_addresses(found, None)[0], ip("10.0.0.7"));
+        assert_eq!(
+            rank_addresses(vec![Ipv4Addr::LOCALHOST], None),
+            [Ipv4Addr::LOCALHOST]
+        );
+        let many = (1..=12).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect();
+        assert_eq!(rank_addresses(many, None).len(), MAX_HOSTS);
+    }
+
+    #[test]
+    fn binding_keeps_the_ranked_order() {
+        let ranked = [Ipv4Addr::new(10, 0, 0, 9), Ipv4Addr::new(10, 0, 0, 2)];
+
+        assert_eq!(normalise_addresses(&ranked), Ok(ranked.to_vec()));
+    }
+
+    #[test]
     fn discovery_address_filter_excludes_non_host_ipv4_classes() {
         let interface = |ip, netmask, prefixlen, broadcast| Ifv4Addr {
             ip,
@@ -4582,7 +4651,7 @@ mod tests {
     #[test]
     fn local_candidate_bound_is_applied_after_sorting_and_deduplication() {
         let (mut oversized, _) = direct_worker_input();
-        oversized.local_addresses = (1..=17).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect();
+        oversized.local_addresses = (1..=9).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect();
         assert!(matches!(
             prepare_mint_loopback(oversized),
             Err(DirectError::Configuration)
