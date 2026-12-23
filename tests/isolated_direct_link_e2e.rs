@@ -714,7 +714,8 @@ impl<'a> Scenario<'a> {
 
     fn verify_continuous_sound(&self) -> Result<(), String> {
         let sink = self.minter_dir.join("sink.wav");
-        let dropouts = dropout_share(&sink).map_err(|_| "could not read minter sink".to_owned())?;
+        let dropouts = dropout_share(&sink, self.source_secs)
+            .map_err(|_| "the minter did not hear the whole call".to_owned())?;
         if dropouts > MOST_DROPOUTS {
             return Err(format!("{:.1}% of the sound dropped out", dropouts * 100.0));
         }
@@ -930,23 +931,30 @@ fn has_audible_tail(path: &Path, secs: usize) -> Result<bool, InvalidSink> {
 }
 
 #[test]
-fn dropout_share_counts_quiet_moments_after_the_sound_settles() {
+fn dropout_share_counts_quiet_moments_and_missing_sound() {
     let dir = TempDir::new(&unique_prefix()).unwrap();
     let sink = dir.file("sink.wav");
-    let mut samples = vec![0.0; RATE as usize];
-    samples.extend(std::iter::repeat_n(0.5, RATE as usize * 8));
-    write_stereo_sink(&sink, &samples);
-    assert_eq!(dropout_share(&sink).unwrap(), 0.0);
+    let second = RATE as usize * 2;
+    let mut samples = vec![0.0; second / 2];
+    samples.extend(std::iter::repeat_n(0.5, second * 8));
+    let share = |samples: &[f32]| {
+        write_stereo_sink(&sink, samples);
+        dropout_share(&sink, 8)
+    };
+    assert_eq!(share(&samples).unwrap(), 0.0);
+    assert!(share(&samples[..second * 5]).is_err(), "it ended early");
 
-    let hole = RATE as usize * 6;
-    samples[hole..hole + RATE as usize / 5].fill(0.0);
-    write_stereo_sink(&sink, &samples);
-    assert!(dropout_share(&sink).unwrap() > 0.02);
+    samples[second * 4..second * 4 + second / 5].fill(0.0);
+    let hole = share(&samples).unwrap();
+    assert!((0.03..0.05).contains(&hole), "share was {hole}");
+
+    samples[second * 3..].fill(0.0);
+    assert!(share(&samples).is_err(), "it was mostly silent");
 }
 
-/// The share of 10 ms windows far quieter than usual, ignoring the first two and last one seconds
-/// of sound.
-fn dropout_share(path: &Path) -> Result<f32, InvalidSink> {
+/// The share of 10 ms windows far quieter than usual, from two seconds after sound begins until
+/// one second before `secs` of sound should end.
+fn dropout_share(path: &Path, secs: usize) -> Result<f32, InvalidSink> {
     let samples = hound::WavReader::open(path)
         .map_err(|_| InvalidSink)?
         .into_samples::<f32>()
@@ -955,9 +963,8 @@ fn dropout_share(path: &Path) -> Result<f32, InvalidSink> {
     let second = RATE as usize * 2;
     let audible = |sample: &f32| sample.abs() > AUDIBLE_FLOOR;
     let first = samples.iter().position(audible).ok_or(InvalidSink)? / 2 * 2;
-    let last = samples.iter().rposition(audible).ok_or(InvalidSink)?;
     let settled = samples
-        .get(first + 2 * second..last.saturating_sub(second))
+        .get(first + 2 * second..first + (secs - 1) * second)
         .ok_or(InvalidSink)?;
     let levels: Vec<f32> = settled
         .chunks_exact(second / 100)
@@ -965,7 +972,10 @@ fn dropout_share(path: &Path) -> Result<f32, InvalidSink> {
         .collect();
     let mut sorted = levels.clone();
     sorted.sort_by(f32::total_cmp);
-    let usual = *sorted.get(levels.len() / 2).ok_or(InvalidSink)?;
+    let usual = sorted[levels.len() / 2];
+    if usual <= AUDIBLE_FLOOR {
+        return Err(InvalidSink);
+    }
     let quiet = levels.iter().filter(|&&level| level < usual / 16.0).count();
     Ok(quiet as f32 / levels.len() as f32)
 }

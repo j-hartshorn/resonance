@@ -185,16 +185,23 @@ pub(crate) struct Playback {
     pub(crate) handle: PlaybackHandle,
 }
 
-/// Shared playout reset generation; the network thread bumps it, the output callback re-arms on a change.
-pub(crate) struct ResetControl {
+/// Shared with the output callback, which re-arms when the network thread bumps `generation` and
+/// reports how many frames it takes at a time.
+pub(crate) struct PlayoutControl {
     generation: Arc<AtomicU64>,
+    callback_frames: Arc<AtomicU64>,
 }
 
-impl ResetControl {
-    fn new() -> ResetControl {
-        ResetControl {
+impl PlayoutControl {
+    fn new() -> PlayoutControl {
+        PlayoutControl {
             generation: Arc::new(AtomicU64::new(0)),
+            callback_frames: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn callback_frames(&self) -> u64 {
+        self.callback_frames.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bump(&self) {
@@ -206,7 +213,7 @@ impl ResetControl {
 pub(crate) struct LivePlayback {
     pub(crate) playback: Playback,
     pub(crate) playout: PlayoutProducer,
-    pub(crate) reset: ResetControl,
+    pub(crate) reset: PlayoutControl,
     pub(crate) underruns: Arc<AtomicU64>,
 }
 
@@ -215,7 +222,7 @@ pub(crate) struct LiveCore {
     pub(crate) handle: PlaybackHandle,
     pub(crate) renderer: Renderer,
     pub(crate) playout: PlayoutProducer,
-    pub(crate) reset: ResetControl,
+    pub(crate) reset: PlayoutControl,
     pub(crate) underruns: Arc<AtomicU64>,
 }
 
@@ -348,7 +355,7 @@ fn prepare_live(
     let (reference_meta_producer, reference_meta) =
         HeapRb::<BatchMeta>::new(META_RING_CAPACITY).split();
     let (playout_producer, playout) = HeapRb::<[f32; 5]>::new(playout_capacity).split();
-    let reset = ResetControl::new();
+    let reset = PlayoutControl::new();
     let underruns = Arc::new(AtomicU64::new(0));
     let renderer = Renderer {
         kind: Kind::Live(LiveSource {
@@ -356,6 +363,7 @@ fn prepare_live(
             prebuffer: samples_at_rate(PREBUFFER_MS, output_rate),
             buffering: true,
             reset: reset.generation.clone(),
+            callback_frames: reset.callback_frames.clone(),
             last_reset: 0,
             underruns: underruns.clone(),
             current: RenderMode::Spatial,
@@ -643,6 +651,7 @@ struct LiveSource {
     prebuffer: usize,
     buffering: bool,
     reset: Arc<AtomicU64>,
+    callback_frames: Arc<AtomicU64>,
     last_reset: u64,
     underruns: Arc<AtomicU64>,
     current: RenderMode,
@@ -850,6 +859,8 @@ impl Renderer {
         let Kind::Live(live) = &mut self.kind else {
             unreachable!("render_live is only reached for live sources")
         };
+        live.callback_frames
+            .store((output.len() / device_channels) as u64, Ordering::Relaxed);
         let generation = live.reset.load(Ordering::Relaxed);
         if generation != live.last_reset {
             live.last_reset = generation;
@@ -2561,7 +2572,7 @@ mod tests {
 
     #[test]
     fn live_prebuffer_gates_at_the_rate_derived_count() {
-        for (rate, expected) in [(44_100u32, 1323usize), (48_000, 1440)] {
+        for (rate, expected) in [(44_100u32, 882usize), (48_000, 960)] {
             let prebuffer = samples_at_rate(PREBUFFER_MS, rate);
             assert_eq!(prebuffer, expected, "prebuffer count at {rate}");
 

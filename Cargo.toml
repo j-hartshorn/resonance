@@ -33,3 +33,10 @@ insta = "1.48.0"
 # Unoptimised libopus starves realtime E2E pacing; cmake maps opt-level 0 to a Debug C build.
 [profile.dev.package.opusic-sys]
 opt-level = 3
+
+# Unoptimised spatial rendering is slower than real time, which starves the network thread.
+[profile.dev.package.sofar]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3

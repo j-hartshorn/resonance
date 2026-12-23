@@ -6,8 +6,9 @@ use ringbuf::traits::{Observer, Producer};
 use crate::audio::brir::Brirs;
 use crate::audio::codec;
 use crate::audio::convolve::Convolver;
-use crate::audio::playback::{PlayoutProducer, ResetControl, crossfade_frames};
+use crate::audio::playback::{PlayoutControl, PlayoutProducer, crossfade_frames};
 use crate::audio::resample::StreamResampler;
+use crate::net::jitter::Output;
 use crate::seat::Direction;
 use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
 
@@ -22,7 +23,7 @@ pub(crate) struct InboundInput {
     pub(crate) output_rate: u32,
     pub(crate) brirs: Brirs,
     pub(crate) playout: PlayoutProducer,
-    pub(crate) reset: ResetControl,
+    pub(crate) reset: PlayoutControl,
     pub(crate) overflows: Arc<AtomicU64>,
 }
 
@@ -30,7 +31,7 @@ pub(crate) struct InboundRenderer {
     output_rate: u32,
     brirs: Brirs,
     playout: PlayoutProducer,
-    reset: ResetControl,
+    reset: PlayoutControl,
     overflows: Arc<AtomicU64>,
     decoder: codec::Decoder,
     resampler: StreamResampler,
@@ -72,29 +73,31 @@ impl InboundRenderer {
         }
     }
 
-    /// Rendered audio not yet taken by the output device, in 48 kHz samples.
-    pub(crate) fn queued(&self) -> u64 {
-        self.playout.occupied_len() as u64 * 48_000 / u64::from(self.output_rate)
+    pub(crate) fn output(&self) -> Output {
+        let wire_samples = |frames: u64| frames * 48_000 / u64::from(self.output_rate);
+        Output {
+            queued: wire_samples(self.playout.occupied_len() as u64),
+            callback: wire_samples(self.reset.callback_frames()),
+        }
     }
 
     pub(crate) fn play(
         &mut self,
         packet: &[u8],
         direction: Option<Direction>,
-    ) -> Result<usize, codec::CodecError> {
+    ) -> Result<(), codec::CodecError> {
         let samples = self.decoder.decode(packet)?.to_vec();
         self.render(&samples, direction);
-        Ok(samples.len())
+        Ok(())
     }
 
-    /// Plays two packets with up to `excess` samples removed, returning their full length and
-    /// how much was removed.
+    /// Plays two packets with up to `excess` samples removed, returning how many were.
     pub(crate) fn play_shortened(
         &mut self,
         packets: [&[u8]; 2],
         excess: usize,
         direction: Option<Direction>,
-    ) -> Result<(usize, usize), codec::CodecError> {
+    ) -> Result<usize, codec::CodecError> {
         let mut samples = Vec::new();
         for packet in packets {
             samples.extend_from_slice(self.decoder.decode(packet)?);
@@ -102,7 +105,7 @@ impl InboundRenderer {
         let full = samples.len();
         shorten(&mut samples, excess);
         self.render(&samples, direction);
-        Ok((full, full - samples.len()))
+        Ok(full - samples.len())
     }
 
     pub(crate) fn conceal(

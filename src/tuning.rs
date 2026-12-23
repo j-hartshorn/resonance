@@ -48,7 +48,7 @@ pub const DRY_LANE_SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Partitioned-convolution block size for the ingress BRIR convolver; the ingress accumulator emits blocks in multiples of this.
 pub const CONVOLVE_PARTITION_LEN: usize = 64;
 /// Playout prebuffer target; audio stays silent until this many frames are queued and refills after an underrun.
-pub const PREBUFFER_MS: u64 = 30;
+pub const PREBUFFER_MS: u64 = 20;
 /// Playout ring capacity, comfortably above the prebuffer; delivery jitter waits in the jitter buffer instead.
 pub const PLAYOUT_RING_MS: u64 = 250;
 /// Audio frame duration; the send path packetises this many milliseconds of capture per datagram.

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 use crate::audio::brir::Brirs;
 use crate::audio::capture::{Capture, CaptureError};
 use crate::audio::playback::{
-    LivePlayback, Playback, PlaybackError, PlayoutProducer, ResetControl,
+    LivePlayback, Playback, PlaybackError, PlayoutControl, PlayoutProducer,
 };
 use crate::net::direct::{
     DEFAULT_STUN_SERVERS, DirectError, DirectSession, LocalAddresses, SessionInput,
@@ -39,7 +39,7 @@ impl CallError {
     }
 }
 
-type LiveMedia = (PlayoutProducer, ResetControl, Arc<AtomicU64>);
+type LiveMedia = (PlayoutProducer, PlayoutControl, Arc<AtomicU64>);
 
 struct LiveStart<P, M> {
     playback: P,

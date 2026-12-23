@@ -4,16 +4,12 @@ use std::time::{Duration, Instant};
 
 use crate::tuning::{AUDIO_FRAME_MS, PREBUFFER_MS, samples_at_rate};
 
-const WIRE_RATE: u32 = 48_000;
 const FRAME: u64 = wire_samples(AUDIO_FRAME_MS);
-/// Rendered audio kept queued for the output device.
-const RENDERED: u64 = wire_samples(PREBUFFER_MS);
-/// Rendered audio left when a missing packet can no longer be waited for.
-const URGENT: u64 = wire_samples(20);
-/// Longest stretch of invented audio before falling silent.
-const LONGEST_CONCEALMENT: u64 = wire_samples(100);
+/// Shortest wait before the first packet plays.
+const LEAST_DELAY: u64 = wire_samples(30);
 /// Delay beyond this is abandoned at once instead of being worn down.
 const LONGEST_DELAY: u64 = wire_samples(200);
+const LONGEST_CONCEALMENT: u64 = wire_samples(100);
 const REVIEW_INTERVAL: Duration = Duration::from_secs(5);
 /// Every packet must arrive this early for a whole review before delay is reduced.
 const SPARE: i64 = wire_samples(15) as i64;
@@ -22,16 +18,39 @@ const SHORTEN_INTERVAL: Duration = Duration::from_millis(100);
 const LEAST_SHORTENING: u64 = wire_samples(5);
 
 const fn wire_samples(ms: u64) -> u64 {
-    samples_at_rate(ms, WIRE_RATE) as u64
+    samples_at_rate(ms, 48_000) as u64
 }
 
 type Packet = Arc<[u8]>;
+
+/// The output device's rendered audio and how much it takes at a time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Output {
+    pub(super) queued: u64,
+    pub(super) callback: u64,
+}
+
+impl Output {
+    /// Below this, a missing packet can no longer be waited for.
+    fn urgent(self) -> u64 {
+        (self.callback.min(LONGEST_DELAY) + FRAME).max(wire_samples(PREBUFFER_MS))
+    }
+
+    fn full(self) -> u64 {
+        self.urgent() + FRAME
+    }
+
+    /// One more than strictly needed, because rendering holds back a partial block.
+    pub(super) fn missing_frames(self) -> u64 {
+        self.full().saturating_sub(self.queued).div_ceil(FRAME) + 1
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Wait,
     Play(Packet),
-    /// Play both packets with up to `excess` samples removed.
+    /// Play both packets with up to this many samples removed.
     Shorten(Packet, Packet, u64),
     Conceal,
     FadeOut,
@@ -48,15 +67,18 @@ enum State {
 
 /// Orders received packets and decides what is played each time the output needs audio.
 ///
-/// Times and lengths are in 48 kHz samples.
+/// Packets are placed by sequence number, because str0m rewrites the timestamp of a late packet
+/// that follows a pause. Lengths are in 48 kHz samples.
 pub(super) struct JitterBuffer {
     packets: BTreeMap<u64, Packet>,
     state: State,
     next: u64,
-    /// Audio invented while nothing had arrived, not yet matched to a gap or counted as delay.
+    /// Frames invented while nothing had arrived, not yet matched to a gap or counted as delay.
     waited: u64,
-    /// Audio to invent without moving on, so that later packets have longer to arrive.
+    /// Frames to invent without moving on, so that later packets have longer to arrive.
     hold: u64,
+    /// Audio invented since a packet was last played.
+    invented: u64,
     excess: u64,
     delay: u64,
     earliest_shortening: Instant,
@@ -72,36 +94,38 @@ impl JitterBuffer {
             next: 0,
             waited: 0,
             hold: 0,
+            invented: 0,
             excess: 0,
-            delay: RENDERED,
+            delay: LEAST_DELAY,
             earliest_shortening: now,
             review_ends: now + REVIEW_INTERVAL,
             least_margin: None,
         }
     }
 
-    pub(super) fn insert(&mut self, now: Instant, time: u64, packet: Packet, rendered: u64) {
+    pub(super) fn insert(&mut self, now: Instant, sequence: u64, packet: Packet, output: Output) {
+        let late = sequence < self.next;
         match self.state {
-            State::Unused => self.state = State::Filling { since: now },
-            State::Idle if time >= self.next => self.state = State::Filling { since: now },
-            State::Filling { .. } if time >= self.next => {}
             State::Playing => {
-                let margin =
-                    time as i64 - self.next as i64 + (rendered + self.hold) as i64 - URGENT as i64;
-                if time < self.next {
-                    self.wait_longer(margin.min(0).unsigned_abs());
-                    return;
+                let ahead = (sequence as i64 - self.next as i64 + self.hold as i64) * FRAME as i64;
+                let margin = ahead + output.queued as i64 - output.urgent() as i64;
+                if late {
+                    self.wait_longer(now, margin.min(0).unsigned_abs());
+                } else {
+                    self.review(now, margin);
                 }
-                self.review(now, margin);
             }
-            State::Idle | State::Filling { .. } => return,
+            State::Unused | State::Idle if !late => self.state = State::Filling { since: now },
+            _ => {}
         }
-        self.packets.insert(time, packet);
-        self.abandon_stale_audio(rendered);
+        if !late {
+            self.packets.insert(sequence, packet);
+            self.abandon_stale_audio(output);
+        }
     }
 
-    pub(super) fn step(&mut self, now: Instant, rendered: u64) -> Step {
-        if rendered >= RENDERED {
+    pub(super) fn step(&mut self, now: Instant, output: Output) -> Step {
+        if output.queued >= output.full() {
             return Step::Wait;
         }
         match self.state {
@@ -109,21 +133,17 @@ impl JitterBuffer {
             State::Idle => Step::Silence,
             State::Filling { since } => {
                 let waited = now.duration_since(since).as_micros() as u64 * 48 / 1_000;
-                if waited + rendered + FRAME >= self.delay {
+                if waited + output.queued + FRAME >= self.delay {
                     self.start(now);
-                    self.play(now, rendered)
-                } else if rendered > 0 {
+                    self.play(now, output)
+                } else if output.queued > 0 {
                     Step::Silence
                 } else {
                     Step::Wait
                 }
             }
-            State::Playing => self.play(now, rendered),
+            State::Playing => self.play(now, output),
         }
-    }
-
-    pub(super) fn played(&mut self, samples: u64) {
-        self.next += samples;
     }
 
     pub(super) fn shortened(&mut self, now: Instant, samples: u64) {
@@ -133,102 +153,109 @@ impl JitterBuffer {
         self.restart_review(now);
     }
 
-    pub(super) fn waiting(&self, rendered: u64) -> Duration {
-        let received = match (
+    /// Roughly how long audio received now would take to reach the output device.
+    pub(super) fn backlog(&self, output: Output) -> Duration {
+        Duration::from_micros((self.received() + output.queued) * 1_000 / 48)
+    }
+
+    fn received(&self) -> u64 {
+        match (
             self.packets.first_key_value(),
             self.packets.last_key_value(),
         ) {
-            (Some((first, _)), Some((last, _))) => last + FRAME - first,
+            (Some((first, _)), Some((last, _))) => (last - first + 1) * FRAME,
             _ => 0,
-        };
-        Duration::from_micros((received + rendered) * 1_000 / 48)
+        }
     }
 
     fn start(&mut self, now: Instant) {
         self.state = State::Playing;
         self.waited = 0;
         self.hold = 0;
-        self.excess = 0;
-        self.restart_review(now);
+        self.stop_shortening(now);
         if let Some((&first, _)) = self.packets.first_key_value() {
             self.next = first;
         }
     }
 
-    fn play(&mut self, now: Instant, rendered: u64) -> Step {
+    fn play(&mut self, now: Instant, output: Output) -> Step {
         if self.hold > 0 {
-            self.hold = self.hold.saturating_sub(FRAME);
-            return Step::Conceal;
+            self.hold -= 1;
+            return self.invent();
         }
         let Some((&first, _)) = self.packets.first_key_value() else {
-            return self.await_packet(rendered);
+            if output.queued >= output.urgent() {
+                return Step::Wait;
+            }
+            self.waited += 1;
+            let step = self.invent();
+            if step == Step::FadeOut {
+                self.state = State::Idle;
+            }
+            return step;
         };
-        let gap = first - self.next;
-        let covered = gap.min(self.waited);
+        let covered = (first - self.next).min(self.waited);
         self.next += covered;
-        self.set_delay(self.delay + self.waited - covered);
+        self.set_delay(self.delay + (self.waited - covered) * FRAME);
         self.waited = 0;
-        if self.next == first {
-            return self.play_first(now);
-        }
-        if gap > LONGEST_CONCEALMENT {
+        if (first - self.next) * FRAME > LONGEST_CONCEALMENT {
             self.next = first;
-            return self.play_first(now);
         }
-        if rendered >= URGENT {
+        if self.next == first {
+            return self.play_next(now);
+        }
+        if output.queued >= output.urgent() {
             return Step::Wait;
         }
-        self.next = first.min(self.next + FRAME);
-        Step::Conceal
+        self.next += 1;
+        self.invent()
     }
 
-    fn play_first(&mut self, now: Instant) -> Step {
-        let (time, packet) = self.packets.pop_first().expect("a packet is due");
+    fn play_next(&mut self, now: Instant) -> Step {
+        let packet = self.packets.remove(&self.next).expect("a packet is due");
+        self.next += 1;
+        self.invented = 0;
         if self.excess >= LEAST_SHORTENING
             && now >= self.earliest_shortening
-            && let Some(second) = self.packets.remove(&(time + FRAME))
+            && let Some(second) = self.packets.remove(&self.next)
         {
+            self.next += 1;
             return Step::Shorten(packet, second, self.excess);
         }
         Step::Play(packet)
     }
 
-    fn await_packet(&mut self, rendered: u64) -> Step {
-        if rendered >= URGENT {
-            return Step::Wait;
-        }
-        self.waited += FRAME;
-        if self.waited < LONGEST_CONCEALMENT {
-            Step::Conceal
-        } else {
-            self.state = State::Idle;
-            Step::FadeOut
+    fn invent(&mut self) -> Step {
+        self.invented += FRAME;
+        match self.invented.cmp(&LONGEST_CONCEALMENT) {
+            std::cmp::Ordering::Less => Step::Conceal,
+            std::cmp::Ordering::Equal => Step::FadeOut,
+            std::cmp::Ordering::Greater => Step::Silence,
         }
     }
 
-    fn wait_longer(&mut self, late_by: u64) {
-        let hold = late_by.max(1).next_multiple_of(FRAME);
-        if self.delay + hold <= LONGEST_DELAY {
+    fn wait_longer(&mut self, now: Instant, late_by: u64) {
+        self.stop_shortening(now);
+        let hold = late_by.div_ceil(FRAME).max(1);
+        if self.delay + hold * FRAME <= LONGEST_DELAY {
             self.hold += hold;
-            self.excess = 0;
-            self.set_delay(self.delay + hold);
+            self.set_delay(self.delay + hold * FRAME);
         }
     }
 
-    fn abandon_stale_audio(&mut self, rendered: u64) {
+    fn abandon_stale_audio(&mut self, output: Output) {
+        if self.received() + output.queued <= LONGEST_DELAY + output.full() {
+            return;
+        }
         let Some((&last, _)) = self.packets.last_key_value() else {
             return;
         };
-        let first = *self.packets.first_key_value().expect("not empty").0;
-        let start = match self.state {
-            State::Playing => self.next,
-            _ => first,
-        };
-        if last + FRAME - start + rendered <= LONGEST_DELAY + RENDERED {
-            return;
-        }
-        let kept = self.delay.saturating_sub(rendered).max(FRAME);
-        self.next = (last + FRAME).saturating_sub(kept).max(start);
+        let kept = self
+            .delay
+            .saturating_sub(output.queued)
+            .div_ceil(FRAME)
+            .max(1);
+        self.next = last + 1 - kept;
         self.packets = self.packets.split_off(&self.next);
         self.waited = 0;
         self.hold = 0;
@@ -237,6 +264,9 @@ impl JitterBuffer {
 
     fn review(&mut self, now: Instant, margin: i64) {
         if self.excess >= LEAST_SHORTENING {
+            if margin < SPARE_KEPT {
+                self.stop_shortening(now);
+            }
             return;
         }
         let least = self.least_margin.map_or(margin, |least| least.min(margin));
@@ -249,13 +279,18 @@ impl JitterBuffer {
         }
     }
 
+    fn stop_shortening(&mut self, now: Instant) {
+        self.excess = 0;
+        self.restart_review(now);
+    }
+
     fn restart_review(&mut self, now: Instant) {
         self.review_ends = now + REVIEW_INTERVAL;
         self.least_margin = None;
     }
 
     fn set_delay(&mut self, delay: u64) {
-        self.delay = delay.clamp(RENDERED, LONGEST_DELAY);
+        self.delay = delay.clamp(LEAST_DELAY, LONGEST_DELAY);
     }
 }
 
@@ -287,9 +322,17 @@ mod tests {
         }
     }
 
-    /// Sends a packet every 10 ms and plays 10 ms at a time. `arrival` maps a packet to its
-    /// delay in milliseconds, or to nothing when it is lost.
+    /// Sends a packet every 10 ms. `arrival` maps a packet to its delay in milliseconds, or to
+    /// nothing when it is lost.
     fn call(packets: u64, arrival: impl Fn(u64) -> Option<u64>) -> Heard {
+        call_with_callback(packets, FRAME, arrival)
+    }
+
+    fn call_with_callback(
+        packets: u64,
+        callback: u64,
+        arrival: impl Fn(u64) -> Option<u64>,
+    ) -> Heard {
         let start = Instant::now();
         let mut arrivals: Vec<(u64, u64)> = (0..packets)
             .filter_map(|index| Some((index * 10 + arrival(index)?, index)))
@@ -298,29 +341,30 @@ mod tests {
         let mut arrivals = arrivals.into_iter().peekable();
         let mut buffer = JitterBuffer::new(start);
         let mut heard = Heard::default();
-        let mut rendered = 0;
-        let mut listening = false;
+        let mut output = Output {
+            queued: 0,
+            callback,
+        };
+        let mut started = false;
+        let mut elapsed = 0;
         for ms in 0..packets * 10 + 1_000 {
             let now = start + Duration::from_millis(ms);
             while let Some((_, index)) = arrivals.next_if(|(at, _)| *at <= ms) {
-                let packet = Arc::from(index.to_be_bytes());
-                buffer.insert(now, index * FRAME, packet, rendered);
+                buffer.insert(now, index, Arc::from(index.to_be_bytes()), output);
             }
             if ms % 5 == 0 {
                 loop {
-                    let added = match buffer.step(now, rendered) {
+                    output.queued += match buffer.step(now, output) {
                         Step::Wait => break,
                         Step::Play(packet) => {
-                            buffer.played(FRAME);
-                            heard.note(&packet, ms, rendered);
+                            heard.note(&packet, ms, output.queued);
                             FRAME
                         }
                         Step::Shorten(first, second, excess) => {
                             let removed = excess.min(8 * MS);
-                            buffer.played(2 * FRAME);
                             buffer.shortened(now, removed);
-                            heard.note(&first, ms, rendered);
-                            heard.note(&second, ms, rendered + FRAME - removed);
+                            heard.note(&first, ms, output.queued);
+                            heard.note(&second, ms, output.queued + FRAME - removed);
                             2 * FRAME - removed
                         }
                         Step::Conceal | Step::FadeOut => {
@@ -329,23 +373,26 @@ mod tests {
                         }
                         Step::Silence => FRAME,
                     };
-                    rendered += added;
                 }
             }
-            listening |= rendered >= RENDERED;
-            if listening && ms % 10 == 0 {
-                heard.dry += usize::from(rendered < FRAME);
-                rendered = rendered.saturating_sub(FRAME);
+            started |= output.queued >= wire_samples(PREBUFFER_MS);
+            elapsed += MS;
+            if elapsed >= callback {
+                elapsed -= callback;
+                if started {
+                    heard.dry += usize::from(output.queued < callback);
+                    output.queued = output.queued.saturating_sub(callback);
+                }
             }
         }
         heard
     }
 
     impl Heard {
-        fn note(&mut self, packet: &Packet, ms: u64, rendered: u64) {
+        fn note(&mut self, packet: &Packet, ms: u64, queued: u64) {
             let index = u64::from_be_bytes(packet[..].try_into().unwrap());
             self.played.push(index);
-            self.delays.push((ms, ms + rendered / MS - index * 10));
+            self.delays.push((ms, ms + queued / MS - index * 10));
         }
     }
 
@@ -459,27 +506,119 @@ mod tests {
     }
 
     #[test]
+    fn different_clock_speeds_never_build_up_delay_or_damage() {
+        let packets = 20 * 60 * 100;
+        let drift = |index: u64| index * 360 / packets;
+        let slower = call(packets, |index| Some(20 + drift(index)));
+        let faster = call(packets, |index| Some(380 - drift(index)));
+
+        for (heard, arrival) in [(slower, 380), (faster, 20)] {
+            assert!(heard.missing(packets) <= 2);
+            assert_eq!(heard.dry, 0);
+            assert!(heard.delay_at(packets * 10) <= arrival + 60);
+        }
+    }
+
+    #[test]
+    fn large_device_callbacks_are_always_filled() {
+        for callback in [512, 1_024, 1_115, 2_048, 2_230] {
+            let heard = call_with_callback(1_000, callback, |index| {
+                (index % 50 != 7).then(|| 20 + scattered(index, 10))
+            });
+
+            assert_eq!(heard.dry, 0, "{callback}-sample callbacks ran dry");
+            assert!(heard.missing(1_000) <= 25);
+        }
+    }
+
+    #[test]
+    fn losing_an_early_packet_does_not_delay_the_start() {
+        let heard = call(200, |index| (index != 2).then_some(20));
+
+        assert_eq!(heard.missing(200), 1);
+        assert!(heard.delay_at(100) <= 20 + 50);
+    }
+
+    #[test]
+    fn a_late_packet_restarts_the_review_that_would_reduce_delay() {
+        let start = Instant::now();
+        let mut buffer = playing(start);
+        let early = Output {
+            queued: wire_samples(100),
+            callback: 0,
+        };
+        let almost = start + REVIEW_INTERVAL - Duration::from_millis(1);
+        buffer.insert(almost, 1, Arc::from([1]), early);
+        buffer.insert(almost, 0, Arc::from([0]), Output::default());
+
+        buffer.insert(start + REVIEW_INTERVAL, 2, Arc::from([2]), early);
+
+        assert_eq!(buffer.excess, 0);
+    }
+
+    #[test]
+    fn shortening_stops_when_packets_stop_arriving_early() {
+        let start = Instant::now();
+        let mut buffer = playing(start);
+        buffer.excess = wire_samples(50);
+
+        buffer.insert(start, 1, Arc::from([1]), Output::default());
+
+        assert_eq!(buffer.excess, 0);
+    }
+
+    #[test]
+    fn invented_audio_always_fades_out_after_a_tenth_of_a_second() {
+        let start = Instant::now();
+        let mut buffer = playing(start);
+        buffer.wait_longer(start, wire_samples(150));
+        buffer.insert(start, 1, Arc::from([1]), Output::default());
+
+        let steps: Vec<_> = (0..16)
+            .map(|_| buffer.step(start, Output::default()))
+            .collect();
+
+        assert!(steps[..9].iter().all(|step| *step == Step::Conceal));
+        assert_eq!(steps[9], Step::FadeOut);
+        assert!(steps[10..15].iter().all(|step| *step == Step::Silence));
+        assert_eq!(steps[15], Step::Play(Arc::from([1])));
+    }
+
+    fn playing(start: Instant) -> JitterBuffer {
+        let mut buffer = JitterBuffer::new(start);
+        buffer.insert(start, 0, Arc::from([0]), Output::default());
+        let ready = Output {
+            queued: wire_samples(20),
+            callback: 0,
+        };
+        assert_eq!(buffer.step(start, ready), Step::Play(Arc::from([0])));
+        buffer
+    }
+
+    #[test]
     fn a_mute_is_silent_and_speech_resumes_promptly() {
         let start = Instant::now();
-        let mut buffer = JitterBuffer::new(start);
-        buffer.insert(start, 0, Arc::from([1]), 0);
-        let playing = start + Duration::from_millis(30);
-        assert_eq!(buffer.step(playing, 0), Step::Play(Arc::from([1])));
-        buffer.played(FRAME);
-
+        let mut buffer = playing(start);
         for _ in 0..9 {
-            assert_eq!(buffer.step(playing, 0), Step::Conceal);
+            assert_eq!(buffer.step(start, Output::default()), Step::Conceal);
         }
-        assert_eq!(buffer.step(playing, 0), Step::FadeOut);
-        assert_eq!(buffer.step(playing, 0), Step::Silence);
+        assert_eq!(buffer.step(start, Output::default()), Step::FadeOut);
+        assert_eq!(buffer.step(start, Output::default()), Step::Silence);
 
-        buffer.insert(playing, FRAME, Arc::from([2]), URGENT);
-        assert_eq!(buffer.step(playing, URGENT), Step::Play(Arc::from([2])));
+        let quiet = Output {
+            queued: wire_samples(20),
+            callback: 0,
+        };
+        buffer.insert(start, 1, Arc::from([1]), quiet);
+        assert_eq!(buffer.step(start, quiet), Step::Play(Arc::from([1])));
     }
 
     #[test]
     fn nothing_is_played_before_the_first_packet() {
         let now = Instant::now();
-        assert_eq!(JitterBuffer::new(now).step(now, 0), Step::Wait);
+        assert_eq!(
+            JitterBuffer::new(now).step(now, Output::default()),
+            Step::Wait
+        );
     }
 }

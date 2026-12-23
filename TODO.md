@@ -38,5 +38,6 @@ Deferred from the spatial peer voice slice (docs/2026-07-20_spatial-peer-voice/)
 Deferred from the Opus voice codec slice (docs/2026-07-20_opus-voice-codec/):
 
 - [ ] Network: Opus in-band FEC stays off - lost packets are concealed instead, which left 5-9% of 200 ms speech segments noticeably changed at 5% loss; the receiver now holds packets long enough to use LBRR if real calls need it
-- [ ] Network: 20 ms frames to halve WiFi packet rate - a sender-side-only change now (the receiver is duration-agnostic; AUDIO_FRAME_MS and the codec seam's fixed 480-sample frame length move together); flip only with real WiFi loss/latency measurements in hand
+- [ ] Network: 20 ms frames to halve WiFi packet rate - AUDIO_FRAME_MS and the codec seam's fixed 480-sample frame length move together, and both ends must change (the jitter buffer counts in frames); flip only with real WiFi loss/latency measurements in hand
+- [ ] Upstream: str0m picks an offer's two media labels at random without checking they differ, so about 1 join in 240,000 is refused and must be retried
 - [ ] Upstream: file the opus-rs RFC 8251 conformance failure with the reproduction (decoder state corruption at mode/duration switches; Q -597/-2081 on testvectors 06/12, cross-checked with the reference opus_compare)

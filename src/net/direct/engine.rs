@@ -148,8 +148,6 @@ const PATIENT_STUN_INTERVAL: Duration = Duration::from_secs(5);
 const ROUND_TRIP_REPORT: Duration = Duration::from_secs(1);
 const INTERRUPTED_AFTER: Duration = Duration::from_secs(12);
 const PLAYOUT_INTERVAL: Duration = Duration::from_millis(5);
-// Enough to refill an empty output queue, so a stuck output cannot loop forever.
-const PLAYOUT_STEPS: usize = 4;
 
 #[derive(Clone, Default)]
 pub(super) struct EngineOptions {
@@ -367,19 +365,17 @@ impl Engine {
 
     fn fill_playout(&mut self) -> Result<(), Error> {
         let ahead = Some(Direction::Ahead);
-        for _ in 0..PLAYOUT_STEPS {
-            match self.jitter.step(self.now, self.inbound.queued()) {
+        for _ in 0..self.inbound.output().missing_frames() {
+            match self.jitter.step(self.now, self.inbound.output()) {
                 Step::Wait => break,
                 Step::Play(packet) => {
-                    let played = self.inbound.play(&packet, ahead).map_err(Error::Audio)?;
-                    self.jitter.played(played as u64);
+                    self.inbound.play(&packet, ahead).map_err(Error::Audio)?;
                 }
                 Step::Shorten(first, second, excess) => {
-                    let (played, removed) = self
+                    let removed = self
                         .inbound
                         .play_shortened([&first, &second], excess as usize, ahead)
                         .map_err(Error::Audio)?;
-                    self.jitter.played(played as u64);
                     self.jitter.shortened(self.now, removed as u64);
                 }
                 Step::Conceal => {
@@ -401,9 +397,8 @@ impl Engine {
         mem::take(&mut self.concealed)
     }
 
-    /// How long received audio waits before it reaches the output device.
     pub(super) fn playout_delay(&self) -> Duration {
-        self.jitter.waiting(self.inbound.queued())
+        self.jitter.backlog(self.inbound.output())
     }
 
     pub(super) fn advance_now(&mut self, now: Instant) {
@@ -648,7 +643,7 @@ impl Engine {
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
             {
-                self.receive_media(data.time, data.data);
+                self.receive_media(data.time, **data.seq_range.end(), data.data);
                 Ok(EventEffect::None)
             }
             Event::Closed if self.closing || self.receiving_close_notify => {
@@ -661,9 +656,9 @@ impl Engine {
         }
     }
 
-    fn receive_media(&mut self, time: MediaTime, data: Arc<[u8]>) {
+    fn receive_media(&mut self, time: MediaTime, sequence: u64, data: Arc<[u8]>) {
         self.jitter
-            .insert(self.now, time.numer(), data.clone(), self.inbound.queued());
+            .insert(self.now, sequence, data.clone(), self.inbound.output());
         self.next_playout.get_or_insert(self.now);
         self.events.push(EngineEvent::Media { time, data });
     }
@@ -772,7 +767,7 @@ mod tests {
     use crate::net::direct::peer_media::{MAX_HOSTS, PeerMedia};
     use crate::net::direct::reply::{self, Reply};
     use crate::net::peer_audio::{InboundInput, InboundRenderer, OutboundSender};
-    use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
+    use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE, PLAYOUT_RING_MS, samples_at_rate};
     use std::net::SocketAddrV4;
 
     use super::*;
@@ -1037,6 +1032,11 @@ mod tests {
     }
 
     fn ahead_oracle(packets: &[Arc<[u8]>]) -> Vec<[f32; 5]> {
+        let packets: Vec<_> = packets.iter().cloned().map(Some).collect();
+        ahead_oracle_with_losses(&packets)
+    }
+
+    fn ahead_oracle_with_losses(packets: &[Option<Arc<[u8]>>]) -> Vec<[f32; 5]> {
         let mut decoder = Decoder::new().unwrap();
         let brirs = Brirs::prepare(48_000).unwrap();
         let mut centre = Convolver::new(brirs.centre().ir());
@@ -1047,7 +1047,10 @@ mod tests {
         let mut fade_position = 0;
 
         for packet in packets {
-            accumulated.extend_from_slice(decoder.decode(packet).unwrap());
+            accumulated.extend_from_slice(match packet {
+                Some(packet) => decoder.decode(packet).unwrap(),
+                None => decoder.conceal().unwrap(),
+            });
             let block_len = accumulated.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
             if block_len == 0 {
                 continue;
@@ -1476,13 +1479,119 @@ mod tests {
             played.extend(drain_playout(&mut pair.right_playout));
         }
 
-        let mut packets = media(&pair.right_events);
-        packets.sort_by_key(|(time, _)| time.numer());
-        let packets: Vec<_> = packets.into_iter().map(|(_, packet)| packet).collect();
-        let in_order = ahead_oracle(&packets[..3]);
-        assert_eq!(played[..in_order.len()], in_order);
-        assert!(pair.right.take_concealed() >= 1);
-        assert!(played.len() >= 5 * 480 - 64, "the lost frame left a hole");
+        let packets: Vec<_> = media(&pair.right_events)
+            .into_iter()
+            .map(|(_, packet)| Some(packet))
+            .collect();
+        let [zero, two, one, four] = packets.try_into().unwrap();
+        let expected = ahead_oracle_with_losses(&[zero, one, two, None, four]);
+        assert_eq!(played[..expected.len()], expected);
+    }
+
+    #[test]
+    fn a_late_packet_after_a_mute_does_not_silence_the_call() {
+        let mut pair = Pair::ready().unwrap();
+        pair.discard_pending_output();
+        let send = |pair: &mut Pair, frame| {
+            pair.left.push_samples(&pcm_frame(frame)).unwrap();
+            take_rtp(pair)
+        };
+        let first = send(&mut pair, 0);
+        let late = send(&mut pair, 1);
+        let third = send(&mut pair, 2);
+        for datagram in [first, third] {
+            pair.deliver(Side::Left, datagram).unwrap();
+        }
+        for _ in 0..500 {
+            pair.play_right_for(Duration::from_millis(5));
+            drain_playout(&mut pair.right_playout);
+        }
+
+        pair.deliver(Side::Left, late).unwrap();
+        pair.play_right_for(Duration::from_millis(40));
+        drain_playout(&mut pair.right_playout);
+        pair.right.take_concealed();
+        for frame in 3..20 {
+            let datagram = send(&mut pair, frame);
+            pair.deliver(Side::Left, datagram).unwrap();
+        }
+        let mut played = Vec::new();
+        for _ in 0..4 {
+            pair.play_right_for(Duration::from_millis(5));
+            played.extend(drain_playout(&mut pair.right_playout));
+        }
+
+        assert!(played.iter().any(|quintet| quintet[0].abs() > 0.05));
+        assert_eq!(
+            pair.right.take_concealed(),
+            0,
+            "speech after the late packet was replaced"
+        );
+    }
+
+    #[test]
+    fn real_playback_never_runs_dry_whatever_the_device_takes_at_once() {
+        for (rate, callback) in [
+            (48_000, 512),
+            (48_000, 1_024),
+            (48_000, 2_048),
+            (44_100, 1_024),
+            (24_000, 1_024),
+        ] {
+            let start = Instant::now();
+            let capacity = samples_at_rate(PLAYOUT_RING_MS, rate);
+            let LiveCore {
+                mut renderer,
+                playout,
+                reset,
+                underruns,
+                ..
+            } = live_core(rate, 2, capacity, 1, 1);
+            let inbound = InboundRenderer::new(InboundInput {
+                output_rate: rate,
+                brirs: Brirs::prepare(rate).unwrap(),
+                playout,
+                reset,
+                overflows: Arc::new(AtomicU64::new(0)),
+            });
+            let options = EngineOptions::default();
+            let mut engine = Engine::new(start, Role::Joiner, options, 48_000, inbound).unwrap();
+            let mut sender = OutboundSender::new(48_000);
+            let mut output = vec![0.0f32; callback * 2];
+            let mut taken = 0;
+            let mut quiet = 0;
+            for ms in 0..3_000 {
+                let now = start + Duration::from_millis(ms);
+                let sequence = ms / 10;
+                if ms % 10 == 0 {
+                    sender.push(&pcm_frame(sequence as usize));
+                    let packet = Arc::from(sender.next_packet().unwrap());
+                    if sequence % 40 != 2 {
+                        engine.advance_now(now);
+                        let time = MediaTime::new(sequence * 480, Frequency::FORTY_EIGHT_KHZ);
+                        engine.receive_media(time, sequence, packet);
+                    }
+                }
+                if engine.next_playout.is_some_and(|due| due <= now) {
+                    engine.now = now;
+                    engine.fill_playout().unwrap();
+                    engine.next_playout = Some(now + PLAYOUT_INTERVAL);
+                }
+                if ms * u64::from(rate) / 1_000 >= taken {
+                    taken += callback as u64;
+                    renderer.render(&mut output);
+                    let silent = output.iter().all(|sample| sample.abs() < 0.001);
+                    quiet += usize::from(ms > 500 && silent);
+                }
+            }
+
+            assert_eq!(quiet, 0, "{callback} frames at {rate} Hz fell silent");
+            let underruns = underruns.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                underruns <= 1,
+                "{callback} frames at {rate} Hz ran dry {underruns} times"
+            );
+        }
     }
 
     #[test]
@@ -1543,11 +1652,12 @@ mod tests {
         first_sender.push(&pcm_frame(0));
         first.receive_media(
             MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ),
+            0,
             Arc::from(first_sender.next_packet().unwrap()),
         );
         let started = now + Duration::from_millis(20);
         first.handle_timeout(started).unwrap();
-        assert!(first.inbound.queued() > 0);
+        assert!(first.inbound.output().queued > 0);
 
         let inbound = first.into_inbound();
         let mut second =
@@ -1566,6 +1676,7 @@ mod tests {
                     (frame_index as u64 - 1) * FRAME_SAMPLES,
                     Frequency::FORTY_EIGHT_KHZ,
                 ),
+                frame_index as u64,
                 packet.clone(),
             );
             packets.push(packet);

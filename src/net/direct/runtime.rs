@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
 use crate::audio::brir::Brirs;
-use crate::audio::playback::{PlayoutProducer, ResetControl};
+use crate::audio::playback::{PlayoutControl, PlayoutProducer};
 use crate::net::peer_audio::{InboundInput, InboundRenderer};
 use crate::tuning::MIN_RING_CAPACITY;
 
@@ -172,7 +172,7 @@ pub(crate) struct SessionInput {
     pub(crate) output_rate: u32,
     pub(crate) brirs: Brirs,
     pub(crate) playout: PlayoutProducer,
-    pub(crate) reset: ResetControl,
+    pub(crate) reset: PlayoutControl,
     pub(crate) playout_overflows: Arc<AtomicU64>,
     pub(crate) stun_servers: Vec<String>,
 }
@@ -198,7 +198,7 @@ pub(super) struct WorkerInput {
     pub(super) output_rate: u32,
     pub(super) brirs: Brirs,
     pub(super) playout: PlayoutProducer,
-    pub(super) reset: ResetControl,
+    pub(super) reset: PlayoutControl,
     pub(super) playout_overflows: Arc<AtomicU64>,
     pub(super) stun_servers: Vec<String>,
 }
