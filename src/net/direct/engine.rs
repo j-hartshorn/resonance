@@ -118,7 +118,7 @@ pub(super) struct Engine {
     events: Vec<EngineEvent>,
     audio_mid: Option<Mid>,
     held: bool,
-    round_trips: u64,
+    round_trips: Option<RoundTrips>,
     last_round_trip: Instant,
     interrupted: bool,
     pending_offer: Option<SdpPendingOffer>,
@@ -166,6 +166,13 @@ impl EngineOptions {
         }
         config
     }
+}
+
+// Counted per path and reset when str0m loses one, so only growth on one path confirms anything.
+#[derive(Clone, Copy)]
+struct RoundTrips {
+    path: (SocketAddr, SocketAddr),
+    count: u64,
 }
 
 enum EventEffect {
@@ -221,7 +228,7 @@ impl Engine {
             events: Vec::new(),
             audio_mid: None,
             held,
-            round_trips: 0,
+            round_trips: None,
             last_round_trip: now,
             interrupted: false,
             pending_offer: None,
@@ -375,11 +382,17 @@ impl Engine {
 
     // Audio stops while nothing is confirmed, because 32,768 lost packets would make str0m
     // mistake later ones for old ones.
-    fn observe_round_trips(&mut self, round_trips: u64) {
-        if round_trips != self.round_trips {
-            self.round_trips = round_trips;
+    fn observe_round_trips(&mut self, observed: Option<RoundTrips>) {
+        let confirmed = match (self.round_trips, observed) {
+            (Some(previous), Some(current)) => {
+                previous.path == current.path && current.count > previous.count
+            }
+            _ => false,
+        };
+        self.round_trips = observed.or(self.round_trips);
+        if confirmed {
             self.last_round_trip = self.now;
-            if std::mem::take(&mut self.interrupted) {
+            if mem::take(&mut self.interrupted) {
                 self.events.push(EngineEvent::Resumed);
             }
         } else if self.ready
@@ -565,9 +578,10 @@ impl Engine {
                 }
             }
             Event::PeerStats(stats) => {
-                if let Some(pair) = stats.selected_candidate_pair {
-                    self.observe_round_trips(pair.responses_received);
-                }
+                self.observe_round_trips(stats.selected_candidate_pair.map(|pair| RoundTrips {
+                    path: (pair.local.addr, pair.remote.addr),
+                    count: pair.responses_received,
+                }));
                 Ok(EventEffect::None)
             }
             Event::MediaData(data)
@@ -682,6 +696,7 @@ impl Engine {
             && let Some(peer_address) = self.authenticated_peer_address
         {
             self.ready = true;
+            self.last_round_trip = self.now;
             self.events.push(EngineEvent::SecureReady {
                 local_seat: self.role.local_seat(),
                 peer_seat: self.role.expected_peer_seat(),
@@ -1801,6 +1816,7 @@ mod tests {
         public: SocketAddr,
         allowed: Vec<(SocketAddr, Instant)>,
         events: Vec<EngineEvent>,
+        last_arrival: Instant,
     }
 
     impl Home {
@@ -1865,6 +1881,7 @@ mod tests {
             public,
             allowed: Vec::new(),
             events: Vec::new(),
+            last_arrival: now,
         }
     }
 
@@ -2016,19 +2033,20 @@ mod tests {
                     (&mut self.minter, &mut self.joiner)
                 };
                 for transmit in from.engine.take_transmits() {
-                    if !delivered
-                        || transmit.source != from.host
-                        || transmit.destination != to.public
-                    {
+                    if transmit.source != from.host || transmit.destination != to.public {
                         continue;
                     }
                     from.allowed.push((to.public, self.now));
+                    if !delivered {
+                        continue;
+                    }
                     let admitted = to.allowed.iter().any(|(remote, opened)| {
                         *remote == from.public && self.now - *opened < FILTER_LIFETIME
                     });
                     if !admitted {
                         continue;
                     }
+                    to.last_arrival = self.now;
                     if let (false, Some(waiting)) = (from_joiner, &self.waiting) {
                         let WaitingJoiner { link, reply } = waiting;
                         let local = reply.credentials(link, Role::Joiner);
@@ -2146,6 +2164,9 @@ mod tests {
         let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
         homes.run(Duration::from_secs(5)).unwrap();
         homes.run(Duration::from_secs(15 * 60)).unwrap();
+        for home in [&homes.joiner, &homes.minter] {
+            assert_eq!(home.interruptions(), 0);
+        }
 
         homes.assert_audio_and_control_both_ways();
     }
@@ -2164,6 +2185,14 @@ mod tests {
             homes.talk_for(Duration::from_secs(8 * 60)).unwrap();
             for home in [&homes.joiner, &homes.minter] {
                 assert_eq!(home.interruptions(), 1);
+                assert!(!home.events.contains(&EngineEvent::Resumed));
+            }
+            for (home, reached) in [
+                (&homes.minter, guest_reaches_minter),
+                (&homes.joiner, minter_reaches_guest),
+            ] {
+                let still_arriving = homes.now - home.last_arrival < Duration::from_secs(15);
+                assert_eq!(still_arriving, reached);
             }
             homes.set_connected(true, true);
             homes.run(Duration::from_secs(10)).unwrap();
@@ -2186,5 +2215,35 @@ mod tests {
             (Duration::from_secs(9 * 60)..Duration::from_secs(12 * 60)).contains(&waited),
             "gave up after {waited:?}"
         );
+    }
+
+    #[test]
+    fn only_growth_on_one_path_ends_an_interruption() {
+        let mut homes = TwoHomes::paste_after(Duration::ZERO, 0, |media, _| media);
+        homes.run(Duration::from_secs(5)).unwrap();
+        let mut engine = homes.joiner.engine;
+        let path = |port: u16| {
+            let local = SocketAddr::from(([10, 0, 0, 1], port));
+            (local, local)
+        };
+        let mut observe = |observed: Option<(u16, u64)>| {
+            engine.observe_round_trips(observed.map(|(port, count)| RoundTrips {
+                path: path(port),
+                count,
+            }));
+            engine.now += Duration::from_secs(1);
+            engine.interrupted
+        };
+
+        observe(Some((1, 40)));
+        assert!(!observe(Some((1, 41))));
+        for _ in 0..INTERRUPTED_AFTER.as_secs() {
+            observe(None);
+        }
+        assert!(observe(None), "no selected path still counts as silence");
+        assert!(observe(Some((1, 0))), "a reset is not a round trip");
+        assert!(observe(Some((2, 90))), "nor is another path's old count");
+        assert!(observe(Some((2, 90))));
+        assert!(!observe(Some((2, 91))));
     }
 }

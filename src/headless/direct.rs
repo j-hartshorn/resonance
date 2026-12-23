@@ -114,10 +114,8 @@ impl ReplyInbox {
             return;
         }
         self.next_poll = now + REPLY_POLL;
-        let written = std::fs::metadata(&self.path).and_then(|file| file.modified());
-        let Some(submission) = read_reply(&self.path)
-            .zip(written.ok())
-            .filter(|submission| self.handled.as_ref() != Some(submission))
+        let Some(submission) =
+            read_reply(&self.path).filter(|submission| self.handled.as_ref() != Some(submission))
         else {
             return;
         };

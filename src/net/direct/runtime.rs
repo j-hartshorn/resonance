@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use if_addrs::{IfAddr, Ifv4Addr};
@@ -1873,17 +1873,23 @@ fn direct_route_absent(diagnostics: &[Stamped]) -> bool {
 }
 
 fn read_link(path: &Path) -> Result<String, JoinError> {
-    read_code(path, MAX_URI_LEN).ok_or(JoinError::InvalidCapability)
+    File::open(path)
+        .ok()
+        .and_then(|file| read_bounded(&file, MAX_URI_LEN))
+        .ok_or(JoinError::InvalidCapability)
 }
 
-pub(crate) fn read_reply(path: &Path) -> Option<String> {
-    read_code(path, MAX_REPLY_LEN)
+pub(crate) fn read_reply(path: &Path) -> Option<(String, SystemTime)> {
+    let file = File::open(path).ok()?;
+    let modified = || file.metadata().and_then(|file| file.modified()).ok();
+    let before = modified()?;
+    let code = read_bounded(&file, MAX_REPLY_LEN)?;
+    (modified()? == before).then_some((code, before))
 }
 
-fn read_code(path: &Path, limit: usize) -> Option<String> {
+fn read_bounded(file: &File, limit: usize) -> Option<String> {
     let mut code = String::new();
-    let mut file = File::open(path).ok()?.take(limit as u64 + 1);
-    file.read_to_string(&mut code).ok()?;
+    file.take(limit as u64 + 1).read_to_string(&mut code).ok()?;
     (code.len() <= limit).then_some(code)
 }
 
