@@ -98,6 +98,15 @@ impl Decoder {
             })?;
         Ok(&self.output[..len])
     }
+
+    /// Invents one frame to stand in for a missing packet.
+    pub fn conceal(&mut self) -> Result<&[f32], CodecError> {
+        let len = self
+            .opus
+            .decode_float_to_slice(&[], &mut self.output[..ENCODE_FRAME_SAMPLES], false)
+            .map_err(CodecError::Opus)?;
+        Ok(&self.output[..len])
+    }
 }
 
 fn new_encoder() -> Result<OpusEncoder, CodecError> {
@@ -170,6 +179,22 @@ mod tests {
         let energy = |samples: &[f32]| samples.iter().map(|sample| sample * sample).sum::<f32>();
         let ratio = energy(&decoded[warm_up..]) / energy(&input[warm_up..]);
         assert!((0.4..=1.2).contains(&ratio), "energy ratio was {ratio}");
+    }
+
+    #[test]
+    fn a_concealed_frame_continues_the_sound() {
+        let mut encoder = Encoder::new().unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        for frame in 0..20 {
+            let frame = speech_mix(frame * ENCODE_FRAME_SAMPLES, ENCODE_FRAME_SAMPLES);
+            decoder.decode(encoder.encode(&frame).unwrap()).unwrap();
+        }
+
+        let concealed = decoder.conceal().unwrap();
+
+        assert_eq!(concealed.len(), ENCODE_FRAME_SAMPLES);
+        let rms = (concealed.iter().map(|s| s * s).sum::<f32>() / concealed.len() as f32).sqrt();
+        assert!((0.05..0.25).contains(&rms), "concealed level was {rms}");
     }
 
     #[test]

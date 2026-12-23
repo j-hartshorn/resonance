@@ -200,11 +200,6 @@ impl ResetControl {
     pub(crate) fn bump(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
-
-    #[cfg(test)]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
 }
 
 /// A live output stream plus the seams the network thread drives it through.

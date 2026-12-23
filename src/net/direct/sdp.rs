@@ -209,7 +209,7 @@ pub(super) fn rtc_config() -> RtcConfig {
         .set_crypto_provider(Arc::new(from_feature_flags()))
         .set_dtls_version(DtlsVersion::Dtls12)
         .set_fingerprint_verification(true)
-        .set_reordering_size_audio(1)
+        .set_reordering_size_audio(0)
         .clear_codecs();
     config.codec_config().add_config(
         111.into(),
@@ -798,7 +798,7 @@ mod tests {
         let mut config = rtc_config();
         assert_eq!(config.dtls_version(), DtlsVersion::Dtls12);
         assert!(config.fingerprint_verification());
-        assert_eq!(config.reordering_size_audio(), 1);
+        assert_eq!(config.reordering_size_audio(), 0);
 
         let codecs = config.codec_config().params();
         assert_eq!(codecs.len(), 1);

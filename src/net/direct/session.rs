@@ -158,6 +158,8 @@ pub(crate) struct DirectCounters {
     pub(crate) playout_overflows: u64,
     pub(crate) receive_errors: u64,
     pub(crate) send_failures: u64,
+    pub(crate) concealed: u64,
+    pub(crate) playout_delay_ms: u64,
 }
 
 impl DirectStatus {
@@ -239,6 +241,8 @@ trait WorkerPort {
     fn playout_overflows(&self) -> u64;
     fn receive_errors(&self) -> u64;
     fn send_failures(&self) -> u64;
+    fn concealed(&self) -> u64;
+    fn playout_delay_ms(&self) -> u64;
     fn drain_events(&mut self) -> Vec<WorkerEvent>;
     fn drain_diagnostics(&mut self) -> Vec<Stamped>;
     fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>>;
@@ -363,6 +367,14 @@ impl WorkerPort for RuntimeWorker {
 
     fn send_failures(&self) -> u64 {
         self.0.send_failures()
+    }
+
+    fn concealed(&self) -> u64 {
+        self.0.concealed()
+    }
+
+    fn playout_delay_ms(&self) -> u64 {
+        self.0.playout_delay_ms()
     }
 
     fn drain_events(&mut self) -> Vec<WorkerEvent> {
@@ -960,6 +972,8 @@ impl DirectSession {
             playout_overflows: worker.playout_overflows(),
             receive_errors: worker.receive_errors(),
             send_failures: worker.send_failures(),
+            concealed: worker.concealed(),
+            playout_delay_ms: worker.playout_delay_ms(),
         }
     }
 
@@ -1519,6 +1533,14 @@ mod tests {
             self.0.lock().unwrap().send_failures
         }
 
+        fn concealed(&self) -> u64 {
+            12
+        }
+
+        fn playout_delay_ms(&self) -> u64 {
+            13
+        }
+
         fn drain_events(&mut self) -> Vec<WorkerEvent> {
             let mut state = self.0.lock().unwrap();
             state.drains += 1;
@@ -1627,6 +1649,8 @@ mod tests {
                 playout_overflows: 7,
                 receive_errors: 9,
                 send_failures: 11,
+                concealed: 12,
+                playout_delay_ms: 13,
             }
         );
     }

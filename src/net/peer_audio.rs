@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Observer, Producer};
 
 use crate::audio::brir::Brirs;
 use crate::audio::codec;
@@ -13,17 +13,17 @@ use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
 
 const FRAME_SAMPLES: usize = crate::tuning::samples_at_rate(crate::tuning::AUDIO_FRAME_MS, 48_000);
 
+/// One pitch period of any voice above 80 Hz fits between these, in 48 kHz samples.
+const SHORTEST_CUT: usize = 240;
+const LONGEST_CUT: usize = 600;
+const JOIN: usize = 240;
+
 pub(crate) struct InboundInput {
     pub(crate) output_rate: u32,
     pub(crate) brirs: Brirs,
     pub(crate) playout: PlayoutProducer,
     pub(crate) reset: ResetControl,
     pub(crate) overflows: Arc<AtomicU64>,
-}
-
-pub(crate) struct DecodedAudio {
-    samples: Vec<f32>,
-    replacement_decoder: Option<codec::Decoder>,
 }
 
 pub(crate) struct InboundRenderer {
@@ -72,32 +72,70 @@ impl InboundRenderer {
         }
     }
 
-    pub(crate) fn decode(
-        &mut self,
-        payload: &[u8],
-        reset_candidate: bool,
-    ) -> Result<DecodedAudio, codec::CodecError> {
-        let (samples, replacement_decoder) = if reset_candidate {
-            let mut decoder = codec::Decoder::new().expect("Opus decoder initialises");
-            (decoder.decode(payload)?.to_vec(), Some(decoder))
-        } else {
-            (self.decoder.decode(payload)?.to_vec(), None)
-        };
-        Ok(DecodedAudio {
-            samples,
-            replacement_decoder,
-        })
+    /// Rendered audio not yet taken by the output device, in 48 kHz samples.
+    pub(crate) fn queued(&self) -> u64 {
+        self.playout.occupied_len() as u64 * 48_000 / u64::from(self.output_rate)
     }
 
-    pub(crate) fn render(&mut self, mut decoded: DecodedAudio, direction: Option<Direction>) {
-        if let Some(decoder) = decoded.replacement_decoder.take() {
-            self.decoder = decoder;
-            self.reset_render_state();
+    pub(crate) fn play(
+        &mut self,
+        packet: &[u8],
+        direction: Option<Direction>,
+    ) -> Result<usize, codec::CodecError> {
+        let samples = self.decoder.decode(packet)?.to_vec();
+        self.render(&samples, direction);
+        Ok(samples.len())
+    }
+
+    /// Plays two packets with up to `excess` samples removed, returning their full length and
+    /// how much was removed.
+    pub(crate) fn play_shortened(
+        &mut self,
+        packets: [&[u8]; 2],
+        excess: usize,
+        direction: Option<Direction>,
+    ) -> Result<(usize, usize), codec::CodecError> {
+        let mut samples = Vec::new();
+        for packet in packets {
+            samples.extend_from_slice(self.decoder.decode(packet)?);
         }
+        let full = samples.len();
+        shorten(&mut samples, excess);
+        self.render(&samples, direction);
+        Ok((full, full - samples.len()))
+    }
+
+    pub(crate) fn conceal(
+        &mut self,
+        direction: Option<Direction>,
+    ) -> Result<(), codec::CodecError> {
+        let samples = self.decoder.conceal()?.to_vec();
+        self.render(&samples, direction);
+        Ok(())
+    }
+
+    pub(crate) fn fade_out(
+        &mut self,
+        direction: Option<Direction>,
+    ) -> Result<(), codec::CodecError> {
+        let mut samples = self.decoder.conceal()?.to_vec();
+        let len = samples.len() as f32;
+        for (index, sample) in samples.iter_mut().enumerate() {
+            *sample *= 1.0 - (index + 1) as f32 / len;
+        }
+        self.render(&samples, direction);
+        Ok(())
+    }
+
+    pub(crate) fn silence(&mut self, direction: Option<Direction>) {
+        self.render(&[0.0; FRAME_SAMPLES], direction);
+    }
+
+    fn render(&mut self, samples: &[f32], direction: Option<Direction>) {
         self.set_direction(direction);
 
         self.scratch.clear();
-        self.resampler.push(&decoded.samples, &mut self.scratch);
+        self.resampler.push(samples, &mut self.scratch);
         self.accum.extend_from_slice(&self.scratch);
         let block_len = self.accum.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
         if block_len == 0 {
@@ -192,11 +230,28 @@ impl InboundRenderer {
         self.spatial = None;
         self.fade = None;
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn reset_generation(&self) -> u64 {
-        self.reset.generation()
+/// Removes the stretch, up to `excess` samples, whose ends sound most alike, and blends the join.
+fn shorten(samples: &mut Vec<f32>, excess: usize) {
+    let longest = excess.min(LONGEST_CUT);
+    if longest < SHORTEST_CUT || samples.len() < longest + JOIN {
+        return;
     }
+    let likeness = |cut: usize| {
+        let (before, after) = (&samples[..JOIN], &samples[cut..cut + JOIN]);
+        let product: f32 = before.iter().zip(after).map(|(a, b)| a * b).sum();
+        let energy: f32 = after.iter().map(|sample| sample * sample).sum();
+        product / (energy + 1e-9).sqrt()
+    };
+    let cut = (SHORTEST_CUT..=longest)
+        .max_by(|&a, &b| likeness(a).total_cmp(&likeness(b)))
+        .expect("the range is not empty");
+    for index in 0..JOIN {
+        let weight = (index + 1) as f32 / JOIN as f32;
+        samples[cut + index] = samples[index] * (1.0 - weight) + samples[cut + index] * weight;
+    }
+    samples.drain(..cut);
 }
 
 fn new_inbound_resampler(output_rate: u32) -> StreamResampler {
@@ -419,8 +474,7 @@ mod tests {
             overflows: Arc::new(AtomicU64::new(0)),
         });
 
-        let token = renderer.decode(&packet, false).unwrap();
-        renderer.render(token, Some(Direction::Ahead));
+        renderer.play(&packet, Some(Direction::Ahead)).unwrap();
 
         let block_len = decoded.len() / CONVOLVE_PARTITION_LEN * CONVOLVE_PARTITION_LEN;
         let emitted = &decoded[..block_len];
@@ -442,5 +496,29 @@ mod tests {
             assert_eq!(quintet[4], dry * (1.0 - weight) + right[index] * weight);
         }
         assert!(consumer.try_pop().is_none());
+    }
+
+    #[test]
+    fn shortening_removes_whole_pitch_periods_without_a_click() {
+        let period = 320;
+        let tone =
+            |index: usize| 0.5 * (std::f32::consts::TAU * index as f32 / period as f32).sin();
+        let mut samples: Vec<f32> = (0..960).map(tone).collect();
+
+        shorten(&mut samples, 600);
+
+        assert_eq!(samples.len(), 960 - period);
+        for (index, sample) in samples.iter().enumerate() {
+            assert!((sample - tone(index)).abs() < 1e-3, "sample {index} jumped");
+        }
+    }
+
+    #[test]
+    fn shortening_never_removes_more_than_the_excess() {
+        for excess in [0, 239, 240, 300] {
+            let mut samples = samples(0, 960);
+            shorten(&mut samples, excess);
+            assert!(960 - samples.len() <= excess);
+        }
     }
 }

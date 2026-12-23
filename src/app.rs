@@ -333,16 +333,7 @@ impl SessionLog {
         let elapsed_secs = now.saturating_duration_since(self.start).as_secs();
         if elapsed_secs > self.stats_emitted {
             self.stats_emitted = elapsed_secs;
-            self.events.stats(
-                now,
-                counters.underruns,
-                counters.outbound_overflows,
-                counters.playout_overflows,
-                0,
-                0,
-                counters.receive_errors,
-                counters.send_failures,
-            )?;
+            self.events.stats(now, counters)?;
             flush = true;
         }
         if flush {
@@ -4506,6 +4497,8 @@ mod tests {
             playout_overflows: 3,
             receive_errors: 4,
             send_failures: 5,
+            concealed: 6,
+            playout_delay_ms: 7,
         });
         app.refresh_direct(at(1000));
         app.refresh_direct(at(1500));
@@ -4524,7 +4517,7 @@ mod tests {
              {\"event\":\"peer_connected\",\"t\":40}\n\
              {\"event\":\"peer_muted\",\"t\":50,\"muted\":true}\n\
              {\"event\":\"stats\",\"t\":1000,\"underruns\":1,\"outbound_overflows\":2,\
-             \"playout_overflows\":3,\"malformed\":0,\"stale\":0,\"receive_errors\":4,\"send_failures\":5}\n\
+             \"playout_overflows\":3,\"receive_errors\":4,\"send_failures\":5,\"concealed\":6,\"playout_delay_ms\":7}\n\
              {\"event\":\"status\",\"t\":1600,\"status\":\"relistening\"}\n\
              {\"event\":\"peer_lost\",\"t\":1600}\n"
         );

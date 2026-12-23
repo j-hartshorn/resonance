@@ -20,6 +20,7 @@ use super::diagnostic::IceState;
 use super::identity::Identity;
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 use crate::audio::codec;
+use crate::net::jitter::{JitterBuffer, Step};
 use crate::net::peer_audio::{InboundRenderer, OutboundSender};
 use crate::seat::Direction;
 
@@ -103,7 +104,6 @@ pub(super) enum EngineEvent {
     IceState(IceState),
     Media {
         time: MediaTime,
-        contiguous: bool,
         data: Arc<[u8]>,
     },
     Closed,
@@ -137,7 +137,9 @@ pub(super) struct Engine {
     outbound: OutboundSender,
     inbound: InboundRenderer,
     next_media_time: u64,
-    gaps: u64,
+    jitter: JitterBuffer,
+    next_playout: Option<Instant>,
+    concealed: u64,
 }
 
 // Together these keep checking a silent path for about 10 minutes. `is` overflows past 120 retransmits.
@@ -145,6 +147,9 @@ const PATIENT_STUN_RETRANSMITS: usize = 120;
 const PATIENT_STUN_INTERVAL: Duration = Duration::from_secs(5);
 const ROUND_TRIP_REPORT: Duration = Duration::from_secs(1);
 const INTERRUPTED_AFTER: Duration = Duration::from_secs(12);
+const PLAYOUT_INTERVAL: Duration = Duration::from_millis(5);
+// Enough to refill an empty output queue, so a stuck output cannot loop forever.
+const PLAYOUT_STEPS: usize = 4;
 
 #[derive(Clone, Default)]
 pub(super) struct EngineOptions {
@@ -247,7 +252,9 @@ impl Engine {
             outbound: OutboundSender::new(capture_rate),
             inbound,
             next_media_time: 0,
-            gaps: 0,
+            jitter: JitterBuffer::new(now),
+            next_playout: None,
+            concealed: 0,
         };
         if let Err(error) = initialise(&mut engine) {
             return Err((error, Box::new(engine.into_inbound())));
@@ -348,7 +355,55 @@ impl Engine {
     pub(super) fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.now = self.now.max(now);
         let now = self.now;
+        if self.next_playout.is_some_and(|due| due <= now) {
+            self.next_playout = Some(now + PLAYOUT_INTERVAL);
+            self.fill_playout()?;
+            if self.next_timeout > now {
+                return Ok(());
+            }
+        }
         self.mutate(move |rtc| Ok(rtc.handle_input(Input::Timeout(now))?))
+    }
+
+    fn fill_playout(&mut self) -> Result<(), Error> {
+        let ahead = Some(Direction::Ahead);
+        for _ in 0..PLAYOUT_STEPS {
+            match self.jitter.step(self.now, self.inbound.queued()) {
+                Step::Wait => break,
+                Step::Play(packet) => {
+                    let played = self.inbound.play(&packet, ahead).map_err(Error::Audio)?;
+                    self.jitter.played(played as u64);
+                }
+                Step::Shorten(first, second, excess) => {
+                    let (played, removed) = self
+                        .inbound
+                        .play_shortened([&first, &second], excess as usize, ahead)
+                        .map_err(Error::Audio)?;
+                    self.jitter.played(played as u64);
+                    self.jitter.shortened(self.now, removed as u64);
+                }
+                Step::Conceal => {
+                    self.concealed += 1;
+                    self.inbound.conceal(ahead).map_err(Error::Audio)?;
+                }
+                Step::FadeOut => {
+                    self.concealed += 1;
+                    self.inbound.fade_out(ahead).map_err(Error::Audio)?;
+                }
+                Step::Silence => self.inbound.silence(ahead),
+            }
+        }
+        Ok(())
+    }
+
+    /// Frames invented since last asked because a packet was missing or late.
+    pub(super) fn take_concealed(&mut self) -> u64 {
+        mem::take(&mut self.concealed)
+    }
+
+    /// How long received audio waits before it reaches the output device.
+    pub(super) fn playout_delay(&self) -> Duration {
+        self.jitter.waiting(self.inbound.queued())
     }
 
     pub(super) fn advance_now(&mut self, now: Instant) {
@@ -429,7 +484,13 @@ impl Engine {
     }
 
     pub(super) fn next_timeout(&self) -> Option<Instant> {
-        (!self.held).then_some(self.next_timeout)
+        if self.held {
+            return None;
+        }
+        Some(
+            self.next_playout
+                .map_or(self.next_timeout, |playout| playout.min(self.next_timeout)),
+        )
     }
 
     pub(super) fn take_transmits(&mut self) -> Vec<Transmit> {
@@ -587,7 +648,7 @@ impl Engine {
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>
             {
-                self.apply_media(data.time, data.contiguous, data.data)?;
+                self.receive_media(data.time, data.data);
                 Ok(EventEffect::None)
             }
             Event::Closed if self.closing || self.receiving_close_notify => {
@@ -600,23 +661,11 @@ impl Engine {
         }
     }
 
-    fn apply_media(
-        &mut self,
-        time: MediaTime,
-        contiguous: bool,
-        data: Arc<[u8]>,
-    ) -> Result<(), Error> {
-        if !contiguous {
-            self.gaps += 1;
-        }
-        let decoded = self.inbound.decode(&data, false).map_err(Error::Audio)?;
-        self.inbound.render(decoded, Some(Direction::Ahead));
-        self.events.push(EngineEvent::Media {
-            time,
-            contiguous,
-            data,
-        });
-        Ok(())
+    fn receive_media(&mut self, time: MediaTime, data: Arc<[u8]>) {
+        self.jitter
+            .insert(self.now, time.numer(), data.clone(), self.inbound.queued());
+        self.next_playout.get_or_insert(self.now);
+        self.events.push(EngineEvent::Media { time, data });
     }
 
     fn open_control(&mut self, channel_id: ChannelId, label: String) -> Result<EventEffect, Error> {
@@ -840,6 +889,11 @@ mod tests {
                 );
             }
             panic!("deterministic pump did not converge")
+        }
+
+        fn play_right_for(&mut self, duration: Duration) {
+            self.now += duration;
+            self.right.handle_timeout(self.now).unwrap();
         }
 
         fn pump_until_error(&mut self) -> Error {
@@ -1381,78 +1435,54 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_media_uses_fixed_ahead_spatial_rendering_without_clock_advance() {
+    fn encrypted_media_uses_fixed_ahead_spatial_rendering() {
         let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
         pair.left_events.clear();
         pair.right_events.clear();
         pair.left.push_samples(&pcm_frame(0)).unwrap();
         let datagram = take_rtp(&mut pair);
-        let arrival = pair.now;
         pair.deliver(Side::Left, datagram).unwrap();
         pair.harvest_events();
+        pair.play_right_for(Duration::from_millis(20));
 
         let received = media(&pair.right_events);
-        assert_eq!(pair.now, arrival);
         assert_eq!(received.len(), 1);
-        assert_eq!(
-            drain_playout(&mut pair.right_playout),
-            ahead_oracle(&[received[0].1.clone()])
-        );
-        assert_eq!(pair.right.gaps, 0);
+        let expected = ahead_oracle(&[received[0].1.clone()]);
+        let played = drain_playout(&mut pair.right_playout);
+        assert_eq!(played[..expected.len()], expected);
     }
 
     #[test]
-    fn a_dropped_frame_compacts_immediately_and_its_late_arrival_is_discarded() {
+    fn swapped_packets_play_in_order_and_a_lost_one_is_concealed_in_its_place() {
         let mut pair = Pair::ready().unwrap();
         pair.discard_pending_output();
         pair.left_events.clear();
         pair.right_events.clear();
+        let mut datagrams = Vec::new();
+        for frame in 0..5 {
+            pair.left.push_samples(&pcm_frame(frame)).unwrap();
+            datagrams.push(Some(take_rtp(&mut pair)));
+        }
 
-        pair.left.push_samples(&pcm_frame(0)).unwrap();
-        let first = take_rtp(&mut pair);
-        pair.deliver(Side::Left, first).unwrap();
+        for index in [0, 2, 1, 4] {
+            let datagram = datagrams[index].take().unwrap();
+            pair.deliver(Side::Left, datagram).unwrap();
+        }
         pair.harvest_events();
-        let first_packet = media(&pair.right_events)[0].1.clone();
-        let mut actual = drain_playout(&mut pair.right_playout);
-        assert_eq!(actual.len(), 448);
-        pair.right_events.clear();
+        let mut played = Vec::new();
+        for _ in 0..8 {
+            pair.play_right_for(Duration::from_millis(5));
+            played.extend(drain_playout(&mut pair.right_playout));
+        }
 
-        let reset_before_gap = pair.right.inbound.reset_generation();
-        pair.left.push_samples(&pcm_frame(1)).unwrap();
-        let omitted = take_rtp(&mut pair);
-        pair.now += Duration::from_millis(10);
-        pair.left.push_samples(&pcm_frame(2)).unwrap();
-        let following = take_rtp(&mut pair);
-        let arrival = pair.now;
-        pair.deliver(Side::Left, following).unwrap();
-        pair.harvest_events();
-        let following_packet = media(&pair.right_events)[0].1.clone();
-        actual.extend(drain_playout(&mut pair.right_playout));
-
-        assert_eq!(pair.now, arrival, "the gap adds no timeout holdback");
-        assert!(matches!(
-            pair.right_events.as_slice(),
-            [EngineEvent::Media {
-                contiguous: false,
-                ..
-            }]
-        ));
-        assert_eq!(pair.right.gaps, 1);
-        assert_eq!(pair.right.inbound.reset_generation(), reset_before_gap);
-        assert_eq!(actual.len(), 960, "the missing frame adds no silence");
-        assert_eq!(
-            actual,
-            ahead_oracle(&[first_packet, following_packet]),
-            "one persistent decoder sees packet zero then packet two"
-        );
-
-        pair.right_events.clear();
-        pair.deliver(Side::Left, omitted).unwrap();
-        pair.harvest_events();
-        assert!(pair.right_events.is_empty());
-        assert!(drain_playout(&mut pair.right_playout).is_empty());
-        assert_eq!(pair.right.gaps, 1);
+        let mut packets = media(&pair.right_events);
+        packets.sort_by_key(|(time, _)| time.numer());
+        let packets: Vec<_> = packets.into_iter().map(|(_, packet)| packet).collect();
+        let in_order = ahead_oracle(&packets[..3]);
+        assert_eq!(played[..in_order.len()], in_order);
+        assert!(pair.right.take_concealed() >= 1);
+        assert!(played.len() >= 5 * 480 - 64, "the lost frame left a hole");
     }
 
     #[test]
@@ -1511,13 +1541,13 @@ mod tests {
             Engine::new(now, Role::Joiner, EngineOptions::default(), 48_000, inbound).unwrap();
         let mut first_sender = OutboundSender::new(48_000);
         first_sender.push(&pcm_frame(0));
-        first
-            .apply_media(
-                MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ),
-                true,
-                Arc::from(first_sender.next_packet().unwrap()),
-            )
-            .unwrap();
+        first.receive_media(
+            MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ),
+            Arc::from(first_sender.next_packet().unwrap()),
+        );
+        let started = now + Duration::from_millis(20);
+        first.handle_timeout(started).unwrap();
+        assert!(first.inbound.queued() > 0);
 
         let inbound = first.into_inbound();
         let mut second =
@@ -1531,18 +1561,16 @@ mod tests {
         for frame_index in 1..=4 {
             second_sender.push(&pcm_frame(frame_index));
             let packet: Arc<[u8]> = Arc::from(second_sender.next_packet().unwrap());
-            second
-                .apply_media(
-                    MediaTime::new(
-                        (frame_index as u64 - 1) * FRAME_SAMPLES,
-                        Frequency::FORTY_EIGHT_KHZ,
-                    ),
-                    true,
-                    packet.clone(),
-                )
-                .unwrap();
+            second.receive_media(
+                MediaTime::new(
+                    (frame_index as u64 - 1) * FRAME_SAMPLES,
+                    Frequency::FORTY_EIGHT_KHZ,
+                ),
+                packet.clone(),
+            );
             packets.push(packet);
         }
+        second.handle_timeout(started).unwrap();
         let expected = ahead_oracle(&packets)
             .into_iter()
             .flat_map(|quintet| [quintet[3], quintet[4]])
@@ -1561,11 +1589,11 @@ mod tests {
         pair.left.write_packet(&[0b0000_0001, 0xff]).unwrap();
 
         let datagram = take_rtp(&mut pair);
-        let error = pair.deliver(Side::Left, datagram).unwrap_err();
-        pair.harvest_events();
+        pair.deliver(Side::Left, datagram).unwrap();
+        pair.now += Duration::from_millis(20);
+        let error = pair.right.handle_timeout(pair.now).unwrap_err();
 
         assert!(matches!(error, Error::Audio(CodecError::InvalidPacket)));
-        assert!(media(&pair.right_events).is_empty());
         assert!(pair.right_playout.is_empty());
     }
 
@@ -2151,7 +2179,6 @@ mod tests {
                     for _ in 0..FRAMES_PER_BURST {
                         home.engine.push_samples(&frame)?;
                     }
-                    drain_playout(&mut home.playout);
                 }
                 self.run(Duration::from_millis(10) * FRAMES_PER_BURST)?;
             }

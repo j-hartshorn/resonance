@@ -6,8 +6,9 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::net::direct::{
-    BootstrapError, BootstrapResult, Diagnostic, DirectStatus, EndpointOutcome, IceState,
-    RejectReason, ReplyError, SocketKind, Stamped, WorkerError, WorkerErrorCategory, WorkerExit,
+    BootstrapError, BootstrapResult, Diagnostic, DirectCounters, DirectStatus, EndpointOutcome,
+    IceState, RejectReason, ReplyError, SocketKind, Stamped, WorkerError, WorkerErrorCategory,
+    WorkerExit,
 };
 
 pub(crate) const GIT_COMMIT: Option<&str> = option_env!("RESONANCE_GIT_COMMIT");
@@ -185,21 +186,19 @@ impl<W: io::Write> EventWriter<W> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stats(
-        &mut self,
-        now: Instant,
-        underruns: u64,
-        outbound_overflows: u64,
-        playout_overflows: u64,
-        malformed: u64,
-        stale: u64,
-        receive_errors: u64,
-        send_failures: u64,
-    ) -> io::Result<()> {
+    pub(crate) fn stats(&mut self, now: Instant, counters: DirectCounters) -> io::Result<()> {
+        let DirectCounters {
+            underruns,
+            outbound_overflows,
+            playout_overflows,
+            receive_errors,
+            send_failures,
+            concealed,
+            playout_delay_ms,
+        } = counters;
         writeln!(
             self.out,
-            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"malformed\":{malformed},\"stale\":{stale},\"receive_errors\":{receive_errors},\"send_failures\":{send_failures}}}",
+            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"receive_errors\":{receive_errors},\"send_failures\":{send_failures},\"concealed\":{concealed},\"playout_delay_ms\":{playout_delay_ms}}}",
             self.millis(now)
         )
     }
@@ -686,12 +685,21 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
-            writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
+            let counters = DirectCounters {
+                underruns: 1,
+                outbound_overflows: 2,
+                playout_overflows: 3,
+                receive_errors: 4,
+                send_failures: 5,
+                concealed: 6,
+                playout_delay_ms: 7,
+            };
+            writer.stats(start, counters).unwrap();
         }
         assert_eq!(
             buf,
             b"{\"event\":\"stats\",\"t\":0,\"underruns\":1,\"outbound_overflows\":2,\
-              \"playout_overflows\":3,\"malformed\":4,\"stale\":5,\"receive_errors\":6,\"send_failures\":7}\n"
+              \"playout_overflows\":3,\"receive_errors\":4,\"send_failures\":5,\"concealed\":6,\"playout_delay_ms\":7}\n"
         );
     }
 
@@ -1236,7 +1244,7 @@ mod tests {
             writer.peer_connected(start).unwrap();
             writer.peer_lost(start).unwrap();
             writer.peer_muted(start, true).unwrap();
-            writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
+            writer.stats(start, DirectCounters::default()).unwrap();
             writer
                 .diagnostics(&stamped(start, every_diagnostic_family()))
                 .unwrap();
@@ -1333,7 +1341,7 @@ mod tests {
         writer.peer_connected(start).unwrap();
         writer.peer_lost(start).unwrap();
         writer.flush().unwrap();
-        writer.stats(start, 1, 2, 3, 4, 5, 6, 7).unwrap();
+        writer.stats(start, DirectCounters::default()).unwrap();
         writer.flush().unwrap();
 
         assert_eq!(warnings.get(), 1);

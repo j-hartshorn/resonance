@@ -22,6 +22,8 @@ const OUTAGE_SOURCE_SECS: usize = 12;
 const BEFORE_OUTAGE: Duration = Duration::from_secs(2);
 const OUTAGE: Duration = Duration::from_secs(3);
 const RECOVERED_TAIL_SECS: usize = 3;
+const UNEVEN_NETWORK: &str = "tc qdisc add dev eth0 root netem delay 40ms 15ms loss 5%";
+const MOST_DROPOUTS: f32 = 0.02;
 const BUILD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OVERHEAD: Duration = Duration::from_secs(10);
@@ -370,7 +372,7 @@ fn unique_prefix() -> String {
 #[test]
 #[ignore = "requires Docker"]
 fn isolated_containers_exchange_direct_link_audio() {
-    if let Err(error) = run_isolated_direct_link(SOURCE_SECS, None) {
+    if let Err(error) = run_isolated_direct_link(SOURCE_SECS, Network::Steady) {
         panic!("isolated direct-link scenario failed: {error}");
     }
 }
@@ -382,7 +384,7 @@ fn call_survives_a_dropped_network_link() {
         start: "ip link set eth0 down",
         end: "ip link set eth0 up",
     };
-    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Some(outage)) {
+    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Network::Outage(outage)) {
         panic!("dropped-link scenario failed: {error}");
     }
 }
@@ -394,9 +396,24 @@ fn call_survives_temporarily_blocked_udp() {
         start: "iptables -A INPUT -p udp -j DROP && iptables -A OUTPUT -p udp -j DROP",
         end: "iptables -F",
     };
-    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Some(outage)) {
+    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Network::Outage(outage)) {
         panic!("blocked-UDP scenario failed: {error}");
     }
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn sound_stays_continuous_over_an_uneven_lossy_network() {
+    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Network::Uneven) {
+        panic!("uneven-network scenario failed: {error}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Network {
+    Steady,
+    Outage(Outage),
+    Uneven,
 }
 
 #[derive(Clone, Copy)]
@@ -405,12 +422,12 @@ struct Outage {
     end: &'static str,
 }
 
-fn run_isolated_direct_link(source_secs: usize, outage: Option<Outage>) -> Result<(), String> {
+fn run_isolated_direct_link(source_secs: usize, network: Network) -> Result<(), String> {
     let prefix = unique_prefix();
     let mut temp = TempDir::new(&prefix)?;
     let names = DockerNames::new(prefix);
     let mut guard = DockerGuard::new(names);
-    let outcome = match Scenario::new(&temp, &guard, source_secs, outage) {
+    let outcome = match Scenario::new(&temp, &guard, source_secs, network) {
         Ok(mut scenario) => match scenario.run() {
             Ok(()) => Ok(()),
             Err(error) => Err(format!("{error}\n{}", scenario.failure_diagnostics())),
@@ -531,7 +548,7 @@ impl Drop for DockerGuard {
 struct Scenario<'a> {
     guard: &'a DockerGuard,
     source_secs: usize,
-    outage: Option<Outage>,
+    network: Network,
     minter_dir: PathBuf,
     joiner_dir: PathBuf,
     minter_started: bool,
@@ -544,7 +561,7 @@ impl<'a> Scenario<'a> {
         temp: &TempDir,
         guard: &'a DockerGuard,
         source_secs: usize,
-        outage: Option<Outage>,
+        network: Network,
     ) -> Result<Self, String> {
         let minter_dir = temp.path().join("minter");
         let joiner_dir = temp.path().join("joiner");
@@ -555,7 +572,7 @@ impl<'a> Scenario<'a> {
         Ok(Self {
             guard,
             source_secs,
-            outage,
+            network,
             minter_dir,
             joiner_dir,
             minter_started: false,
@@ -647,8 +664,14 @@ impl<'a> Scenario<'a> {
             "containers did not receive distinct non-loopback IPv4 addresses".to_owned()
         })?;
 
-        if let Some(outage) = self.outage {
-            self.interrupt_joiner(outage, deadline)?;
+        match self.network {
+            Network::Steady => {}
+            Network::Outage(outage) => self.interrupt_joiner(outage, deadline)?,
+            Network::Uneven => {
+                self.wait_until_joined(deadline)?;
+                let joiner = &self.guard.names.joiner_container;
+                run_before_deadline(&["exec", joiner, "sh", "-c", UNEVEN_NETWORK], deadline)?;
+            }
         }
 
         let (minter_status, joiner_status) = wait_for_pair(
@@ -671,20 +694,36 @@ impl<'a> Scenario<'a> {
         if self.minter_dir.join("link").exists() {
             return Err("minter left its owned capability behind".to_owned());
         }
-        if self.outage.is_some() {
-            self.verify_recovery()?;
+        match self.network {
+            Network::Steady => {}
+            Network::Outage(_) => self.verify_recovery()?,
+            Network::Uneven => self.verify_continuous_sound()?,
+        }
+        Ok(())
+    }
+
+    fn wait_until_joined(&self, deadline: Instant) -> Result<(), String> {
+        while !contains_peer_connected(&self.joiner_dir.join("events.jsonl"))? {
+            if Instant::now() >= deadline {
+                return Err("joiner did not connect in time".to_owned());
+            }
+            sleep(POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    fn verify_continuous_sound(&self) -> Result<(), String> {
+        let sink = self.minter_dir.join("sink.wav");
+        let dropouts = dropout_share(&sink).map_err(|_| "could not read minter sink".to_owned())?;
+        if dropouts > MOST_DROPOUTS {
+            return Err(format!("{:.1}% of the sound dropped out", dropouts * 100.0));
         }
         Ok(())
     }
 
     fn interrupt_joiner(&self, outage: Outage, deadline: Instant) -> Result<(), String> {
         let joiner = &self.guard.names.joiner_container;
-        while !contains_peer_connected(&self.joiner_dir.join("events.jsonl"))? {
-            if Instant::now() >= deadline {
-                return Err("joiner did not connect before its outage".to_owned());
-            }
-            sleep(POLL_INTERVAL);
-        }
+        self.wait_until_joined(deadline)?;
         sleep(BEFORE_OUTAGE);
         run_before_deadline(&["exec", joiner, "sh", "-c", outage.start], deadline)?;
         sleep(OUTAGE);
@@ -847,7 +886,7 @@ fn media_send_failures_need_a_second_of_lost_frames() {
     for (count, expected) in [(9, false), (100, true)] {
         fs::write(
             &events,
-            format!("{{\"event\":\"stats\",\"t\":1000,\"send_failures\":{count}}}\n"),
+            format!("{{\"event\":\"stats\",\"send_failures\":{count},\"concealed\":0}}\n"),
         )
         .unwrap();
         assert_eq!(contains_media_send_failures(&events).unwrap(), expected);
@@ -861,7 +900,7 @@ fn contains_media_send_failures(path: &Path) -> Result<bool, String> {
     Ok(events
         .lines()
         .filter_map(|line| line.split_once("\"send_failures\":"))
-        .filter_map(|(_, rest)| rest.trim_end_matches('}').parse::<u64>().ok())
+        .filter_map(|(_, rest)| rest.split([',', '}']).next()?.parse::<u64>().ok())
         .any(|failures| failures >= 100))
 }
 
@@ -888,6 +927,47 @@ fn has_audible_tail(path: &Path, secs: usize) -> Result<bool, InvalidSink> {
     Ok(samples[tail..]
         .iter()
         .any(|sample| sample.abs() > AUDIBLE_FLOOR))
+}
+
+#[test]
+fn dropout_share_counts_quiet_moments_after_the_sound_settles() {
+    let dir = TempDir::new(&unique_prefix()).unwrap();
+    let sink = dir.file("sink.wav");
+    let mut samples = vec![0.0; RATE as usize];
+    samples.extend(std::iter::repeat_n(0.5, RATE as usize * 8));
+    write_stereo_sink(&sink, &samples);
+    assert_eq!(dropout_share(&sink).unwrap(), 0.0);
+
+    let hole = RATE as usize * 6;
+    samples[hole..hole + RATE as usize / 5].fill(0.0);
+    write_stereo_sink(&sink, &samples);
+    assert!(dropout_share(&sink).unwrap() > 0.02);
+}
+
+/// The share of 10 ms windows far quieter than usual, ignoring the first two and last one seconds
+/// of sound.
+fn dropout_share(path: &Path) -> Result<f32, InvalidSink> {
+    let samples = hound::WavReader::open(path)
+        .map_err(|_| InvalidSink)?
+        .into_samples::<f32>()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| InvalidSink)?;
+    let second = RATE as usize * 2;
+    let audible = |sample: &f32| sample.abs() > AUDIBLE_FLOOR;
+    let first = samples.iter().position(audible).ok_or(InvalidSink)? / 2 * 2;
+    let last = samples.iter().rposition(audible).ok_or(InvalidSink)?;
+    let settled = samples
+        .get(first + 2 * second..last.saturating_sub(second))
+        .ok_or(InvalidSink)?;
+    let levels: Vec<f32> = settled
+        .chunks_exact(second / 100)
+        .map(|window| window.iter().map(|sample| sample * sample).sum())
+        .collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f32::total_cmp);
+    let usual = *sorted.get(levels.len() / 2).ok_or(InvalidSink)?;
+    let quiet = levels.iter().filter(|&&level| level < usual / 16.0).count();
+    Ok(quiet as f32 / levels.len() as f32)
 }
 
 fn contains_peer_connected(path: &Path) -> Result<bool, String> {

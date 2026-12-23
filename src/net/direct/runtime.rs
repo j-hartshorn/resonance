@@ -217,7 +217,8 @@ struct PublishedState {
     connection: AtomicU8,
     local_muted: AtomicBool,
     peer_muted: AtomicBool,
-    gaps: AtomicU64,
+    concealed: AtomicU64,
+    playout_delay_ms: AtomicU64,
     receive_errors: AtomicU64,
     send_failures: AtomicU64,
     dropped_diagnostics: AtomicU64,
@@ -240,7 +241,8 @@ impl PublishedState {
             connection: AtomicU8::new(ConnectionState::Idle as u8),
             local_muted: AtomicBool::new(false),
             peer_muted: AtomicBool::new(false),
-            gaps: AtomicU64::new(0),
+            concealed: AtomicU64::new(0),
+            playout_delay_ms: AtomicU64::new(0),
             receive_errors: AtomicU64::new(0),
             send_failures: AtomicU64::new(0),
             dropped_diagnostics: AtomicU64::new(0),
@@ -297,7 +299,7 @@ impl PublishedState {
         self.interrupted.store(false, Ordering::Release);
         self.contacted.store(false, Ordering::Release);
         self.peer_muted.store(false, Ordering::Release);
-        self.gaps.store(0, Ordering::Release);
+        self.playout_delay_ms.store(0, Ordering::Release);
         self.error.store(0, Ordering::Release);
         self.local_seat
             .store(role.map_or(NO_SEAT, Role::local_seat), Ordering::Release);
@@ -561,8 +563,12 @@ impl DirectHandle {
         self.worker.as_ref().and_then(Handle::peer_address)
     }
 
-    pub(crate) fn gaps(&self) -> u64 {
-        self.worker.as_ref().map_or(0, Handle::gaps)
+    pub(crate) fn concealed(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::concealed)
+    }
+
+    pub(crate) fn playout_delay_ms(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::playout_delay_ms)
     }
 
     pub(crate) fn outbound_overflows(&self) -> u64 {
@@ -1112,8 +1118,12 @@ impl Handle {
             .flatten()
     }
 
-    pub(super) fn gaps(&self) -> u64 {
-        self.state.gaps.load(Ordering::Relaxed)
+    pub(super) fn concealed(&self) -> u64 {
+        self.state.concealed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn playout_delay_ms(&self) -> u64 {
+        self.state.playout_delay_ms.load(Ordering::Relaxed)
     }
 
     pub(super) fn outbound_overflows(&self) -> u64 {
@@ -3956,9 +3966,14 @@ impl<'a> Core<'a> {
     async fn handle_timeout(&mut self) -> Result<bool, WorkerError> {
         #[cfg(test)]
         self.record(RouteTrace::Timeout);
-        self.engine_mut()?
+        let engine = self.engine_mut()?;
+        engine
             .handle_timeout(Instant::now())
             .map_err(|_| error(WorkerErrorCategory::Engine))?;
+        let concealed = engine.take_concealed();
+        let delay = engine.playout_delay().as_millis() as u64;
+        self.state.concealed.fetch_add(concealed, Ordering::Relaxed);
+        self.state.playout_delay_ms.store(delay, Ordering::Relaxed);
         self.flush_engine().await
     }
 
@@ -4055,11 +4070,7 @@ impl<'a> Core<'a> {
                         muted,
                     });
                 }
-                EngineEvent::Media { contiguous, .. } => {
-                    if !contiguous {
-                        self.state.gaps.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                EngineEvent::Media { .. } => {}
                 EngineEvent::Closed if self.closing => {
                     self.publish_closed();
                     return Ok(false);
@@ -4909,6 +4920,13 @@ mod tests {
             .collect()
     }
 
+    fn take_played(playout: &mut HeapCons<[f32; 5]>, count: usize) -> Vec<[f32; 5]> {
+        wait_for(|| playout.occupied_len() >= count);
+        std::iter::from_fn(|| playout.try_pop())
+            .take(count)
+            .collect()
+    }
+
     fn shutdown_pair(left: Fixture, right: Fixture) {
         left.handle.shutdown().unwrap();
         let right_result = right.handle.shutdown();
@@ -5018,14 +5036,14 @@ mod tests {
         let first_expected = expected_ahead(&first);
         joiner.push_samples(&first).unwrap();
         joiner.finish().unwrap();
-        wait_for(|| playout.occupied_len() == first_expected.len());
         assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
+            take_played(&mut playout, first_expected.len()),
             first_expected
         );
         joiner.shutdown().value.unwrap();
 
         worker.retire_role().unwrap();
+        while playout.try_pop().is_some() {}
         assert_eq!(worker.connection(), ConnectionState::Idle);
         assert_eq!(worker.worker_thread_id(), thread_id);
         assert!(
@@ -5044,9 +5062,8 @@ mod tests {
         let second_expected = expected_ahead(&second);
         minter.push_samples(&second).unwrap();
         minter.finish().unwrap();
-        wait_for(|| playout.occupied_len() == second_expected.len());
         assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
+            take_played(&mut playout, second_expected.len()),
             second_expected
         );
         assert_eq!(worker.worker_thread_id(), thread_id);
@@ -5153,7 +5170,7 @@ mod tests {
         );
         assert!(worker.muted());
         assert!(!worker.peer_muted());
-        assert_eq!(worker.gaps(), 0);
+        assert_eq!(worker.concealed(), 0);
         assert_eq!(worker.worker_error(), None);
         assert!(worker.drain_events().is_empty());
         assert!(
@@ -5726,12 +5743,7 @@ mod tests {
         let expected = expected_ahead(&frame);
         joiner.push_samples(&frame).unwrap();
         joiner.finish().unwrap();
-        wait_for(|| minter_playout.occupied_len() == expected.len());
-
-        assert_eq!(
-            std::iter::from_fn(|| minter_playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(&mut minter_playout, expected.len()), expected);
         joiner.shutdown().value.unwrap();
         minter.shutdown().value.unwrap();
     }
@@ -6658,7 +6670,7 @@ mod tests {
 
     #[test]
     fn direct_handle_publishes_exact_state_seats_mute_counters_and_events() {
-        let (minter_input, _, minter_overflows) = direct_worker_input_with_playout(1);
+        let (minter_input, _, minter_overflows) = direct_worker_input_with_playout(1_400);
         let (mut minter, capability) = mint_loopback(minter_input).unwrap();
         let (joiner_input, _) = direct_worker_input();
         let mut joiner = join_loopback(joiner_input, &capability.uri()).unwrap();
@@ -6671,8 +6683,8 @@ mod tests {
         assert_eq!((joiner.local_seat(), joiner.peer_seat()), (1, 0));
         assert!(!minter.muted());
         assert!(!joiner.peer_muted());
-        assert_eq!(minter.gaps(), 0);
-        assert_eq!(joiner.gaps(), 0);
+        assert_eq!(minter.concealed(), 0);
+        assert_eq!(joiner.concealed(), 0);
         assert_eq!(minter.outbound_overflows(), 0);
         assert_eq!(joiner.playout_overflows(), 0);
         assert!(minter.drain_events().contains(&WorkerEvent::SecureReady {
@@ -6696,10 +6708,13 @@ mod tests {
             muted: true,
         }));
         joiner.set_muted(false).unwrap();
-        joiner.push_samples(&pcm_frame(0)).unwrap();
-        wait_for(|| minter.playout_overflows() == 447);
-        assert_eq!(minter_overflows.load(Ordering::Relaxed), 447);
-        assert_eq!(minter.gaps(), 0);
+        for frame in 0..3 {
+            joiner.push_samples(&pcm_frame(frame)).unwrap();
+        }
+        wait_for(|| minter.playout_overflows() == 3 * 480 - 32 - 1_400);
+        assert_eq!(minter_overflows.load(Ordering::Relaxed), 8);
+        assert_eq!(minter.concealed(), 0);
+        assert!(minter.playout_delay_ms() >= 29);
 
         joiner
             .push_samples(&vec![0.0; MIN_RING_CAPACITY + 137])
@@ -7058,11 +7073,7 @@ mod tests {
         }
         joiner.handle.finish().unwrap();
         let playout = minter.playout.as_mut().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-        let actual = std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>();
-
-        assert_eq!(actual, expected);
-        assert_eq!(minter.handle.gaps(), 0);
+        assert_eq!(take_played(playout, expected.len()), expected);
         assert_eq!(joiner.handle.outbound_overflows(), 0);
         assert_eq!(minter.handle.playout_overflows(), 0);
         shutdown_pair(joiner, minter);
@@ -7085,12 +7096,7 @@ mod tests {
 
         joiner.handle.push_samples(&frame).unwrap();
         let playout = minter.playout.as_mut().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-
-        assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(playout, expected.len()), expected);
         joiner
             .handle
             .state
@@ -7234,11 +7240,7 @@ mod tests {
         joiner.handle.push_samples(&frame).unwrap();
         joiner.handle.finish().unwrap();
         let playout = minter.playout.as_mut().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-        assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(playout, expected.len()), expected);
 
         shutdown_pair(joiner, minter);
     }
@@ -7523,21 +7525,16 @@ mod tests {
         joiner.handle.finish().unwrap();
         let playout = minter.playout.as_mut().unwrap();
         wait_for(|| !playout.is_empty());
-        while playout.try_pop().is_some() {}
 
         replace_attempts(&mut joiner.handle, &mut minter.handle).unwrap();
+        while playout.try_pop().is_some() {}
         negotiate(&joiner.handle, &minter.handle);
         wait_ready(&joiner.handle, &minter.handle);
         let fresh = pcm_frame(4);
         let expected = expected_ahead(&fresh);
         joiner.handle.push_samples(&fresh).unwrap();
         joiner.handle.finish().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-
-        assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(playout, expected.len()), expected);
         shutdown_pair(joiner, minter);
     }
 
@@ -7575,12 +7572,7 @@ mod tests {
         joiner.handle.push_samples(&fresh).unwrap();
         joiner.handle.finish().unwrap();
         let playout = minter.playout.as_mut().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-
-        assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(playout, expected.len()), expected);
         shutdown_pair(joiner, minter);
     }
 
@@ -7632,16 +7624,10 @@ mod tests {
                 count: fresh.len(),
             })
             .unwrap();
-        wait_for(|| {
-            replacement_playout.occupied_len() == expected.len()
-                || minter.connection() == ConnectionState::Failed
-        });
+        let played = take_played(&mut replacement_playout, expected.len());
 
         assert_eq!(minter.connection(), ConnectionState::SecureReady);
-        assert_eq!(
-            std::iter::from_fn(|| replacement_playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(played, expected);
         replacement.shutdown().value.unwrap();
         minter.shutdown().value.unwrap();
     }
@@ -7717,7 +7703,7 @@ mod tests {
         assert!(!joiner.handle.peer_muted());
         assert!(minter.handle.muted());
         assert!(!minter.handle.peer_muted());
-        assert_eq!(joiner.handle.gaps(), 0);
+        assert_eq!(joiner.handle.concealed(), 0);
         let mut stale_output = [1.0; 960];
         minter.renderer.as_mut().unwrap().render(&mut stale_output);
         assert_eq!(stale_output, [0.0; 960]);
@@ -7809,11 +7795,7 @@ mod tests {
         joiner.handle.finish().unwrap();
 
         let playout = minter.playout.as_mut().unwrap();
-        wait_for(|| playout.occupied_len() == expected.len());
-        assert_eq!(
-            std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(playout, expected.len()), expected);
         shutdown_pair(joiner, minter);
     }
 
@@ -8191,11 +8173,7 @@ mod tests {
         let expected = expected_ahead(&frame);
         joiner.push_samples(&frame).unwrap();
         joiner.finish().unwrap();
-        wait_for(|| minter_playout.occupied_len() == expected.len());
-        assert_eq!(
-            std::iter::from_fn(|| minter_playout.try_pop()).collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(take_played(&mut minter_playout, expected.len()), expected);
         drain_until(&mut joiner, &Diagnostic::ReplyContact { attempt: 0 });
         drain_until(&mut minter, &Diagnostic::ReplyAccepted { attempt: 0 });
         joiner.shutdown().value.unwrap();

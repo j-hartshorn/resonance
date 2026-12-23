@@ -10,8 +10,8 @@ use crate::headless::events::EventWriter;
 use crate::headless::sink::{Sink, SinkError};
 use crate::headless::source::Source;
 use crate::net::direct::{
-    Cleanup, ConnectionState, Diagnosed, DirectError, DirectHandle, FileError, MintedCapability,
-    PreparedMinter, ReplyCode, ReplyError, WorkerError, WorkerEvent, read_reply,
+    Cleanup, ConnectionState, Diagnosed, DirectCounters, DirectError, DirectHandle, FileError,
+    MintedCapability, PreparedMinter, ReplyCode, ReplyError, WorkerError, WorkerEvent, read_reply,
 };
 use crate::tuning::PLAYOUT_RING_MS;
 
@@ -381,13 +381,15 @@ fn write_stats<W: io::Write>(
 ) -> io::Result<()> {
     writer.stats(
         now,
-        underruns.load(Ordering::Relaxed),
-        handle.outbound_overflows(),
-        handle.playout_overflows(),
-        0,
-        0,
-        handle.receive_errors(),
-        handle.send_failures(),
+        DirectCounters {
+            underruns: underruns.load(Ordering::Relaxed),
+            outbound_overflows: handle.outbound_overflows(),
+            playout_overflows: handle.playout_overflows(),
+            receive_errors: handle.receive_errors(),
+            send_failures: handle.send_failures(),
+            concealed: handle.concealed(),
+            playout_delay_ms: handle.playout_delay_ms(),
+        },
     )?;
     writer.flush()
 }
@@ -1186,7 +1188,7 @@ mod tests {
         assert_eq!(
             writer.into_inner(),
             b"{\"event\":\"stats\",\"t\":0,\"underruns\":2,\"outbound_overflows\":0,\
-              \"playout_overflows\":0,\"malformed\":0,\"stale\":0,\"receive_errors\":3,\"send_failures\":0}\n"
+              \"playout_overflows\":0,\"receive_errors\":3,\"send_failures\":0,\"concealed\":0,\"playout_delay_ms\":0}\n"
         );
         handle.shutdown().value.unwrap();
     }
