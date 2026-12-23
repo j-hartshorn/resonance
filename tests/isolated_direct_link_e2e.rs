@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "isolated_direct_link/homes.rs"]
+mod homes;
+
 const CAPABILITY_PREFIX: &str = "resonance://join/";
 const IMAGE: &str = "resonance-isolated-direct-link-e2e";
 const RATE: u32 = 48_000;

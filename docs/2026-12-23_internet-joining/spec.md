@@ -1,6 +1,6 @@
 # Spec: Joining over the open internet
 
-> **Approved; Phase 1 in progress.** The reconnecting design was simplified during implementation: a lost call keeps its connection and waits, instead of starting numbered attempts.
+> **Approved; Phase 1 implemented.** The reconnecting design was simplified during implementation: a lost call keeps its connection and waits, instead of starting numbered attempts.
 
 ## Context
 
@@ -46,11 +46,12 @@ This delivers the fallback already settled in `docs/decisions.md`, decision 1: d
 
 A STUN request goes out from the UDP socket bound to the default-route address, and the public address it learns becomes one server-reflexive candidate whose base is that socket. It is not a new socket. The servers are `stun.cloudflare.com:3478` and `stun.l.google.com:19302`; two different answers suggest a strict router. Resonance parses these replies itself, because `is` accepts only authenticated ICE messages.
 
+- Headless runs ask only when `--reply` is given. The TUI starts asking in Phase 2.
 - The minter asks when minting. The joiner asks only once it needs a reply code, so a joiner that connects directly never contacts a STUN server.
 - Name lookup and both requests share a 2 s budget and never run on the UI thread. On failure the call continues with the addresses it has.
 - If the two servers report different addresses, the first server's answer is advertised and the strict-router warning is set.
 - While its link is waiting, the minter repeats the request every 15 s to keep the router's mapping open. The link is stale only when the same server later reports a different address from the one it gave for this link. The minter is then told to share a new link, and the next mint creates it, replacing the cached one even if the local addresses are unchanged. A missing reply is not a change.
-- Each side offers at most 8 host addresses and 1 public address. That is at most 72 distinct pairs, so no public route is discarded.
+- Each side offers at most 8 host addresses and 1 public address. That is at most 72 distinct pairs, so no public route is discarded. The other side's public address is tried first, because a code exists only when the private ones could not be dialled. With 8 addresses on each side, this cut connection time from 7.2 s to 1.1 s in the simulated homes.
 
 The STUN operator sees the user's public address and that a request was made, but nothing about the call.
 
@@ -117,7 +118,7 @@ The last case in the table cannot be avoided without a server or a forwarded por
 - **Minter:** while listening, `[r]` opens a paste editor. A failed attempt shows a message and leaves the link listening.
 - **Possible strict router:** the window adds "Your network may block direct calls". It is a warning, not a refusal.
 - **Headless:** `--reply FILE` works for both roles. A joiner writes its code there when one is needed. A minter reads one when it appears, reports a failed attempt as an event, and waits for a different code. Without `--reply`, an unreachable headless joiner exits `1` as today.
-- **Tests:** `--stun HOST:PORT` replaces both servers for headless and TUI runs, so no automated test contacts the internet.
+- **Tests:** `--stun HOST:PORT` replaces both servers, so no automated test contacts the internet.
 
 The reply code is handled like the link: clipboard, or an owner-only file, and never the session log. The log records STUN results, a suspected strict router, a stale link, and each reply code produced, accepted, refused with its reason, or failed.
 
@@ -152,7 +153,7 @@ Each phase is one PR.
 1. **Headless call between two homes.** An in-process test comes first. It goes from codes alone to two-way audio and control, through the production engine and SDP validation, copying nothing else between the peers, and covers a slow paste and a minute without network. Then come STUN discovery, link v2, reply codes through files, their log events, and the router topology below. *Demonstrable:* `just verify-topology` connects two headless peers behind separate routers.
 2. **The same call from the TUI.** Non-blocking join, both windows, reconnecting messages, a new code after the guest's address changes, replacing an interrupted guest, and the stale-link notice. *Demonstrable:* existing app test doubles drive both roles through copy, paste, cancel, expiry, refusal, retry, and reconnecting without audio devices. A manual run on this Mac connects the TUI to a headless peer in OrbStack.
 
-**Router topology.** Each home is a private Docker network behind its own router container. Private addresses are never routed between homes, and the test first proves that. All routers filter by address and port.
+**Router topology.** Each home is a network namespace behind its own router namespace, all inside one container, with coturn as the STUN server. Private addresses are never routed between homes, and the test first proves that. All routers filter by address and port.
 
 | Fixture | Mapping | Expected |
 | --- | --- | --- |
@@ -161,7 +162,7 @@ Each phase is one PR.
 | Friendly and strict | strict side changes port per destination | visible failure |
 | Strict and strict | both change port per destination | visible failure |
 
-Router UDP state expires after 30 s in every fixture. A separate check proves an unrefreshed mapping really does expire, so the delayed-paste test shows the refreshes and probes matter.
+Router UDP state expires after 30 s in every fixture. A separate check proves an unrefreshed mapping really does expire, and the delayed-paste test checks each router still remembers its own side. Linux reuses an expired port, so connecting alone would not prove the refresh works.
 
 **Optional check after Phase 1, not a delivery gate:** call this Mac from a GitHub-hosted runner over the real internet, with no Tailscale. This has not been tried, and hosted runners may sit behind strict routers. A failure there is evidence about that network, not automatically a defect.
 

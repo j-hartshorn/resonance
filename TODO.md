@@ -21,7 +21,9 @@ Deferred from the loopback peer audio slice (docs/2026-07-15_loopback-peer-audio
 - [x] Network: authenticated encryption + direct transport (delivered by docs/2026-07-24_secure-direct-link-webrtc/ - capability-authenticated signalling, ICE, DTLS-SRTP, and RTP)
 - [ ] Network: adaptive jitter buffer (the current direct link uses one-packet RTP reordering plus the fixed 30 ms playout prebuffer)
 - [ ] Network: packet loss concealment + per-gap silence insertion (the current direct link counts a gap and decodes the following packet immediately, without PLC, FEC, or retransmission; 5% loss with 40 ms ± 15 ms delay caused 248 underruns in about 30 s)
-- [ ] Network: NAT traversal and relay (the current direct link advertises IPv4 host candidates only; add STUN, mapped candidates, or an E2EE-compatible TURN-style relay when the real-networks rung needs them)
+- [x] Network: headless calls between ordinary homes (STUN and one pasted reply code; docs/2026-12-23_internet-joining/)
+- [ ] Network: reply codes in the TUI, including a new code after the guest's address changes and replacing an interrupted guest (Phase 2 of the same spec)
+- [ ] Network: router port mapping or an E2EE-compatible TURN-style relay for strict networks that reply codes cannot cross
 - [ ] Network: playout delay grows after every interruption and never shrinks (after one 3 s outage one side ended about 150 ms further behind, then overflowed the 250 ms ring; each underrun refills the 30 ms prebuffer without dropping late audio)
 - [ ] Network: voice activity detection (an unmuted direct link sends continuously)
 - [ ] Network: more than two peers - full mesh, roster, and per-peer connection state

@@ -80,12 +80,13 @@ fn rebuild(media: &PeerMedia, credentials: &IceCreds, mids: &Mids, setup: &str) 
         format!("a=setup:{setup}"),
     ];
     let candidates = media.candidates().enumerate().map(|(index, address)| {
-        let (kind, preference) = if index < media.hosts().len() {
-            ("typ host", 126_u32)
+        // Codes exist because the private addresses could not be dialled, so ICE tries the public one first.
+        let (kind, rank) = if index < media.hosts().len() {
+            ("typ host", index as u32 + 1)
         } else {
-            ("typ srflx raddr 0.0.0.0 rport 0", 100)
+            ("typ srflx raddr 0.0.0.0 rport 0", 0)
         };
-        let priority = preference << 24 | (65_535 - index as u32) << 8 | 255;
+        let priority = 126_u32 << 24 | (65_535 - rank) << 8 | 255;
         format!(
             "a=candidate:{index} 1 udp {priority} {} {} {kind} ufrag {ufrag}",
             address.ip(),

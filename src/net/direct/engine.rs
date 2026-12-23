@@ -664,7 +664,7 @@ mod tests {
     use crate::audio::convolve::Convolver;
     use crate::audio::playback::{LiveCore, crossfade_frames, live_core};
     use crate::net::direct::capability::Capability;
-    use crate::net::direct::peer_media::PeerMedia;
+    use crate::net::direct::peer_media::{MAX_HOSTS, PeerMedia};
     use crate::net::direct::reply::{self, Reply};
     use crate::net::peer_audio::{InboundInput, InboundRenderer, OutboundSender};
     use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
@@ -1801,6 +1801,9 @@ mod tests {
         let mut engine = Engine::new(now, role, options, 48_000, inbound).unwrap();
         let (host, public) = (host.parse().unwrap(), public.parse().unwrap());
         assert!(engine.add_local_candidate(host).unwrap());
+        for spare in spare_hosts(host) {
+            assert!(engine.add_local_candidate(spare.into()).unwrap());
+        }
         engine.add_public_candidate(public, host).unwrap();
         Home {
             engine,
@@ -1810,6 +1813,16 @@ mod tests {
             allowed: Vec::new(),
             events: Vec::new(),
         }
+    }
+
+    // Fills the address limit, so the public route must survive ICE's pair limit.
+    fn spare_hosts(host: SocketAddr) -> impl Iterator<Item = SocketAddrV4> {
+        let SocketAddr::V4(host) = host else {
+            panic!("IPv4 expected")
+        };
+        let [a, b, c, _] = host.ip().octets();
+        (1..MAX_HOSTS as u8)
+            .map(move |spare| SocketAddrV4::new([a, b, c, 100 + spare].into(), host.port()))
     }
 
     fn v4(address: &str) -> SocketAddrV4 {
@@ -1824,9 +1837,11 @@ mod tests {
         fn paste_after(delay: Duration, tamper: impl FnOnce(PeerMedia, Role) -> PeerMedia) -> Self {
             let tamper = std::cell::RefCell::new(Some(tamper));
             let media = |role, identity: &Identity, (host, public)| {
+                let hosts = std::iter::once(v4(host))
+                    .chain(spare_hosts(v4(host).into()))
+                    .collect();
                 let media =
-                    PeerMedia::new(vec![v4(host)], Some(v4(public)), identity.fingerprint())
-                        .unwrap();
+                    PeerMedia::new(hosts, Some(v4(public)), identity.fingerprint()).unwrap();
                 match role {
                     Role::Joiner => tamper.borrow_mut().take().unwrap()(media, role),
                     Role::Minter => media,
@@ -1927,8 +1942,10 @@ mod tests {
                     (&mut self.minter, &mut self.joiner)
                 };
                 for transmit in from.engine.take_transmits() {
-                    assert_eq!(transmit.source, from.host, "sends leave the bound socket");
-                    if !self.connected || transmit.destination != to.public {
+                    if !self.connected
+                        || transmit.source != from.host
+                        || transmit.destination != to.public
+                    {
                         continue;
                     }
                     from.allowed.push((to.public, self.now));

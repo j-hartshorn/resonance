@@ -5,7 +5,7 @@ How we verify the app end to end. This sits on top of, not instead of, unit test
 ## The three seams
 
 1. **Offline audio renderer.** `resonance --input-file FILE... --render-to OUTPUT` drives the production spatial renderer at 48 kHz, faster than real time and without audio hardware. `tests/cli.rs` verifies the binary frontend with time-separated noise voices rendered through the real BRIRs: output must be right-dominant and then left-dominant by per-window channel energy, stay inside the peak ceiling, and have the exact padded length. Decode and output failures, multi-input ordering, and render modes are covered at the renderer and CLI seams. The echo path is composed in process: an app-level test feeds rendered playback back as delayed microphone echo through `App::frame` and asserts attenuation.
-2. **Secure direct headless mode.** `resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE)` exchanges a file capability, authenticates signalling, establishes DTLS-SRTP, and carries Opus audio without the TUI or audio hardware. The source is a mono WAV paced in real time at its native rate. The optional sink is a 48 kHz stereo WAV containing exactly what the output device would have received, including leading silence. This remains a concrete test frontend rather than a general source/sink trait pair.
+2. **Secure direct headless mode.** `resonance --headless --source FILE [--sink FILE] [--events FILE] (--mint-link FILE | --join-link FILE) [--reply FILE [--stun HOST:PORT]]` exchanges a file capability, authenticates signalling, establishes DTLS-SRTP, and carries Opus audio without the TUI or audio hardware. The source is a mono WAV paced in real time at its native rate. The optional sink is a 48 kHz stereo WAV containing exactly what the output device would have received, including leading silence. This remains a concrete test frontend rather than a general source/sink trait pair.
 3. **Structured event log.** JSON-lines via `--events` records `link_minted`, `seat_assigned`, `peer_connected`, `peer_lost`, `peer_muted`, and per-second `stats`, each with integer milliseconds since process start. `seat_assigned` is emitted immediately before `peer_connected`, with minter seat `0` and joiner seat `1`. Stats contain monotonic underrun, outbound-overflow, playout-overflow, malformed, stale, receive-error, and send-failure counters. A failed send is a lost packet, so `send_failures` can rise while a call continues. Capabilities and signalling secrets never enter events or diagnostics.
 
 ## Local commands and gates
@@ -80,7 +80,7 @@ The failure scenario uses independent processes plus a minimal test-side RSB1 cl
 
 Every pre-readiness failure checks that no seat or peer is announced and no non-silent samples are rendered. Every child has a deadline and is reaped. Full capability URIs, Base64url secrets, and hexadecimal secrets are excluded from stdout, stderr, and events.
 
-Production discovery advertises up to sixteen usable IPv4 host addresses. The runtime binds a distinct TCP/UDP pair per address, omits an address if either bind fails, and fails setup if none remain. SDP carries every retained host candidate, and the selected transmit source determines the exact socket. This supports loopback and directly reachable LAN routes without wildcard-source ambiguity.
+Production discovery advertises up to eight usable IPv4 host addresses, with the default route first and loopback only when there is nothing else. The runtime binds a distinct TCP/UDP pair per address, omits an address if either bind fails, and fails setup if none remain. SDP carries every retained host candidate, and the selected transmit source determines the exact socket. This supports loopback and directly reachable LAN routes without wildcard-source ambiguity.
 
 ## Isolated-host topology E2E
 
@@ -89,6 +89,17 @@ Production discovery advertises up to sixteen usable IPv4 host addresses. The ru
 The image build is bounded to 15 minutes and each other Docker control or cleanup command to 30 seconds. Each call's deadline is its source length plus 10 seconds. It starts immediately before the minter container starts and ends after both peer containers exit; image build and topology setup are outside that call bound.
 
 Two outage scenarios interrupt the joiner's network for three seconds mid-call, once by taking its interface down and once by dropping its UDP with `iptables`. Each requires media sends to have failed, both peers to exit cleanly, and both to hear the other again in the last three seconds. The image therefore carries `iproute2` and `iptables`, and the joiner container runs with `NET_ADMIN`.
+
+### Two homes behind routers
+
+`tests/isolated_direct_link/homes.rs` proves joining by reply code. One privileged container runs `homes.sh`, which builds two homes in network namespaces, each behind its own router, with coturn as the public address server. Routers drop unsolicited traffic, silently discard private addresses, and forget UDP state after 30 seconds. The test carries the link and reply code between the homes as a person would. The scenarios are:
+
+- two friendly routers connect with one pasted code, and both sides hear each other;
+- a code pasted after 60 seconds connects through two layers of router, with both router mappings still alive and an unrefreshed one gone;
+- a strict router on one or both sides makes the attempt fail after 10 seconds, with the link still listening;
+- a call resumes after the guest is offline for 60 seconds, with nothing copied again.
+
+Every scenario first proves that neither home can reach the other directly, and last that no code or key reached a log. "Strict" means the router picks a new public port for each destination. These fixtures do not claim to cover every real router.
 
 This layer deliberately does not claim detailed audio, event ordering, timing, admission, redaction, arbitrary physical networks, or general Internet behaviour. Those detailed product contracts remain with `tests/direct_link_e2e.rs` and focused tests; the optional physical-LAN diagnostic below examines the user's actual environment.
 
@@ -145,6 +156,10 @@ done
 ```
 
 The `resonance-isolated-direct-link-e2e` image may remain as normal Docker build cache.
+
+## Joining over the internet
+
+Add `--reply FILE` on both hosts when they cannot reach each other directly. If no endpoint in the link answers, the joiner writes a reply code to its file and waits up to 10 minutes. Copy that file to the minter's `--reply` path and the call connects. `--reply` makes each side ask a public STUN server for its own public address: Cloudflare and Google by default, or the one given by `--stun`. Without `--reply`, no outside server is contacted. The TUI does not offer reply codes yet.
 
 ## Optional physical-LAN diagnostic
 
