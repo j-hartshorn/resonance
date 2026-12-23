@@ -14,10 +14,14 @@ const CAPABILITY_PREFIX: &str = "resonance://join/";
 const IMAGE: &str = "resonance-isolated-direct-link-e2e";
 const RATE: u32 = 48_000;
 const AUDIBLE_FLOOR: f32 = 1.0e-6;
-const SOURCE_FRAMES: usize = RATE as usize * 5;
+const SOURCE_SECS: usize = 5;
+const OUTAGE_SOURCE_SECS: usize = 12;
+const BEFORE_OUTAGE: Duration = Duration::from_secs(2);
+const OUTAGE: Duration = Duration::from_secs(3);
+const RECOVERED_TAIL_SECS: usize = 3;
 const BUILD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
-const CALL_DEADLINE: Duration = Duration::from_secs(15);
+const CALL_OVERHEAD: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[test]
@@ -358,17 +362,47 @@ fn unique_prefix() -> String {
 #[test]
 #[ignore = "requires Docker"]
 fn isolated_containers_exchange_direct_link_audio() {
-    if let Err(error) = run_isolated_direct_link() {
+    if let Err(error) = run_isolated_direct_link(SOURCE_SECS, None) {
         panic!("isolated direct-link scenario failed: {error}");
     }
 }
 
-fn run_isolated_direct_link() -> Result<(), String> {
+#[test]
+#[ignore = "requires Docker"]
+fn call_survives_a_dropped_network_link() {
+    let outage = Outage {
+        start: "ip link set eth0 down",
+        end: "ip link set eth0 up",
+    };
+    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Some(outage)) {
+        panic!("dropped-link scenario failed: {error}");
+    }
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn call_survives_temporarily_blocked_udp() {
+    let outage = Outage {
+        start: "iptables -A INPUT -p udp -j DROP && iptables -A OUTPUT -p udp -j DROP",
+        end: "iptables -F",
+    };
+    if let Err(error) = run_isolated_direct_link(OUTAGE_SOURCE_SECS, Some(outage)) {
+        panic!("blocked-UDP scenario failed: {error}");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Outage {
+    start: &'static str,
+    end: &'static str,
+}
+
+fn run_isolated_direct_link(source_secs: usize, outage: Option<Outage>) -> Result<(), String> {
     let prefix = unique_prefix();
     let mut temp = TempDir::new(&prefix)?;
     let names = DockerNames::new(prefix);
     let mut guard = DockerGuard::new(names);
-    let outcome = match Scenario::new(&temp, &guard) {
+    let outcome = match Scenario::new(&temp, &guard, source_secs, outage) {
         Ok(mut scenario) => match scenario.run() {
             Ok(()) => Ok(()),
             Err(error) => Err(format!("{error}\n{}", scenario.failure_diagnostics())),
@@ -488,6 +522,8 @@ impl Drop for DockerGuard {
 
 struct Scenario<'a> {
     guard: &'a DockerGuard,
+    source_secs: usize,
+    outage: Option<Outage>,
     minter_dir: PathBuf,
     joiner_dir: PathBuf,
     minter_started: bool,
@@ -496,15 +532,22 @@ struct Scenario<'a> {
 }
 
 impl<'a> Scenario<'a> {
-    fn new(temp: &TempDir, guard: &'a DockerGuard) -> Result<Self, String> {
+    fn new(
+        temp: &TempDir,
+        guard: &'a DockerGuard,
+        source_secs: usize,
+        outage: Option<Outage>,
+    ) -> Result<Self, String> {
         let minter_dir = temp.path().join("minter");
         let joiner_dir = temp.path().join("joiner");
         fs::create_dir(&minter_dir).map_err(|_| "could not create minter directory".to_owned())?;
         fs::create_dir(&joiner_dir).map_err(|_| "could not create joiner directory".to_owned())?;
-        write_source(&minter_dir.join("source.wav"), 440.0)?;
-        write_source(&joiner_dir.join("source.wav"), 1000.0)?;
+        write_source(&minter_dir.join("source.wav"), 440.0, source_secs)?;
+        write_source(&joiner_dir.join("source.wav"), 1000.0, source_secs)?;
         Ok(Self {
             guard,
+            source_secs,
+            outage,
             minter_dir,
             joiner_dir,
             minter_started: false,
@@ -548,7 +591,8 @@ impl<'a> Scenario<'a> {
             "/peer/link",
         ];
         self.minter_started = true;
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline =
+            Instant::now() + Duration::from_secs(self.source_secs as u64) + CALL_OVERHEAD;
         run_before_deadline(&minter_args, deadline)?;
 
         let minter_ip = container_ipv4(&self.guard.names.minter_container, deadline)?;
@@ -570,6 +614,8 @@ impl<'a> Scenario<'a> {
             "--detach",
             "--name",
             &self.guard.names.joiner_container,
+            "--cap-add",
+            "NET_ADMIN",
             "--network",
             &self.guard.names.network,
             "--mount",
@@ -593,6 +639,10 @@ impl<'a> Scenario<'a> {
             "containers did not receive distinct non-loopback IPv4 addresses".to_owned()
         })?;
 
+        if let Some(outage) = self.outage {
+            self.interrupt_joiner(outage, deadline)?;
+        }
+
         let (minter_status, joiner_status) = wait_for_pair(
             &self.guard.names.minter_container,
             &self.guard.names.joiner_container,
@@ -612,6 +662,38 @@ impl<'a> Scenario<'a> {
             .map_err(|_| "joiner sink lacks finite non-silent peer audio".to_owned())?;
         if self.minter_dir.join("link").exists() {
             return Err("minter left its owned capability behind".to_owned());
+        }
+        if self.outage.is_some() {
+            self.verify_recovery()?;
+        }
+        Ok(())
+    }
+
+    fn interrupt_joiner(&self, outage: Outage, deadline: Instant) -> Result<(), String> {
+        let joiner = &self.guard.names.joiner_container;
+        while !contains_peer_connected(&self.joiner_dir.join("events.jsonl"))? {
+            if Instant::now() >= deadline {
+                return Err("joiner did not connect before its outage".to_owned());
+            }
+            sleep(POLL_INTERVAL);
+        }
+        sleep(BEFORE_OUTAGE);
+        run_before_deadline(&["exec", joiner, "sh", "-c", outage.start], deadline)?;
+        sleep(OUTAGE);
+        run_before_deadline(&["exec", joiner, "sh", "-c", outage.end], deadline)?;
+        Ok(())
+    }
+
+    fn verify_recovery(&self) -> Result<(), String> {
+        if !contains_media_send_failures(&self.joiner_dir.join("events.jsonl"))? {
+            return Err("the outage did not make any joiner media sends fail".to_owned());
+        }
+        for (role, dir) in [("minter", &self.minter_dir), ("joiner", &self.joiner_dir)] {
+            if !has_audible_tail(&dir.join("sink.wav"), RECOVERED_TAIL_SECS)
+                .map_err(|_| format!("could not read {role} sink"))?
+            {
+                return Err(format!("{role} heard nothing after the outage"));
+            }
         }
         Ok(())
     }
@@ -695,7 +777,7 @@ fn mount_argument(peer_dir: &Path) -> String {
 fn run_before_deadline(args: &[&str], deadline: Instant) -> Result<DockerOutput, String> {
     let timeout = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| "isolated call exceeded its 15-second deadline".to_owned())?;
+        .ok_or_else(|| "isolated call exceeded its deadline".to_owned())?;
     run_docker(args, timeout.min(DOCKER_TIMEOUT))
 }
 
@@ -725,7 +807,7 @@ fn wait_for_file(path: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
             Err(_) => return Err("could not read minter capability".to_owned()),
         }
         if Instant::now() >= deadline {
-            return Err("minter did not publish its capability within 15 seconds".to_owned());
+            return Err("minter did not publish its capability before the deadline".to_owned());
         }
         sleep(POLL_INTERVAL);
     }
@@ -750,6 +832,56 @@ fn wait_for_pair(minter: &str, joiner: &str, deadline: Instant) -> Result<(i32, 
     Ok((minter_status, joiner_status))
 }
 
+#[test]
+fn media_send_failures_need_a_second_of_lost_frames() {
+    let dir = TempDir::new(&unique_prefix()).unwrap();
+    let events = dir.file("events.jsonl");
+    for (count, expected) in [(9, false), (100, true)] {
+        fs::write(
+            &events,
+            format!("{{\"event\":\"stats\",\"t\":1000,\"send_failures\":{count}}}\n"),
+        )
+        .unwrap();
+        assert_eq!(contains_media_send_failures(&events).unwrap(), expected);
+    }
+}
+
+// Unroutable loopback candidates fail a handful of sends in every call; an outage fails 100 a second.
+fn contains_media_send_failures(path: &Path) -> Result<bool, String> {
+    let events =
+        fs::read_to_string(path).map_err(|_| "could not read peer event log".to_owned())?;
+    Ok(events
+        .lines()
+        .filter_map(|line| line.split_once("\"send_failures\":"))
+        .filter_map(|(_, rest)| rest.trim_end_matches('}').parse::<u64>().ok())
+        .any(|failures| failures >= 100))
+}
+
+#[test]
+fn audible_tail_ignores_sound_before_the_tail() {
+    let dir = TempDir::new(&unique_prefix()).unwrap();
+    let recovered = dir.file("recovered.wav");
+    let lost = dir.file("lost.wav");
+    let second = vec![0.0; RATE as usize * 2];
+    write_stereo_sink(&recovered, &[second.as_slice(), &[0.5, 0.5]].concat());
+    write_stereo_sink(&lost, &[&[0.5, 0.5], second.as_slice()].concat());
+
+    assert!(has_audible_tail(&recovered, 1).unwrap());
+    assert!(!has_audible_tail(&lost, 1).unwrap());
+}
+
+fn has_audible_tail(path: &Path, secs: usize) -> Result<bool, InvalidSink> {
+    let samples = hound::WavReader::open(path)
+        .map_err(|_| InvalidSink)?
+        .into_samples::<f32>()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| InvalidSink)?;
+    let tail = samples.len().saturating_sub(secs * RATE as usize * 2);
+    Ok(samples[tail..]
+        .iter()
+        .any(|sample| sample.abs() > AUDIBLE_FLOOR))
+}
+
 fn contains_peer_connected(path: &Path) -> Result<bool, String> {
     fs::read_to_string(path)
         .map(|events| {
@@ -760,7 +892,7 @@ fn contains_peer_connected(path: &Path) -> Result<bool, String> {
         .map_err(|_| "could not read peer event log".to_owned())
 }
 
-fn write_source(path: &Path, hz: f32) -> Result<(), String> {
+fn write_source(path: &Path, hz: f32, secs: usize) -> Result<(), String> {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: RATE,
@@ -769,7 +901,7 @@ fn write_source(path: &Path, hz: f32) -> Result<(), String> {
     };
     let mut writer = hound::WavWriter::create(path, spec)
         .map_err(|_| "could not create peer source WAV".to_owned())?;
-    for frame in 0..SOURCE_FRAMES {
+    for frame in 0..RATE as usize * secs {
         writer
             .write_sample(0.45 * (TAU * hz * frame as f32 / RATE as f32).sin())
             .map_err(|_| "could not write peer source WAV".to_owned())?;

@@ -86,7 +86,9 @@ Production discovery advertises up to sixteen usable IPv4 host addresses. The ru
 
 `tests/isolated_direct_link_e2e.rs` builds the current release checkout with `--locked` in Linux, then runs the unmodified headless binary in two separate network namespaces on one private Docker bridge. It verifies distinct non-loopback IPv4 addresses, independently matches the minter's capability endpoint to its bridge address, observes `peer_connected` for both peers, requires bounded clean exits and finite non-silent WAVs in both directions, and cleans the owned link plus test containers, network, and temporary directory.
 
-The image build is bounded to 15 minutes and each other Docker control or cleanup command to 30 seconds. The 15-second call deadline starts immediately before the minter container starts and ends after both peer containers exit; image build and topology setup are outside that call bound.
+The image build is bounded to 15 minutes and each other Docker control or cleanup command to 30 seconds. Each call's deadline is its source length plus 10 seconds. It starts immediately before the minter container starts and ends after both peer containers exit; image build and topology setup are outside that call bound.
+
+Two outage scenarios interrupt the joiner's network for three seconds mid-call, once by taking its interface down and once by dropping its UDP with `iptables`. Each requires media sends to have failed, both peers to exit cleanly, and both to hear the other again in the last three seconds. The image therefore carries `iproute2` and `iptables`, and the joiner container runs with `NET_ADMIN`.
 
 This layer deliberately does not claim detailed audio, event ordering, timing, admission, redaction, arbitrary physical networks, or general Internet behaviour. Those detailed product contracts remain with `tests/direct_link_e2e.rs` and focused tests; the optional physical-LAN diagnostic below examines the user's actual environment.
 

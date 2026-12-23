@@ -10,7 +10,7 @@ RUN cargo build --release --locked
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends libasound2 \
+    && apt-get install --yes --no-install-recommends iproute2 iptables libasound2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/resonance /usr/local/bin/resonance
 ENTRYPOINT ["/usr/local/bin/resonance"]
