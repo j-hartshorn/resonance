@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::capability::Capability;
-use super::diagnostic::Diagnostic;
+use super::diagnostic::{Diagnosed, Stamped};
 use super::runtime::{
     ConnectionState, DirectError, DirectHandle, JoinError as RuntimeJoinError, SessionInput,
-    WorkerError, start_idle,
+    WorkerError, WorkerEvent, start_idle,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +119,7 @@ pub(crate) struct DirectCounters {
     pub(crate) underruns: u64,
     pub(crate) outbound_overflows: u64,
     pub(crate) playout_overflows: u64,
+    pub(crate) receive_errors: u64,
 }
 
 impl DirectStatus {
@@ -157,9 +158,10 @@ trait WorkerPort {
     fn worker_error(&self) -> Option<WorkerError>;
     fn outbound_overflows(&self) -> u64;
     fn playout_overflows(&self) -> u64;
-    fn drain_events(&mut self);
-    fn drain_diagnostics(&mut self) -> Vec<Diagnostic>;
-    fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
+    fn receive_errors(&self) -> u64;
+    fn drain_events(&mut self) -> Vec<WorkerEvent>;
+    fn drain_diagnostics(&mut self) -> Vec<Stamped>;
+    fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>>;
 }
 
 struct RuntimeWorker(DirectHandle);
@@ -230,15 +232,19 @@ impl WorkerPort for RuntimeWorker {
         self.0.playout_overflows()
     }
 
-    fn drain_events(&mut self) {
-        self.0.drain_events();
+    fn receive_errors(&self) -> u64 {
+        self.0.receive_errors()
     }
 
-    fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+    fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        self.0.drain_events()
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<Stamped> {
         self.0.drain_diagnostics()
     }
 
-    fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
+    fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>> {
         self.0.shutdown()
     }
 }
@@ -400,6 +406,7 @@ pub(crate) struct DirectSession {
     role: ApplicationRole,
     cached_uri: Option<String>,
     underruns: Arc<AtomicU64>,
+    events: Vec<WorkerEvent>,
 }
 
 impl DirectSession {
@@ -425,6 +432,7 @@ impl DirectSession {
             role: ApplicationRole::Idle,
             cached_uri: None,
             underruns: Arc::new(AtomicU64::new(0)),
+            events: Vec::new(),
         }
     }
 
@@ -527,7 +535,7 @@ impl DirectSession {
 
     pub(crate) fn status(&mut self) -> DirectStatus {
         let worker = self.worker.as_mut().expect("session worker remains owned");
-        worker.drain_events();
+        self.events.extend(worker.drain_events());
         let now = self.recovery.now();
         let retry_target =
             update_recovery(&mut self.role, worker.as_ref(), self.recovery.as_mut(), now);
@@ -543,7 +551,11 @@ impl DirectSession {
         project_status(&self.role, worker.status())
     }
 
-    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+    pub(crate) fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Stamped> {
         self.worker
             .as_mut()
             .expect("session worker remains owned")
@@ -556,10 +568,11 @@ impl DirectSession {
             underruns: self.underruns.load(Ordering::Relaxed),
             outbound_overflows: worker.outbound_overflows(),
             playout_overflows: worker.playout_overflows(),
+            receive_errors: worker.receive_errors(),
         }
     }
 
-    pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
+    pub(crate) fn shutdown(mut self) -> Diagnosed<Result<(), WorkerError>> {
         self.worker
             .take()
             .expect("session worker remains owned")
@@ -707,6 +720,7 @@ mod tests {
     use crate::audio::brir::Brirs;
     use crate::audio::playback::live_core;
     use crate::net::direct::capability::Capability;
+    use crate::net::direct::diagnostic::{Diagnostic, WorkerExit};
     use crate::net::direct::runtime::{JoinError, join_loopback};
 
     use super::*;
@@ -738,6 +752,8 @@ mod tests {
         shutdown_result: Result<(), WorkerError>,
         outbound_overflows: u64,
         playout_overflows: u64,
+        receive_errors: u64,
+        events: Vec<WorkerEvent>,
     }
 
     impl Default for FakeState {
@@ -765,6 +781,8 @@ mod tests {
                 shutdown_result: Ok(()),
                 outbound_overflows: 0,
                 playout_overflows: 0,
+                receive_errors: 0,
+                events: Vec::new(),
             }
         }
     }
@@ -852,6 +870,10 @@ mod tests {
 
         fn shutdowns(&self) -> usize {
             self.0.lock().unwrap().shutdowns
+        }
+
+        fn publish(&self, event: WorkerEvent) {
+            self.0.lock().unwrap().events.push(event);
         }
 
         fn fail_shutdown(&self, error: WorkerError) {
@@ -957,18 +979,24 @@ mod tests {
             self.0.lock().unwrap().playout_overflows
         }
 
-        fn drain_events(&mut self) {
-            self.0.lock().unwrap().drains += 1;
+        fn receive_errors(&self) -> u64 {
+            self.0.lock().unwrap().receive_errors
         }
 
-        fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        fn drain_events(&mut self) -> Vec<WorkerEvent> {
+            let mut state = self.0.lock().unwrap();
+            state.drains += 1;
+            std::mem::take(&mut state.events)
+        }
+
+        fn drain_diagnostics(&mut self) -> Vec<Stamped> {
             Vec::new()
         }
 
-        fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
+        fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>> {
             let mut state = self.0.lock().unwrap();
             state.shutdowns += 1;
-            state.shutdown_result
+            state.shutdown_result.into()
         }
     }
 
@@ -1050,6 +1078,7 @@ mod tests {
             let mut state = fake.0.lock().unwrap();
             state.outbound_overflows = 5;
             state.playout_overflows = 7;
+            state.receive_errors = 9;
         }
         underruns.fetch_add(1, Ordering::Relaxed);
 
@@ -1059,6 +1088,7 @@ mod tests {
                 underruns: 4,
                 outbound_overflows: 5,
                 playout_overflows: 7,
+                receive_errors: 9,
             }
         );
     }
@@ -1463,6 +1493,7 @@ mod tests {
             fake.fail_attempt(WorkerError {
                 category,
                 message: "pre-ready redial failed",
+                errno: None,
             });
             assert!(matches!(session.status(), DirectStatus::Redialling { .. }));
             assert_eq!(fake.join_activations(), 2);
@@ -1484,6 +1515,7 @@ mod tests {
         fake.fail_attempt(WorkerError {
             category: super::super::runtime::WorkerErrorCategory::Timeout,
             message: "direct secure readiness timed out",
+            errno: None,
         });
 
         assert!(matches!(session.status(), DirectStatus::TimedOut { .. }));
@@ -1679,6 +1711,26 @@ mod tests {
     }
 
     #[test]
+    fn status_keeps_drained_worker_events_until_the_frontend_takes_them() {
+        let (mut session, fake) = fake_session([]);
+        let ready = WorkerEvent::SecureReady {
+            attempt_id: 4,
+            local_seat: 0,
+            peer_seat: 1,
+            peer_muted: false,
+        };
+        let closed = WorkerEvent::Closed { attempt_id: 4 };
+
+        fake.publish(ready);
+        session.status();
+        fake.publish(closed);
+        session.status();
+
+        assert_eq!(session.drain_events(), [ready, closed]);
+        assert!(session.drain_events().is_empty());
+    }
+
+    #[test]
     fn media_and_worker_lifetime_mute_are_forwarded_while_idle() {
         let (mut session, fake) = fake_session([]);
 
@@ -1702,6 +1754,7 @@ mod tests {
         let error = WorkerError {
             category: super::super::runtime::WorkerErrorCategory::Protocol,
             message: "private worker failure",
+            errno: None,
         };
         fake.fail_media(error);
 
@@ -1715,10 +1768,11 @@ mod tests {
         let worker_error = WorkerError {
             category: super::super::runtime::WorkerErrorCategory::Io,
             message: "direct datagram I/O failed",
+            errno: None,
         };
         fake.fail_shutdown(worker_error);
 
-        assert_eq!(session.shutdown(), Err(worker_error));
+        assert_eq!(session.shutdown().value, Err(worker_error));
         assert_eq!(fake.shutdowns(), 1);
     }
 
@@ -1768,7 +1822,7 @@ mod tests {
         assert!(!session.status().mint_enabled());
         assert_eq!(session.mint(), Err(MintError::SecurelyConnected));
 
-        joiner.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
         wait_for(|| {
             session.status()
                 == DirectStatus::Relistening {
@@ -1777,7 +1831,12 @@ mod tests {
         });
         assert_eq!(session.mint().unwrap(), original);
 
-        session.shutdown().unwrap();
+        let Diagnosed { value, diagnostics } = session.shutdown();
+        value.unwrap();
+        assert_eq!(
+            diagnostics.last().map(|stamped| &stamped.diagnostic),
+            Some(&Diagnostic::WorkerExit(WorkerExit::Shutdown))
+        );
         assert!(
             TcpStream::connect_timeout(&endpoint.into(), Duration::from_millis(100)).is_err(),
             "original listener survived session shutdown"

@@ -26,7 +26,7 @@ use headless::events::{
 };
 use headless::sink::Sink;
 use headless::source::Source;
-use net::direct::{Diagnosed, Diagnostic};
+use net::direct::{Diagnosed, Stamped};
 use tuning::{PLAYOUT_RING_MS, fft_length, samples_at_rate};
 
 #[tokio::main(flavor = "current_thread")]
@@ -215,8 +215,8 @@ async fn run_direct_headless(
     }
 }
 
-fn write_setup_diagnostics<W: io::Write>(events: &mut EventWriter<W>, diagnostics: &[Diagnostic]) {
+fn write_setup_diagnostics<W: io::Write>(events: &mut EventWriter<W>, diagnostics: &[Stamped]) {
     let _ = events
-        .diagnostics(Instant::now(), diagnostics)
+        .diagnostics(diagnostics)
         .and_then(|()| events.flush());
 }

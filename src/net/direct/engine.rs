@@ -14,6 +14,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
 
 use super::Role;
 use super::control::{self, Message};
+use super::diagnostic::IceState;
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 use crate::audio::codec;
 use crate::net::peer_audio::{InboundRenderer, OutboundSender};
@@ -23,6 +24,16 @@ const FRAME_SAMPLES: u64 = 480;
 
 fn opus_pt() -> Pt {
     111.into()
+}
+
+fn ice_state(state: IceConnectionState) -> IceState {
+    match state {
+        IceConnectionState::New => IceState::New,
+        IceConnectionState::Checking => IceState::Checking,
+        IceConnectionState::Connected => IceState::Connected,
+        IceConnectionState::Completed => IceState::Completed,
+        IceConnectionState::Disconnected => IceState::Disconnected,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +95,7 @@ pub(super) enum EngineEvent {
         peer_address: SocketAddr,
     },
     PeerMuted(bool),
+    IceState(IceState),
     Media {
         time: MediaTime,
         contiguous: bool,
@@ -439,13 +451,16 @@ impl Engine {
             }
             Event::ChannelClose(_) if self.closing => Ok(EventEffect::None),
             Event::ChannelClose(_) => Err(Error::Control),
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected)
-                if self.closing || self.receiving_close_notify =>
-            {
-                Ok(EventEffect::None)
-            }
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                Err(Error::Control)
+            Event::IceConnectionStateChange(state) => {
+                self.events.push(EngineEvent::IceState(ice_state(state)));
+                if state == IceConnectionState::Disconnected
+                    && !self.closing
+                    && !self.receiving_close_notify
+                {
+                    Err(Error::Control)
+                } else {
+                    Ok(EventEffect::None)
+                }
             }
             Event::MediaData(data)
                 if self.ready && Some(data.mid) == self.audio_mid && data.pt == opus_pt() =>

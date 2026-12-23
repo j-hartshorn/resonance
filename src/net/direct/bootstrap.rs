@@ -1,5 +1,5 @@
 use super::capability::Capability;
-use super::diagnostic::{BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome};
+use super::diagnostic::{BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome, Stamped};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
@@ -950,7 +950,7 @@ impl Joiner {
                         EndpointOutcome::Failed(error)
                     }
                 };
-                diagnostics.push(Diagnostic::JoinEndpoint { endpoint, outcome });
+                diagnostics.push(Stamped::now(Diagnostic::JoinEndpoint { endpoint, outcome }));
             }
             if let Some(error) = ready_failure {
                 (Err(error), failed_result(error))
@@ -963,7 +963,7 @@ impl Joiner {
             }
         };
         // Endpoints without a join_endpoint line were cancelled when the winner answered.
-        diagnostics.push(Diagnostic::BootstrapResult(result));
+        diagnostics.push(Stamped::now(Diagnostic::BootstrapResult(result)));
         Diagnosed { value, diagnostics }
     }
 
@@ -1451,6 +1451,7 @@ impl From<io::Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::diagnostic::unstamped;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::duplex;
@@ -2203,7 +2204,7 @@ mod tests {
             "authenticated answer"
         );
         assert_eq!(
-            diagnostics,
+            unstamped(&diagnostics),
             [
                 Diagnostic::JoinEndpoint {
                     endpoint: refused,
@@ -2237,6 +2238,7 @@ mod tests {
         let Diagnosed { value, diagnostics } = test_joiner(capability.clone())
             .offer("offer".to_owned())
             .await;
+        let diagnostics = unstamped(&diagnostics);
 
         assert!(matches!(value, Err(Error::Connect)));
         let endpoints = capability.endpoints();

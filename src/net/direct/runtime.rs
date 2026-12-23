@@ -39,12 +39,13 @@ use super::bootstrap::{
     ReservationLease,
 };
 use super::capability::{Capability, Cleanup, FileError, MAX_URI_LEN};
-use super::diagnostic::{Diagnosed, Diagnostic, SocketKind};
+use super::diagnostic::{Diagnosed, Diagnostic, SocketKind, Stamped, WorkerExit};
 use super::engine::{DatagramErrorClass, Engine, EngineEvent};
 use super::sdp::{self, ValidatedAnswer, ValidatedOffer};
 
 const COMMAND_SAMPLE_CHUNK: usize = 2048;
 const EVENT_RING_CAPACITY: usize = 64;
+const DIAGNOSTIC_RING_CAPACITY: usize = 256;
 const RECEIVE_BUFFER_LEN: usize = 64 * 1024;
 const MAX_ADDRESSES: usize = 16;
 
@@ -81,6 +82,7 @@ pub(crate) enum WorkerErrorCategory {
 pub(crate) struct WorkerError {
     pub(crate) category: WorkerErrorCategory,
     pub(crate) message: &'static str,
+    pub(crate) errno: Option<i32>,
 }
 
 impl fmt::Display for WorkerError {
@@ -158,6 +160,8 @@ struct PublishedState {
     local_muted: AtomicBool,
     peer_muted: AtomicBool,
     gaps: AtomicU64,
+    receive_errors: AtomicU64,
+    dropped_diagnostics: AtomicU64,
     error: AtomicU8,
     local_seat: AtomicU8,
     peer_seat: AtomicU8,
@@ -175,6 +179,8 @@ impl PublishedState {
             local_muted: AtomicBool::new(false),
             peer_muted: AtomicBool::new(false),
             gaps: AtomicU64::new(0),
+            receive_errors: AtomicU64::new(0),
+            dropped_diagnostics: AtomicU64::new(0),
             error: AtomicU8::new(0),
             local_seat: AtomicU8::new(NO_SEAT),
             peer_seat: AtomicU8::new(NO_SEAT),
@@ -373,7 +379,7 @@ pub(crate) struct DirectHandle {
     worker: Option<Handle>,
     signalling: Option<SignallingThread>,
     capability: Option<Capability>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Stamped>,
 }
 
 impl DirectHandle {
@@ -441,6 +447,10 @@ impl DirectHandle {
         self.worker.as_ref().map_or(0, Handle::playout_overflows)
     }
 
+    pub(crate) fn receive_errors(&self) -> u64 {
+        self.worker.as_ref().map_or(0, Handle::receive_errors)
+    }
+
     pub(crate) fn worker_error(&self) -> Option<WorkerError> {
         self.worker.as_ref().and_then(Handle::worker_error)
     }
@@ -451,8 +461,13 @@ impl DirectHandle {
             .map_or_else(Vec::new, Handle::drain_events)
     }
 
-    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
-        std::mem::take(&mut self.diagnostics)
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Stamped> {
+        let mut diagnostics = std::mem::take(&mut self.diagnostics);
+        if let Some(worker) = self.worker.as_mut() {
+            diagnostics.extend(worker.drain_diagnostics());
+        }
+        diagnostics.sort_by_key(|stamped| stamped.at);
+        diagnostics
     }
 
     pub(crate) fn stop_signalling(&mut self) -> Result<(), WorkerError> {
@@ -487,7 +502,9 @@ impl DirectHandle {
                 self.signalling = Some(signalling);
                 self.capability = Some(capability.clone());
                 self.diagnostics
-                    .push(Diagnostic::LinkEndpoints(capability.endpoints().to_vec()));
+                    .push(Stamped::now(Diagnostic::LinkEndpoints(
+                        capability.endpoints().to_vec(),
+                    )));
                 Ok(MintedCapability { capability })
             }
             Err(error) => {
@@ -508,8 +525,9 @@ impl DirectHandle {
         {
             return Err(JoinError::SecurelyConnected);
         }
-        self.diagnostics
-            .push(Diagnostic::JoinStarted(capability.endpoints().to_vec()));
+        self.diagnostics.push(Stamped::now(Diagnostic::JoinStarted(
+            capability.endpoints().to_vec(),
+        )));
         let Diagnosed {
             value: sockets,
             diagnostics,
@@ -573,6 +591,15 @@ impl DirectHandle {
     }
 
     #[cfg(test)]
+    pub(crate) fn inject_receive_errors(
+        &self,
+        errno: i32,
+        count: usize,
+    ) -> Result<(), WorkerError> {
+        self.worker()?.inject_receive_errors(errno, count)
+    }
+
+    #[cfg(test)]
     fn worker_thread_id(&self) -> std::thread::ThreadId {
         self.worker
             .as_ref()
@@ -582,8 +609,12 @@ impl DirectHandle {
             .id()
     }
 
-    pub(crate) fn shutdown(mut self) -> Result<(), WorkerError> {
-        self.shutdown_inner()
+    pub(crate) fn shutdown(mut self) -> Diagnosed<Result<(), WorkerError>> {
+        let value = self.shutdown_inner();
+        Diagnosed {
+            value,
+            diagnostics: self.drain_diagnostics(),
+        }
     }
 
     fn worker(&self) -> Result<&Handle, WorkerError> {
@@ -600,7 +631,11 @@ impl DirectHandle {
 
     fn shutdown_inner(&mut self) -> Result<(), WorkerError> {
         let signalling_result = self.stop_signalling();
-        let worker_result = self.worker.take().map_or(Ok(()), Handle::shutdown);
+        let worker_result = self.worker.take().map_or(Ok(()), |mut worker| {
+            let result = worker.shutdown_inner();
+            self.diagnostics.extend(worker.drain_diagnostics());
+            result
+        });
         signalling_result.and(worker_result)
     }
 }
@@ -615,6 +650,7 @@ pub(super) struct Handle {
     capture: HeapProd<f32>,
     commands: UnboundedSender<Command>,
     events: HeapCons<WorkerEvent>,
+    diagnostics: HeapCons<Stamped>,
     state: Arc<PublishedState>,
     one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
     outbound_overflows: Arc<AtomicU64>,
@@ -738,6 +774,10 @@ impl Handle {
         self.playout_overflows.load(Ordering::Relaxed)
     }
 
+    pub(super) fn receive_errors(&self) -> u64 {
+        self.state.receive_errors.load(Ordering::Relaxed)
+    }
+
     pub(super) fn worker_error(&self) -> Option<WorkerError> {
         self.state.error()
     }
@@ -757,6 +797,17 @@ impl Handle {
 
     pub(super) fn drain_events(&mut self) -> Vec<WorkerEvent> {
         collect_event_batch(std::iter::from_fn(|| self.events.try_pop()))
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<Stamped> {
+        let mut diagnostics: Vec<_> = std::iter::from_fn(|| self.diagnostics.try_pop())
+            .take(DIAGNOSTIC_RING_CAPACITY)
+            .collect();
+        let dropped = self.state.dropped_diagnostics.swap(0, Ordering::AcqRel);
+        if dropped > 0 {
+            diagnostics.push(Stamped::now(Diagnostic::LogDropped(dropped)));
+        }
+        diagnostics
     }
 
     fn arm_one_session(&self) -> Result<OneSessionControl, WorkerError> {
@@ -906,6 +957,16 @@ impl Handle {
     #[cfg(test)]
     fn trigger_fatal_io(&self) -> Result<(), WorkerError> {
         self.send(Command::TriggerFatalIo)
+    }
+
+    #[cfg(test)]
+    fn inject_receive_errors(&self, errno: i32, count: usize) -> Result<(), WorkerError> {
+        self.send(Command::InjectReceiveErrors { errno, count })
+    }
+
+    #[cfg(test)]
+    fn flood_diagnostics(&self, count: usize) -> Result<(), WorkerError> {
+        self.request_value(|reply| Command::FloodDiagnostics { count, reply })
     }
 
     #[cfg(test)]
@@ -1123,6 +1184,16 @@ enum Command {
     TriggerFatalIo,
     #[cfg(test)]
     InvalidateAudioSender,
+    #[cfg(test)]
+    InjectReceiveErrors {
+        errno: i32,
+        count: usize,
+    },
+    #[cfg(test)]
+    FloodDiagnostics {
+        count: usize,
+        reply: SyncSender<Result<(), WorkerError>>,
+    },
     Shutdown(SyncSender<Result<(), WorkerError>>),
 }
 
@@ -1185,6 +1256,8 @@ fn start_inner(
     let outbound_overflows = Arc::new(AtomicU64::new(0));
     let (capture_producer, capture_consumer) = HeapRb::<f32>::new(MIN_RING_CAPACITY).split();
     let (event_producer, event_consumer) = HeapRb::<WorkerEvent>::new(EVENT_RING_CAPACITY).split();
+    let (mut diagnostic_producer, diagnostic_consumer) =
+        HeapRb::<Stamped>::new(DIAGNOSTIC_RING_CAPACITY).split();
     let (command_sender, command_receiver) = unbounded_channel();
     let (startup_sender, startup_receiver) = sync_channel(1);
     let panic_state = state.clone();
@@ -1200,6 +1273,7 @@ fn start_inner(
                     capture_consumer,
                     command_receiver,
                     event_producer,
+                    &mut diagnostic_producer,
                     thread_state,
                     thread_one_session_occupancy,
                     startup_sender,
@@ -1207,9 +1281,15 @@ fn start_inner(
                     trace,
                 )
             }));
-            if result.is_err() {
+            let exit = result.unwrap_or_else(|_| {
                 panic_state.fail(error(WorkerErrorCategory::Panic));
-            }
+                WorkerExit::Panic
+            });
+            push_diagnostic(
+                &mut diagnostic_producer,
+                &panic_state,
+                Diagnostic::WorkerExit(exit),
+            );
         })
         .map_err(|_| error(WorkerErrorCategory::Configuration))?;
 
@@ -1231,6 +1311,7 @@ fn start_inner(
         capture: capture_producer,
         commands: command_sender,
         events: event_consumer,
+        diagnostics: diagnostic_consumer,
         state,
         one_session_occupancy,
         outbound_overflows,
@@ -1246,7 +1327,7 @@ pub(crate) struct PreparedMinter {
     worker: Handle,
     listeners: Vec<StdTcpListener>,
     capability: Capability,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Stamped>,
 }
 
 impl PreparedMinter {
@@ -1272,7 +1353,7 @@ impl PreparedMinter {
         })
     }
 
-    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+    pub(crate) fn drain_diagnostics(&mut self) -> Vec<Stamped> {
         std::mem::take(&mut self.diagnostics)
     }
 
@@ -1303,7 +1384,7 @@ impl PreparedMinter {
     fn finish_activation(
         worker: Handle,
         capability: Capability,
-        diagnostics: Vec<Diagnostic>,
+        diagnostics: Vec<Stamped>,
         signalling: Result<SignallingThread, DirectError>,
     ) -> Result<DirectHandle, DirectError> {
         match signalling {
@@ -1379,9 +1460,9 @@ pub(crate) fn prepare_mint(
         Ok(prepared) => prepared,
         Err(value) => return Err(Diagnosed { value, diagnostics }),
     };
-    diagnostics.push(Diagnostic::LinkEndpoints(
+    diagnostics.push(Stamped::now(Diagnostic::LinkEndpoints(
         prepared.capability.endpoints().to_vec(),
-    ));
+    )));
     prepared.diagnostics = diagnostics;
     let minted = MintedCapability {
         capability: prepared.capability.clone(),
@@ -1430,7 +1511,7 @@ pub(crate) fn join(input: SessionInput, uri: &str) -> Result<DirectHandle, Diagn
         Ok(()) => Ok(handle),
         Err(value) => Err(Diagnosed {
             value,
-            diagnostics: handle.drain_diagnostics(),
+            diagnostics: handle.shutdown().diagnostics,
         }),
     }
 }
@@ -1734,11 +1815,12 @@ fn run_thread(
     capture: HeapCons<f32>,
     commands: UnboundedReceiver<Command>,
     events: HeapProd<WorkerEvent>,
+    diagnostics: &mut HeapProd<Stamped>,
     state: Arc<PublishedState>,
     one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
     startup: SyncSender<Result<(), WorkerError>>,
     #[cfg(test)] trace: Option<Trace>,
-) {
+) -> WorkerExit {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -1749,7 +1831,7 @@ fn run_thread(
             let startup_error = error(WorkerErrorCategory::Configuration);
             state.fail(startup_error);
             let _ = startup.send(Err(startup_error));
-            return;
+            return WorkerExit::Error(startup_error);
         }
     };
 
@@ -1759,6 +1841,7 @@ fn run_thread(
             capture,
             commands,
             events,
+            diagnostics,
             state.clone(),
             one_session_occupancy,
             #[cfg(test)]
@@ -1770,21 +1853,35 @@ fn run_thread(
             Err(startup_error) => {
                 state.fail(startup_error);
                 let _ = startup.send(Err(startup_error));
-                return;
+                return WorkerExit::Error(startup_error);
             }
         };
         if startup.send(Ok(())).is_err() {
             let _ = core.close().await;
-            return;
+            return WorkerExit::Shutdown;
         }
-        if let Err(worker_error) = core.run().await {
-            core.publish_failure(worker_error);
-            let _ = core.close().await;
+        match core.run().await {
+            Ok(()) => WorkerExit::Shutdown,
+            Err(worker_error) => {
+                core.publish_failure(worker_error);
+                let _ = core.close().await;
+                WorkerExit::Error(worker_error)
+            }
         }
-    });
+    })
 }
 
-struct Core {
+fn push_diagnostic(
+    diagnostics: &mut HeapProd<Stamped>,
+    state: &PublishedState,
+    diagnostic: Diagnostic,
+) {
+    if diagnostics.try_push(Stamped::now(diagnostic)).is_err() {
+        state.dropped_diagnostics.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Core<'a> {
     sockets: Vec<UdpSocket>,
     local_addresses: Vec<SocketAddr>,
     remote_candidates: Vec<SocketAddr>,
@@ -1796,6 +1893,8 @@ struct Core {
     capture: HeapCons<f32>,
     commands: UnboundedReceiver<Command>,
     events: HeapProd<WorkerEvent>,
+    diagnostics: &'a mut HeapProd<Stamped>,
+    seen_receive_errors: Vec<(AttemptId, Option<i32>, SocketAddr)>,
     state: Arc<PublishedState>,
     engine: Option<Box<Engine>>,
     inbound: Option<InboundRenderer>,
@@ -1810,15 +1909,18 @@ struct Core {
     closing: bool,
     #[cfg(test)]
     trace: Option<Trace>,
+    #[cfg(test)]
+    injected_receive_errors: std::collections::VecDeque<i32>,
 }
 
-impl Core {
+impl<'a> Core<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn new(
         input: WorkerInput,
         capture: HeapCons<f32>,
         commands: UnboundedReceiver<Command>,
         events: HeapProd<WorkerEvent>,
+        diagnostics: &'a mut HeapProd<Stamped>,
         state: Arc<PublishedState>,
         one_session_occupancy: Arc<Mutex<Option<Occupancy>>>,
         #[cfg(test)] trace: Option<Trace>,
@@ -1842,6 +1944,8 @@ impl Core {
             capture,
             commands,
             events,
+            diagnostics,
+            seen_receive_errors: Vec::new(),
             state,
             engine: None,
             inbound: Some(inbound),
@@ -1856,6 +1960,8 @@ impl Core {
             closing: false,
             #[cfg(test)]
             trace,
+            #[cfg(test)]
+            injected_receive_errors: std::collections::VecDeque::new(),
         };
         Ok(core)
     }
@@ -2002,7 +2108,9 @@ impl Core {
                 self.expire_readiness().await?;
                 continue;
             }
-            let wake = if matches!(
+            let wake = if let Some(wake) = self.injected_receive_error() {
+                wake
+            } else if matches!(
                 self.state.connection(),
                 ConnectionState::Closed | ConnectionState::Failed
             ) || self.engine.is_none()
@@ -2066,10 +2174,14 @@ impl Core {
                             .await
                     }
                 }
-                Wake::Datagram((_, Err(io_error))) if is_candidate_route_error(&io_error) => {
+                Wake::Datagram((socket_index, Err(io_error))) => {
+                    let ignored = is_candidate_route_error(&io_error);
+                    self.record_receive_error(socket_index, &io_error, ignored);
+                    if !ignored {
+                        return Err(io_failure(&io_error));
+                    }
                     Ok(true)
                 }
-                Wake::Datagram((_, Err(_))) => return Err(error(WorkerErrorCategory::Io)),
                 Wake::Timeout => {
                     if self.reservation_expired() {
                         self.retire_to_dormant().await.map(|()| true)
@@ -2084,6 +2196,23 @@ impl Core {
                 return Ok(());
             }
         }
+    }
+
+    #[cfg(test)]
+    fn injected_receive_error(&mut self) -> Option<Wake> {
+        if self.sockets.is_empty() {
+            return None;
+        }
+        let errno = self.injected_receive_errors.pop_front()?;
+        Some(Wake::Datagram((
+            0,
+            Err(io::Error::from_raw_os_error(errno)),
+        )))
+    }
+
+    #[cfg(not(test))]
+    fn injected_receive_error(&mut self) -> Option<Wake> {
+        None
     }
 
     fn reservation_expired(&self) -> bool {
@@ -2152,6 +2281,22 @@ impl Core {
                 Ok(false)
             }
             Command::SetMuted { role_id, muted } => self.set_muted(role_id, muted).await,
+            #[cfg(test)]
+            Command::InjectReceiveErrors { errno, count } => {
+                self.injected_receive_errors
+                    .extend(std::iter::repeat_n(errno, count));
+                Ok(true)
+            }
+            #[cfg(test)]
+            Command::FloodDiagnostics { count, reply } => {
+                for _ in 0..count {
+                    self.diagnose(Diagnostic::DtlsConnected {
+                        attempt: self.attempt_id,
+                    });
+                }
+                let _ = reply.send(Ok(()));
+                Ok(true)
+            }
             command => self.handle_role_command(command).await,
         }
     }
@@ -2255,7 +2400,7 @@ impl Core {
                 let mut result = ValidatedOffer::parse(&offer)
                     .map_err(|_| error(WorkerErrorCategory::Signalling))
                     .and_then(|validated| {
-                        self.remote_candidates = candidate_set(validated.candidate_addresses())?;
+                        self.set_remote_candidates(candidate_set(validated.candidate_addresses())?);
                         self.engine_mut()?
                             .accept_offer(validated)
                             .map_err(|_| error(WorkerErrorCategory::Engine))
@@ -2288,8 +2433,9 @@ impl Core {
                         ValidatedAnswer::parse(&answer)
                             .map_err(|_| error(WorkerErrorCategory::Signalling))
                             .and_then(|validated| {
-                                self.remote_candidates =
-                                    candidate_set(validated.candidate_addresses())?;
+                                self.set_remote_candidates(candidate_set(
+                                    validated.candidate_addresses(),
+                                )?);
                                 self.engine_mut()?
                                     .accept_answer(validated)
                                     .map_err(|_| error(WorkerErrorCategory::Engine))
@@ -2375,6 +2521,10 @@ impl Core {
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
+            #[cfg(test)]
+            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
+                unreachable!()
+            }
         }
     }
 
@@ -2472,6 +2622,10 @@ impl Core {
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
+            #[cfg(test)]
+            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
+                unreachable!()
+            }
         }
     }
 
@@ -2574,6 +2728,10 @@ impl Core {
             | Command::RetireRole(_)
             | Command::RetireRoleUnlessSecure(_)
             | Command::Shutdown(_) => unreachable!(),
+            #[cfg(test)]
+            Command::InjectReceiveErrors { .. } | Command::FloodDiagnostics { .. } => {
+                unreachable!()
+            }
         }
     }
 
@@ -2690,7 +2848,44 @@ impl Core {
             }
             self.flush_engine().await?;
         }
+        self.diagnose_local_candidates();
         Ok(())
+    }
+
+    fn diagnose_local_candidates(&mut self) {
+        self.diagnose(Diagnostic::LocalCandidates {
+            attempt: self.attempt_id,
+            addresses: self.local_addresses.clone(),
+        });
+    }
+
+    fn set_remote_candidates(&mut self, remote_candidates: Vec<SocketAddr>) {
+        self.diagnose(Diagnostic::RemoteCandidates {
+            attempt: self.attempt_id,
+            addresses: remote_candidates.clone(),
+        });
+        self.remote_candidates = remote_candidates;
+    }
+
+    fn record_receive_error(&mut self, socket_index: usize, io_error: &io::Error, ignored: bool) {
+        self.state.receive_errors.fetch_add(1, Ordering::Relaxed);
+        let attempt_id = self.attempt_id;
+        self.seen_receive_errors
+            .retain(|(attempt, ..)| *attempt == attempt_id);
+        let key = (
+            attempt_id,
+            io_error.raw_os_error(),
+            self.local_addresses[socket_index],
+        );
+        if !self.seen_receive_errors.contains(&key) {
+            self.seen_receive_errors.push(key);
+            self.diagnose(Diagnostic::ReceiveError {
+                attempt: self.role.map(|_| attempt_id),
+                local: key.2,
+                errno: key.1,
+                ignored,
+            });
+        }
     }
 
     async fn handle_timeout(&mut self) -> Result<bool, WorkerError> {
@@ -2763,7 +2958,13 @@ impl Core {
         let events = self.engine_mut()?.take_events();
         for event in events {
             match event {
-                EngineEvent::DtlsConnected { .. } => {}
+                EngineEvent::DtlsConnected { .. } => self.diagnose(Diagnostic::DtlsConnected {
+                    attempt: self.attempt_id,
+                }),
+                EngineEvent::IceState(state) => self.diagnose(Diagnostic::IceState {
+                    attempt: self.attempt_id,
+                    state,
+                }),
                 EngineEvent::SecureReady {
                     local_seat,
                     peer_seat,
@@ -2876,7 +3077,8 @@ impl Core {
                 return Err(RejectReason::LocalSetup);
             }
         };
-        self.remote_candidates = remote_candidates;
+        self.diagnose_local_candidates();
+        self.set_remote_candidates(remote_candidates);
         self.lease = Some(lease);
         self.readiness_deadline = Some(lease.deadline());
         self.engine = Some(engine);
@@ -2973,6 +3175,12 @@ impl Core {
             .connection
             .store(ConnectionState::SecureReady as u8, Ordering::Release);
         self.state.publish_capture_admission(self.attempt_id);
+        self.diagnose(Diagnostic::SecureReady {
+            attempt: self.attempt_id,
+            local_seat: ready.local_seat,
+            peer_seat: ready.peer_seat,
+            peer: ready.peer_address,
+        });
         self.publish(WorkerEvent::SecureReady {
             attempt_id: self.attempt_id,
             local_seat: ready.local_seat,
@@ -3092,6 +3300,10 @@ impl Core {
         self.occupancy = None;
         self.pending_ready = None;
         self.state.fail(worker_error);
+        self.diagnose(Diagnostic::AttemptFailed {
+            attempt: self.attempt_id,
+            error: worker_error,
+        });
         self.publish(WorkerEvent::Failed {
             attempt_id: self.attempt_id,
             error: worker_error,
@@ -3113,6 +3325,10 @@ impl Core {
 
     fn publish(&mut self, event: WorkerEvent) {
         let _ = self.events.try_push(event);
+    }
+
+    fn diagnose(&mut self, diagnostic: Diagnostic) {
+        push_diagnostic(self.diagnostics, &self.state, diagnostic);
     }
 
     fn engine_ref(&self) -> Result<&Engine, WorkerError> {
@@ -3235,17 +3451,17 @@ fn bind_socket_pairs(
 fn bind_each<T>(
     addresses: Vec<Ipv4Addr>,
     bind: impl Fn(Ipv4Addr) -> Result<T, (SocketKind, io::Error)>,
-) -> (Vec<T>, Vec<Diagnostic>) {
-    let mut diagnostics = vec![Diagnostic::Addresses(addresses.clone())];
+) -> (Vec<T>, Vec<Stamped>) {
+    let mut diagnostics = vec![Stamped::now(Diagnostic::Addresses(addresses.clone()))];
     let mut bound = Vec::new();
     for address in addresses {
         match bind(address) {
             Ok(item) => bound.push(item),
-            Err((socket, error)) => diagnostics.push(Diagnostic::BindFailed {
+            Err((socket, error)) => diagnostics.push(Stamped::now(Diagnostic::BindFailed {
                 address,
                 socket,
                 errno: error.raw_os_error(),
-            }),
+            })),
         }
     }
     (bound, diagnostics)
@@ -3296,7 +3512,8 @@ fn classify_send_result(
         {
             Ok(())
         }
-        _ => Err(error(WorkerErrorCategory::Io)),
+        Err(io_error) => Err(io_failure(&io_error)),
+        Ok(_) => Err(error(WorkerErrorCategory::Io)),
     }
 }
 
@@ -3358,7 +3575,18 @@ fn error(category: WorkerErrorCategory) -> WorkerError {
         WorkerErrorCategory::Panic => "direct worker panicked",
         WorkerErrorCategory::Timeout => "direct secure readiness timed out",
     };
-    WorkerError { category, message }
+    WorkerError {
+        category,
+        message,
+        errno: None,
+    }
+}
+
+fn io_failure(io_error: &io::Error) -> WorkerError {
+    WorkerError {
+        errno: io_error.raw_os_error(),
+        ..error(WorkerErrorCategory::Io)
+    }
 }
 
 #[cfg(test)]
@@ -3446,7 +3674,7 @@ mod tests {
     use crate::seat::Direction;
     use crate::tuning::{CONVOLVE_PARTITION_LEN, DRY_LANE_SCALE};
 
-    use super::super::diagnostic::{BootstrapResult, EndpointOutcome};
+    use super::super::diagnostic::{BootstrapResult, EndpointOutcome, IceState, unstamped};
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(3);
@@ -3721,7 +3949,7 @@ mod tests {
             std::iter::from_fn(|| playout.try_pop()).collect::<Vec<_>>(),
             first_expected
         );
-        joiner.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
 
         worker.retire_role().unwrap();
         assert_eq!(worker.connection(), ConnectionState::Idle);
@@ -3749,8 +3977,8 @@ mod tests {
         );
         assert_eq!(worker.worker_thread_id(), thread_id);
 
-        worker.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        worker.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -3790,8 +4018,8 @@ mod tests {
                 .expect("the original signalling listener must survive refusal"),
         );
 
-        joiner.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -3822,8 +4050,8 @@ mod tests {
             peer_muted: false,
         }));
 
-        joiner.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -3884,8 +4112,8 @@ mod tests {
                 && joiner.connection() == ConnectionState::SecureReady
         });
         assert!(joiner.peer_muted());
-        joiner.shutdown().unwrap();
-        worker.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        worker.shutdown().value.unwrap();
     }
 
     #[test]
@@ -3903,7 +4131,7 @@ mod tests {
         assert!(!first.peer_muted());
         let first_attempt = worker.attempt_id();
 
-        first.shutdown().unwrap();
+        first.shutdown().value.unwrap();
         wait_for(|| {
             worker.connection() == ConnectionState::Waiting && worker.attempt_id() > first_attempt
         });
@@ -3918,7 +4146,7 @@ mod tests {
                 && replacement.connection() == ConnectionState::SecureReady
         });
         assert!(replacement.peer_muted());
-        replacement.shutdown().unwrap();
+        replacement.shutdown().value.unwrap();
 
         worker.retire_role().unwrap();
         assert_eq!(worker.connection(), ConnectionState::Idle);
@@ -3934,8 +4162,8 @@ mod tests {
         });
         assert!(minter.peer_muted());
 
-        worker.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        worker.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -3945,7 +4173,7 @@ mod tests {
         let started = Instant::now();
 
         worker.set_muted(true).unwrap();
-        worker.shutdown().unwrap();
+        worker.shutdown().value.unwrap();
 
         assert!(started.elapsed() < Duration::from_millis(500));
     }
@@ -3955,7 +4183,7 @@ mod tests {
         let (minter_input, _) = direct_worker_input();
         let (minter, capability) = mint_loopback(minter_input).unwrap();
         let uri = capability.uri();
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
         let (input, _) = direct_worker_input();
         let mut worker = start_idle(input).unwrap();
 
@@ -3971,7 +4199,7 @@ mod tests {
         worker.activate_minter().unwrap();
         assert_eq!(worker.connection(), ConnectionState::Waiting);
         let started = Instant::now();
-        worker.shutdown().unwrap();
+        worker.shutdown().value.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
@@ -3994,7 +4222,7 @@ mod tests {
         assert_eq!(worker.connection(), ConnectionState::Idle);
         assert_eq!(worker.worker_error(), None);
         worker.activate_minter().unwrap();
-        worker.shutdown().unwrap();
+        worker.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4022,7 +4250,7 @@ mod tests {
             "failed role switch left the old minter listener live"
         );
         let started = Instant::now();
-        assert_eq!(minter.shutdown(), Err(worker_error));
+        assert_eq!(minter.shutdown().value, Err(worker_error));
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
@@ -4039,7 +4267,13 @@ mod tests {
         });
         trace.fail_next_teardown_close_notify(Errno::ACCESS);
 
-        assert_eq!(minter.retire_role(), Err(error(WorkerErrorCategory::Io)));
+        assert_eq!(
+            minter.retire_role(),
+            Err(WorkerError {
+                errno: Some(Errno::ACCESS.raw_os_error()),
+                ..error(WorkerErrorCategory::Io)
+            })
+        );
         minter.worker.as_ref().unwrap().barrier().unwrap();
         assert_eq!(minter.connection(), ConnectionState::Idle);
         assert_eq!(minter.worker_error(), None);
@@ -4051,7 +4285,7 @@ mod tests {
         assert_eq!(minter.connection(), ConnectionState::Waiting);
 
         let _ = joiner.shutdown();
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4083,7 +4317,7 @@ mod tests {
         ));
 
         fs::remove_file(&path).unwrap();
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4147,7 +4381,7 @@ mod tests {
         let worker_addresses = minter.worker.as_ref().unwrap().local_addresses();
         assert_eq!(worker_addresses.len(), 1);
         assert_eq!(worker_addresses[0].ip(), Ipv4Addr::LOCALHOST);
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[tokio::test]
@@ -4209,7 +4443,7 @@ mod tests {
 
         assert_eq!(value, DirectError::Configuration);
         assert_eq!(
-            diagnostics,
+            unstamped(&diagnostics),
             [
                 Diagnostic::Addresses(vec![address]),
                 Diagnostic::BindFailed {
@@ -4234,7 +4468,7 @@ mod tests {
 
         assert_eq!(value, JoinError::Setup);
         assert_eq!(
-            diagnostics,
+            unstamped(&diagnostics),
             [
                 Diagnostic::JoinStarted(capability.endpoints().to_vec()),
                 Diagnostic::Addresses(vec![address]),
@@ -4243,6 +4477,7 @@ mod tests {
                     socket: SocketKind::Udp,
                     errno: Some(Errno::ADDRNOTAVAIL.raw_os_error()),
                 },
+                Diagnostic::WorkerExit(WorkerExit::Shutdown),
             ]
         );
     }
@@ -4265,6 +4500,20 @@ mod tests {
         };
 
         assert_eq!(value, JoinError::Unreachable);
+        let diagnostics = unstamped(&diagnostics);
+        assert_eq!(
+            diagnostics.last(),
+            Some(&Diagnostic::WorkerExit(WorkerExit::Shutdown))
+        );
+        let diagnostics: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                !matches!(
+                    diagnostic,
+                    Diagnostic::LocalCandidates { .. } | Diagnostic::WorkerExit(_)
+                )
+            })
+            .collect();
         let endpoints = capability.endpoints();
         assert_eq!(
             diagnostics[..2],
@@ -4365,8 +4614,8 @@ mod tests {
             std::iter::from_fn(|| minter_playout.try_pop()).collect::<Vec<_>>(),
             expected
         );
-        joiner.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     fn bootstrap_offer(capability: Capability, offer: String) -> JoinOutcome {
@@ -4508,8 +4757,8 @@ mod tests {
                 .count(),
             1
         );
-        correct.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        correct.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4746,8 +4995,8 @@ mod tests {
         );
 
         probe.handle.shutdown().unwrap();
-        joiner.shutdown().unwrap();
-        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        joiner.shutdown().value.unwrap();
+        assert_eq!(minter.shutdown().value.unwrap_err(), worker_error);
         assert!(
             std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
         );
@@ -4797,8 +5046,8 @@ mod tests {
             1
         );
 
-        joiner.shutdown().unwrap();
-        assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+        joiner.shutdown().value.unwrap();
+        assert_eq!(minter.shutdown().value.unwrap_err(), worker_error);
         assert!(
             std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err()
         );
@@ -4828,8 +5077,8 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
         );
-        joiner.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4904,9 +5153,9 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, WorkerEvent::SecureReady { attempt_id: 1, .. }))
         );
-        first.shutdown().unwrap();
-        replacement.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        first.shutdown().value.unwrap();
+        replacement.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4959,8 +5208,8 @@ mod tests {
             replacement.connection() == ConnectionState::SecureReady
                 && minter.connection() == ConnectionState::SecureReady
         });
-        replacement.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        replacement.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -4983,7 +5232,7 @@ mod tests {
         assert_eq!(minter.attempt_id(), 0);
         assert!(minter.drain_events().is_empty());
 
-        joiner.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
         wait_for(|| minter.connection() == ConnectionState::Closed);
 
         assert_eq!(
@@ -5004,7 +5253,7 @@ mod tests {
         ));
         assert_eq!(minter.connection(), ConnectionState::Closed);
         assert!(minter.drain_events().is_empty());
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -5019,7 +5268,7 @@ mod tests {
         });
         joiner.drain_events();
 
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
         wait_for(|| joiner.connection() == ConnectionState::Closed);
 
         assert_eq!(joiner.worker_error(), None);
@@ -5027,7 +5276,7 @@ mod tests {
             joiner.drain_events(),
             [WorkerEvent::Closed { attempt_id: 0 }]
         );
-        joiner.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
     }
 
     #[test]
@@ -5139,6 +5388,7 @@ mod tests {
             capture,
             commands,
             events,
+            diagnostics: HeapRb::<Stamped>::new(1).split().1,
             state,
             one_session_occupancy: Arc::new(Mutex::new(None)),
             outbound_overflows: outbound_overflows.clone(),
@@ -5215,6 +5465,7 @@ mod tests {
             capture,
             commands,
             events,
+            diagnostics: HeapRb::<Stamped>::new(1).split().1,
             state,
             one_session_occupancy: Arc::new(Mutex::new(None)),
             outbound_overflows: Arc::new(AtomicU64::new(0)),
@@ -5249,6 +5500,7 @@ mod tests {
             capture,
             commands,
             events,
+            diagnostics: HeapRb::<Stamped>::new(1).split().1,
             state,
             one_session_occupancy: Arc::new(Mutex::new(None)),
             outbound_overflows: Arc::new(AtomicU64::new(0)),
@@ -5317,8 +5569,8 @@ mod tests {
             .unwrap();
         assert_eq!(joiner.outbound_overflows(), 137);
         assert_eq!(joiner.worker_error(), None);
-        joiner.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -5347,9 +5599,9 @@ mod tests {
             }));
             for diagnostic in [format!("{worker_error:?}"), worker_error.to_string()] {
                 assert!(!diagnostic.contains(&capability.uri()));
-                assert!(diagnostic.len() < 96);
+                assert!(diagnostic.len() < 112);
             }
-            assert_eq!(minter.shutdown().unwrap_err(), worker_error);
+            assert_eq!(minter.shutdown().value.unwrap_err(), worker_error);
         }
     }
 
@@ -5358,7 +5610,7 @@ mod tests {
         let (input, _) = direct_worker_input();
         let (before, capability) = mint_loopback(input).unwrap();
         let started = Instant::now();
-        before.shutdown().unwrap();
+        before.shutdown().value.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         let (stale_input, _) = direct_worker_input();
         assert!(matches!(
@@ -5375,7 +5627,7 @@ mod tests {
             JoinOutcome::Answer(_)
         ));
         let started = Instant::now();
-        during.shutdown().unwrap();
+        during.shutdown().value.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         reserving.handle.shutdown().unwrap();
 
@@ -5388,8 +5640,8 @@ mod tests {
                 && ready_joiner.connection() == ConnectionState::SecureReady
         });
         let started = Instant::now();
-        ready_joiner.shutdown().unwrap();
-        ready_minter.shutdown().unwrap();
+        ready_joiner.shutdown().value.unwrap();
+        ready_minter.shutdown().value.unwrap();
         assert!(started.elapsed() < Duration::from_millis(750));
     }
 
@@ -5954,7 +6206,10 @@ mod tests {
             let route_error = || io::Error::from_raw_os_error(errno.raw_os_error());
             assert_eq!(
                 classify_send_result(SendPhase::Active, &close_notify, Err(route_error()),),
-                Err(error(WorkerErrorCategory::Io))
+                Err(WorkerError {
+                    errno: Some(errno.raw_os_error()),
+                    ..error(WorkerErrorCategory::Io)
+                })
             );
             assert_eq!(
                 classify_send_result(SendPhase::Teardown, &close_notify, Err(route_error()),),
@@ -6186,7 +6441,7 @@ mod tests {
             delayed.len()
         );
 
-        first.shutdown().unwrap();
+        first.shutdown().value.unwrap();
         wait_for(|| {
             minter.connection() == ConnectionState::Waiting && minter.attempt_id() > old_attempt
         });
@@ -6225,8 +6480,8 @@ mod tests {
             std::iter::from_fn(|| replacement_playout.try_pop()).collect::<Vec<_>>(),
             expected
         );
-        replacement.shutdown().unwrap();
-        minter.shutdown().unwrap();
+        replacement.shutdown().value.unwrap();
+        minter.shutdown().value.unwrap();
     }
 
     #[test]
@@ -6423,5 +6678,307 @@ mod tests {
         )));
         minter.handle.shutdown().unwrap();
         assert!(started.elapsed() < Duration::from_millis(750));
+    }
+
+    fn shutdown_diagnosed(mut handle: Handle) -> Diagnosed<Result<(), WorkerError>> {
+        let value = handle.shutdown_inner();
+        Diagnosed {
+            value,
+            diagnostics: handle.drain_diagnostics(),
+        }
+    }
+
+    fn first_position(diagnostics: &[Diagnostic], matches: impl Fn(&Diagnostic) -> bool) -> usize {
+        diagnostics
+            .iter()
+            .position(matches)
+            .unwrap_or_else(|| panic!("missing diagnostic in {diagnostics:?}"))
+    }
+
+    fn receive_errors_in(diagnostics: &[Stamped]) -> Vec<Diagnostic> {
+        unstamped(diagnostics)
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic, Diagnostic::ReceiveError { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn negotiation_diagnostics_trace_candidates_ice_dtls_and_readiness_in_order() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        negotiate(&joiner.handle, &minter.handle);
+        wait_ready(&joiner.handle, &minter.handle);
+
+        let joiner_address = joiner.handle.local_address();
+        let minter_address = minter.handle.local_address();
+        for (fixture, local_seat, peer) in [
+            (&mut joiner, 1, minter_address),
+            (&mut minter, 0, joiner_address),
+        ] {
+            let local = fixture.handle.local_address();
+            let diagnostics = unstamped(&fixture.handle.drain_diagnostics());
+            let candidates = first_position(&diagnostics, |diagnostic| {
+                *diagnostic
+                    == Diagnostic::LocalCandidates {
+                        attempt: 0,
+                        addresses: vec![local],
+                    }
+            });
+            let remote = first_position(&diagnostics, |diagnostic| {
+                *diagnostic
+                    == Diagnostic::RemoteCandidates {
+                        attempt: 0,
+                        addresses: vec![peer],
+                    }
+            });
+            let checking = first_position(&diagnostics, |diagnostic| {
+                *diagnostic
+                    == Diagnostic::IceState {
+                        attempt: 0,
+                        state: IceState::Checking,
+                    }
+            });
+            let connected = first_position(&diagnostics, |diagnostic| {
+                matches!(
+                    diagnostic,
+                    Diagnostic::IceState {
+                        attempt: 0,
+                        state: IceState::Connected | IceState::Completed,
+                    }
+                )
+            });
+            let dtls = first_position(&diagnostics, |diagnostic| {
+                *diagnostic == Diagnostic::DtlsConnected { attempt: 0 }
+            });
+            let ready = first_position(&diagnostics, |diagnostic| {
+                *diagnostic
+                    == Diagnostic::SecureReady {
+                        attempt: 0,
+                        local_seat,
+                        peer_seat: 1 - local_seat,
+                        peer,
+                    }
+            });
+            assert!(
+                candidates < remote
+                    && remote < checking
+                    && checking < connected
+                    && connected < dtls
+                    && dtls < ready,
+                "out of order: {diagnostics:?}"
+            );
+        }
+
+        shutdown_pair(joiner, minter);
+    }
+
+    #[test]
+    fn serialised_session_log_keeps_candidate_addresses_but_no_ice_or_dtls_secrets() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let mut minter = spawn_worker(Role::Minter);
+        let offer = joiner.handle.create_offer().unwrap();
+        let answer = minter.handle.accept_offer(offer.clone()).unwrap();
+        joiner.handle.accept_answer(answer.clone()).unwrap();
+        wait_ready(&joiner.handle, &minter.handle);
+        let secrets: Vec<String> = [&offer, &answer]
+            .into_iter()
+            .flat_map(|sdp| sdp.lines())
+            .filter_map(|line| {
+                ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:sha-256 "]
+                    .iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            secrets.len() >= 6,
+            "offer and answer each carry ufrag, pwd and fingerprint"
+        );
+        let addresses = [joiner.handle.local_address(), minter.handle.local_address()];
+
+        let mut diagnostics = joiner.handle.drain_diagnostics();
+        diagnostics.extend(minter.handle.drain_diagnostics());
+        let Fixture { handle: joiner, .. } = joiner;
+        let Fixture { handle: minter, .. } = minter;
+        diagnostics.extend(shutdown_diagnosed(joiner).diagnostics);
+        diagnostics.extend(shutdown_diagnosed(minter).diagnostics);
+        let mut log = Vec::new();
+        crate::headless::events::EventWriter::new(Instant::now(), &mut log)
+            .diagnostics(&diagnostics)
+            .unwrap();
+        let log = String::from_utf8(log).unwrap();
+
+        for secret in &secrets {
+            assert!(!log.contains(secret.as_str()), "log leaked {secret}: {log}");
+        }
+        for forbidden in ["ice-ufrag", "ice-pwd", "fingerprint", "a="] {
+            assert!(!log.contains(forbidden), "log contains {forbidden}: {log}");
+        }
+        for address in addresses {
+            assert!(log.contains(&format!("\"{address}\"")), "{log}");
+        }
+    }
+
+    #[test]
+    fn engine_attempt_failure_records_its_category_without_errno() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let engine_error = error(WorkerErrorCategory::Engine);
+        joiner.handle.control().fail(engine_error);
+        wait_for(|| joiner.handle.connection() == ConnectionState::Failed);
+
+        assert!(unstamped(&joiner.handle.drain_diagnostics()).contains(
+            &Diagnostic::AttemptFailed {
+                attempt: 0,
+                error: engine_error,
+            }
+        ));
+        let _ = joiner.handle.shutdown();
+    }
+
+    #[test]
+    fn receive_errors_are_logged_once_per_errno_and_socket_per_attempt_and_always_counted() {
+        let mut joiner = spawn_worker(Role::Joiner);
+        let local = joiner.handle.local_address();
+        let unreachable = Errno::HOSTUNREACH.raw_os_error();
+        let network = Errno::NETUNREACH.raw_os_error();
+        let route_error = |attempt, errno| Diagnostic::ReceiveError {
+            attempt: Some(attempt),
+            local,
+            errno: Some(errno),
+            ignored: true,
+        };
+        joiner.handle.drain_diagnostics();
+
+        joiner.handle.inject_receive_errors(unreachable, 3).unwrap();
+        joiner.handle.inject_receive_errors(network, 1).unwrap();
+        wait_for(|| joiner.handle.receive_errors() == 4);
+        assert_eq!(
+            receive_errors_in(&joiner.handle.drain_diagnostics()),
+            [route_error(0, unreachable), route_error(0, network)]
+        );
+        assert_eq!(joiner.handle.connection(), ConnectionState::Waiting);
+
+        joiner.handle.replace_attempt().unwrap();
+        joiner.handle.inject_receive_errors(unreachable, 2).unwrap();
+        wait_for(|| joiner.handle.receive_errors() == 6);
+        assert_eq!(
+            receive_errors_in(&joiner.handle.drain_diagnostics()),
+            [route_error(1, unreachable)]
+        );
+
+        let io = Errno::IO.raw_os_error();
+        let fatal = WorkerError {
+            errno: Some(io),
+            ..error(WorkerErrorCategory::Io)
+        };
+        joiner.handle.inject_receive_errors(io, 1).unwrap();
+        wait_for(|| joiner.handle.thread_finished());
+        assert_eq!(joiner.handle.receive_errors(), 7);
+        let Fixture { handle, .. } = joiner;
+        let Diagnosed { value, diagnostics } = shutdown_diagnosed(handle);
+        assert_eq!(value, Err(error(WorkerErrorCategory::Io)));
+        let diagnostics = unstamped(&diagnostics);
+        assert_eq!(
+            diagnostics,
+            [
+                Diagnostic::ReceiveError {
+                    attempt: Some(1),
+                    local,
+                    errno: Some(io),
+                    ignored: false,
+                },
+                Diagnostic::AttemptFailed {
+                    attempt: 1,
+                    error: fatal,
+                },
+                Diagnostic::WorkerExit(WorkerExit::Error(fatal)),
+            ]
+        );
+    }
+
+    #[test]
+    fn saturated_diagnostic_queue_reports_one_exact_drop_count_without_blocking() {
+        let (input, _) = direct_worker_input();
+        let mut worker = start_idle(input).unwrap();
+        assert!(worker.drain_diagnostics().is_empty());
+
+        worker
+            .worker
+            .as_ref()
+            .unwrap()
+            .flood_diagnostics(DIAGNOSTIC_RING_CAPACITY + 7)
+            .unwrap();
+        let drained = unstamped(&worker.drain_diagnostics());
+
+        assert_eq!(drained.len(), DIAGNOSTIC_RING_CAPACITY + 1);
+        assert_eq!(drained.last(), Some(&Diagnostic::LogDropped(7)));
+        assert_eq!(
+            drained
+                .iter()
+                .filter(|diagnostic| matches!(diagnostic, Diagnostic::LogDropped(_)))
+                .count(),
+            1
+        );
+        assert!(worker.drain_diagnostics().is_empty());
+        worker.shutdown().value.unwrap();
+    }
+
+    #[test]
+    fn shutdown_returns_final_diagnostics_with_worker_exit_on_success_and_error() {
+        let (input, _) = direct_worker_input();
+        let clean = start_idle(input).unwrap();
+        let Diagnosed { value, diagnostics } = clean.shutdown();
+        assert_eq!(value, Ok(()));
+        assert_eq!(
+            unstamped(&diagnostics),
+            [Diagnostic::WorkerExit(WorkerExit::Shutdown)]
+        );
+
+        let (input, _) = direct_worker_input();
+        let mut failed = start_idle(input).unwrap();
+        failed.activate_minter().unwrap();
+        failed.drain_diagnostics();
+        failed.worker.as_ref().unwrap().trigger_fatal_io().unwrap();
+        wait_for(|| failed.worker.as_ref().unwrap().thread_finished());
+        let io = error(WorkerErrorCategory::Io);
+        let Diagnosed { value, diagnostics } = failed.shutdown();
+        assert_eq!(value, Err(io));
+        assert_eq!(
+            unstamped(&diagnostics),
+            [
+                Diagnostic::AttemptFailed {
+                    attempt: 0,
+                    error: io,
+                },
+                Diagnostic::WorkerExit(WorkerExit::Error(io)),
+            ]
+        );
+    }
+
+    #[test]
+    fn drained_diagnostics_merge_caller_and_worker_sources_in_production_order() {
+        let (input, _) = direct_worker_input();
+        let mut worker = start_idle(input).unwrap();
+        let early = Stamped::now(Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST]));
+        worker
+            .worker
+            .as_ref()
+            .unwrap()
+            .flood_diagnostics(1)
+            .unwrap();
+        worker
+            .diagnostics
+            .push(Stamped::now(Diagnostic::JoinStarted(Vec::new())));
+        worker.diagnostics.insert(0, early);
+
+        assert_eq!(
+            unstamped(&worker.drain_diagnostics()),
+            [
+                Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST]),
+                Diagnostic::DtlsConnected { attempt: u64::MAX },
+                Diagnostic::JoinStarted(Vec::new()),
+            ]
+        );
+        worker.shutdown().value.unwrap();
     }
 }

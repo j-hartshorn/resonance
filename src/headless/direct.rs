@@ -10,7 +10,7 @@ use crate::headless::events::EventWriter;
 use crate::headless::sink::{Sink, SinkError};
 use crate::headless::source::Source;
 use crate::net::direct::{
-    Cleanup, ConnectionState, DirectError, DirectHandle, FileError, MintedCapability,
+    Cleanup, ConnectionState, Diagnosed, DirectError, DirectHandle, FileError, MintedCapability,
     PreparedMinter, WorkerError, WorkerEvent,
 };
 use crate::tuning::PLAYOUT_RING_MS;
@@ -89,7 +89,7 @@ fn publish_and_activate<W: io::Write>(
     let diagnostics = prepared.drain_diagnostics();
     if let Some(events) = events.as_mut() {
         events
-            .diagnostics(Instant::now(), &diagnostics)
+            .diagnostics(&diagnostics)
             .and_then(|()| events.flush())
             .map_err(HeadlessDirectError::Events)?;
     }
@@ -219,7 +219,7 @@ async fn run<W: io::Write>(
         let now = Instant::now();
         let diagnostics = handle.drain_diagnostics();
         if let Some(writer) = events.as_mut()
-            && let Err(error) = writer.diagnostics(now, &diagnostics)
+            && let Err(error) = writer.diagnostics(&diagnostics)
         {
             return finish(
                 Err(HeadlessDirectError::Events(error)),
@@ -309,16 +309,7 @@ async fn run<W: io::Write>(
 
         if step.stats_due
             && let Some(writer) = events.as_mut()
-            && let Err(error) = writer
-                .stats(
-                    now,
-                    underruns.load(Ordering::Relaxed),
-                    handle.outbound_overflows(),
-                    handle.playout_overflows(),
-                    0,
-                    0,
-                )
-                .and_then(|()| writer.flush())
+            && let Err(error) = write_stats(writer, now, &underruns, &handle)
         {
             return finish(
                 Err(HeadlessDirectError::Events(error)),
@@ -332,6 +323,24 @@ async fn run<W: io::Write>(
             return finish(Ok(()), handle, sink, events);
         }
     }
+}
+
+fn write_stats<W: io::Write>(
+    writer: &mut EventWriter<W>,
+    now: Instant,
+    underruns: &AtomicU64,
+    handle: &DirectHandle,
+) -> io::Result<()> {
+    writer.stats(
+        now,
+        underruns.load(Ordering::Relaxed),
+        handle.outbound_overflows(),
+        handle.playout_overflows(),
+        0,
+        0,
+        handle.receive_errors(),
+    )?;
+    writer.flush()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,12 +389,20 @@ fn finish<W: io::Write>(
     let signalling_result = handle
         .stop_signalling()
         .map_err(HeadlessDirectError::Worker);
+    let Diagnosed {
+        value: worker_result,
+        diagnostics,
+    } = handle.shutdown();
     let event_result = events
         .as_mut()
-        .map_or(Ok(()), EventWriter::flush)
+        .map_or(Ok(()), |writer| {
+            writer
+                .diagnostics(&diagnostics)
+                .and_then(|()| writer.flush())
+        })
         .map_err(HeadlessDirectError::Events);
     let sink_result = sink.close().map_err(HeadlessDirectError::Sink);
-    let worker_result = handle.shutdown().map_err(HeadlessDirectError::Worker);
+    let worker_result = worker_result.map_err(HeadlessDirectError::Worker);
     outcome
         .and(signalling_result)
         .and(event_result)
@@ -581,6 +598,7 @@ fn setup_failure() -> WorkerError {
     WorkerError {
         category: crate::net::direct::WorkerErrorCategory::Engine,
         message: "direct secure engine failed",
+        errno: None,
     }
 }
 
@@ -601,6 +619,7 @@ mod tests {
         JoinError, SessionInput, WorkerErrorCategory, WorkerEvent, join_loopback,
         prepare_mint_loopback,
     };
+    use rustix::io::Errno;
 
     fn at(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
@@ -610,6 +629,7 @@ mod tests {
         WorkerError {
             category: WorkerErrorCategory::Engine,
             message: "direct secure engine failed",
+            errno: None,
         }
     }
 
@@ -717,6 +737,7 @@ mod tests {
         let signalling_error = WorkerError {
             category: WorkerErrorCategory::Signalling,
             message: "direct signalling validation failed",
+            errno: None,
         };
         let mut lifecycle = Lifecycle::new(start);
         let step = lifecycle.observe(
@@ -1000,14 +1021,14 @@ mod tests {
         });
         minter.drain_events();
 
-        joiner.shutdown().unwrap();
+        joiner.shutdown().value.unwrap();
         wait_for(|| minter.connection() == ConnectionState::Closed);
 
         assert!(matches!(
             join_loopback(session_input(), &uri),
             Err(JoinError::Full)
         ));
-        minter.shutdown().unwrap();
+        minter.shutdown().value.unwrap();
         published.cleanup().unwrap();
     }
 
@@ -1054,41 +1075,67 @@ mod tests {
     }
 
     #[test]
-    fn finish_stops_signalling_before_events_and_finalises_sink_afterwards() {
-        let fixture = Fixture::new("finish-order");
-        let sink_path = fixture.path().join("sink.wav");
-        let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
-        let endpoint = minted.endpoint();
+    fn finish_stops_signalling_and_writes_worker_exit_before_events_and_finalises_sink_afterwards()
+    {
+        for primary in [None, Some("primary")] {
+            let fixture = Fixture::new("finish-order");
+            let sink_path = fixture.path().join("sink.wav");
+            let (prepared, minted) = prepare_mint_loopback(session_input()).unwrap();
+            let endpoint = minted.endpoint();
+            let handle = prepared.activate_one_session().unwrap();
+            let start = Instant::now();
+            let LiveCore { renderer, .. } = live_core(48_000, 2, 12_000, 1, 1);
+            let sink = Sink::new(renderer, start, start, Some(&sink_path)).unwrap();
+            let flushed = Arc::new(AtomicBool::new(false));
+            let events = EventWriter::new(
+                start,
+                FinishOrderWriter {
+                    endpoint,
+                    sink_path: sink_path.clone(),
+                    flushed: flushed.clone(),
+                    bytes: Vec::new(),
+                },
+            );
+            let outcome = primary.map_or(Ok(()), |message| {
+                Err(HeadlessDirectError::Events(io::Error::other(message)))
+            });
+
+            let result = finish(outcome, handle, sink, Some(events));
+
+            match primary {
+                None => assert!(result.is_ok()),
+                Some(primary) => assert!(matches!(
+                    result,
+                    Err(HeadlessDirectError::Events(error)) if error.to_string() == primary
+                )),
+            }
+            assert!(flushed.load(Ordering::Acquire));
+            let reader = hound::WavReader::open(&sink_path).unwrap();
+            assert_eq!(reader.len(), 0);
+            assert!(fs::metadata(&sink_path).unwrap().len() > 0);
+            assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err());
+        }
+    }
+
+    #[test]
+    fn stats_carry_the_worker_receive_error_count() {
+        let (prepared, _minted) = prepare_mint_loopback(session_input()).unwrap();
         let handle = prepared.activate_one_session().unwrap();
+        handle
+            .inject_receive_errors(Errno::HOSTUNREACH.raw_os_error(), 3)
+            .unwrap();
+        wait_for(|| handle.receive_errors() == 3);
         let start = Instant::now();
-        let LiveCore { renderer, .. } = live_core(48_000, 2, 12_000, 1, 1);
-        let sink = Sink::new(renderer, start, start, Some(&sink_path)).unwrap();
-        let flushed = Arc::new(AtomicBool::new(false));
-        let events = EventWriter::new(
-            start,
-            FinishOrderWriter {
-                endpoint,
-                sink_path: sink_path.clone(),
-                flushed: flushed.clone(),
-            },
-        );
+        let mut writer = EventWriter::new(start, Vec::new());
 
-        let result = finish(
-            Err(HeadlessDirectError::Events(io::Error::other("primary"))),
-            handle,
-            sink,
-            Some(events),
-        );
+        write_stats(&mut writer, start, &AtomicU64::new(2), &handle).unwrap();
 
-        assert!(matches!(
-            result,
-            Err(HeadlessDirectError::Events(error)) if error.to_string() == "primary"
-        ));
-        assert!(flushed.load(Ordering::Acquire));
-        let reader = hound::WavReader::open(&sink_path).unwrap();
-        assert_eq!(reader.len(), 0);
-        assert!(fs::metadata(&sink_path).unwrap().len() > 0);
-        assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(100)).is_err());
+        assert_eq!(
+            writer.into_inner(),
+            b"{\"event\":\"stats\",\"t\":0,\"underruns\":2,\"outbound_overflows\":0,\
+              \"playout_overflows\":0,\"malformed\":0,\"stale\":0,\"receive_errors\":3}\n"
+        );
+        handle.shutdown().value.unwrap();
     }
 
     #[test]
@@ -1227,14 +1274,20 @@ mod tests {
         endpoint: SocketAddr,
         sink_path: PathBuf,
         flushed: Arc<AtomicBool>,
+        bytes: Vec<u8>,
     }
 
     impl io::Write for FinishOrderWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            assert!(
+                count_bytes(&self.bytes, b"{\"event\":\"worker_exit\",") == 1,
+                "worker exit was not written before the final event flush"
+            );
             assert!(
                 TcpStream::connect_timeout(&self.endpoint, Duration::from_millis(100)).is_err(),
                 "signalling listener was open during final event flush"

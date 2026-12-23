@@ -27,8 +27,8 @@ use crate::dsp::spectrum::SpectrumAnalyser;
 use crate::dsp::{VisualMode, Visualiser};
 use crate::headless::events::EventWriter;
 use crate::net::direct::{
-    Diagnostic, DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError,
-    WorkerError,
+    Diagnosed, DirectCounters, DirectSession, DirectStatus, MintError, SessionJoinError, Stamped,
+    WorkerError, WorkerEvent,
 };
 use crate::seat::relative_azimuth;
 use crate::tuning::FPS;
@@ -179,8 +179,9 @@ trait DirectPort {
     fn push_samples(&mut self, samples: &[f32]) -> Result<(), WorkerError>;
     fn set_muted(&mut self, muted: bool) -> Result<(), WorkerError>;
     fn counters(&self) -> DirectCounters;
-    fn drain_diagnostics(&mut self) -> Vec<Diagnostic>;
-    fn shutdown(self: Box<Self>) -> Result<(), WorkerError>;
+    fn drain_events(&mut self) -> Vec<WorkerEvent>;
+    fn drain_diagnostics(&mut self) -> Vec<Stamped>;
+    fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>>;
 }
 
 impl DirectPort for DirectSession {
@@ -212,11 +213,15 @@ impl DirectPort for DirectSession {
         DirectSession::counters(self)
     }
 
-    fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+    fn drain_events(&mut self) -> Vec<WorkerEvent> {
+        DirectSession::drain_events(self)
+    }
+
+    fn drain_diagnostics(&mut self) -> Vec<Stamped> {
         DirectSession::drain_diagnostics(self)
     }
 
-    fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
+    fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>> {
         (*self).shutdown()
     }
 }
@@ -233,6 +238,8 @@ struct SessionLog {
     start: Instant,
     status: Option<DirectStatus>,
     link: Option<String>,
+    connected_attempt: Option<u64>,
+    peer_muted: bool,
     stats_emitted: u64,
 }
 
@@ -243,6 +250,8 @@ impl SessionLog {
             start,
             status: None,
             link: None,
+            connected_attempt: None,
+            peer_muted: false,
             stats_emitted: 0,
         }
     }
@@ -256,11 +265,11 @@ impl SessionLog {
         self.events.flush()
     }
 
-    fn diagnostics(&mut self, now: Instant, diagnostics: &[Diagnostic]) -> io::Result<()> {
+    fn diagnostics(&mut self, diagnostics: &[Stamped]) -> io::Result<()> {
         if diagnostics.is_empty() {
             return Ok(());
         }
-        self.events.diagnostics(now, diagnostics)?;
+        self.events.diagnostics(diagnostics)?;
         self.events.flush()
     }
 
@@ -268,38 +277,17 @@ impl SessionLog {
         &mut self,
         now: Instant,
         status: DirectStatus,
+        worker_events: &[WorkerEvent],
         counters: DirectCounters,
     ) -> io::Result<()> {
         let previous = self.status.replace(status);
         let mut flush = false;
         if previous.is_none_or(|previous| discriminant(&previous) != discriminant(&status)) {
             self.events.status(now, status)?;
-            if let DirectStatus::SecurelyConnected {
-                local_seat,
-                peer_muted,
-                ..
-            } = status
-            {
-                self.events.seat_assigned(now, local_seat.as_u8())?;
-                self.events.peer_connected(now)?;
-                if peer_muted {
-                    self.events.peer_muted(now, true)?;
-                }
-            }
-            if matches!(previous, Some(DirectStatus::SecurelyConnected { .. })) {
-                self.events.peer_lost(now)?;
-            }
             flush = true;
-        } else if let (
-            Some(DirectStatus::SecurelyConnected {
-                peer_muted: was_muted,
-                ..
-            }),
-            DirectStatus::SecurelyConnected { peer_muted, .. },
-        ) = (previous, status)
-            && was_muted != peer_muted
-        {
-            self.events.peer_muted(now, peer_muted)?;
+        }
+        for event in worker_events {
+            flush |= self.lifecycle(now, *event)?;
         }
         let elapsed_secs = now.saturating_duration_since(self.start).as_secs();
         if elapsed_secs > self.stats_emitted {
@@ -311,6 +299,7 @@ impl SessionLog {
                 counters.playout_overflows,
                 0,
                 0,
+                counters.receive_errors,
             )?;
             flush = true;
         }
@@ -318,6 +307,55 @@ impl SessionLog {
             self.events.flush()?;
         }
         Ok(())
+    }
+
+    fn lifecycle(&mut self, now: Instant, event: WorkerEvent) -> io::Result<bool> {
+        match event {
+            WorkerEvent::SecureReady {
+                attempt_id,
+                local_seat,
+                peer_muted,
+                ..
+            } => {
+                self.lose_peer(now)?;
+                self.connected_attempt = Some(attempt_id);
+                self.peer_muted = peer_muted;
+                self.events.seat_assigned(now, local_seat)?;
+                self.events.peer_connected(now)?;
+                if peer_muted {
+                    self.events.peer_muted(now, true)?;
+                }
+                Ok(true)
+            }
+            WorkerEvent::PeerMuted { attempt_id, muted }
+                if self.connected_attempt == Some(attempt_id) && muted != self.peer_muted =>
+            {
+                self.peer_muted = muted;
+                self.events.peer_muted(now, muted)?;
+                Ok(true)
+            }
+            WorkerEvent::Closed { attempt_id } | WorkerEvent::Failed { attempt_id, .. }
+                if self.connected_attempt == Some(attempt_id) =>
+            {
+                self.lose_peer(now)
+            }
+            WorkerEvent::Waiting { attempt_id }
+                if self
+                    .connected_attempt
+                    .is_some_and(|connected| attempt_id > connected) =>
+            {
+                self.lose_peer(now)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn lose_peer(&mut self, now: Instant) -> io::Result<bool> {
+        if self.connected_attempt.take().is_none() {
+            return Ok(false);
+        }
+        self.events.peer_lost(now)?;
+        Ok(true)
     }
 }
 
@@ -334,11 +372,9 @@ fn record(
     }
 }
 
-fn record_diagnostics(session_log: &mut Option<SessionLog>, direct: &mut Direct, now: Instant) {
+fn record_diagnostics(session_log: &mut Option<SessionLog>, direct: &mut Direct) {
     let diagnostics = direct.port.drain_diagnostics();
-    record(session_log, direct, |log| {
-        log.diagnostics(now, &diagnostics)
-    });
+    record(session_log, direct, |log| log.diagnostics(&diagnostics));
 }
 
 struct App {
@@ -619,7 +655,7 @@ impl App {
                 }
                 let minted = direct.port.mint();
                 direct.status = direct.port.status();
-                record_diagnostics(&mut self.session_log, direct, Instant::now());
+                record_diagnostics(&mut self.session_log, direct);
                 match minted {
                     Ok(link) => {
                         direct.message = None;
@@ -750,7 +786,7 @@ impl App {
         };
         let result = direct.port.join(uri);
         direct.status = direct.port.status();
-        record_diagnostics(&mut self.session_log, direct, Instant::now());
+        record_diagnostics(&mut self.session_log, direct);
         direct.message = match result {
             Ok(()) => None,
             Err(SessionJoinError::InvalidCapability) => Some("The direct link is invalid."),
@@ -800,10 +836,11 @@ impl App {
                 direct.message = None;
             }
             direct.status = status;
-            record_diagnostics(&mut self.session_log, direct, now);
+            let worker_events = direct.port.drain_events();
+            record_diagnostics(&mut self.session_log, direct);
             let counters = direct.port.counters();
             record(&mut self.session_log, direct, |log| {
-                log.observe(now, status, counters)
+                log.observe(now, status, &worker_events, counters)
             });
         }
     }
@@ -1017,14 +1054,19 @@ async fn finish(
     clipboard: &mut impl ClipboardPort,
 ) -> Result<()> {
     let clipboard_cleanup = clipboard.cancel().await;
+    let shutdown = match app.direct.take() {
+        Some(direct) => {
+            let Diagnosed { value, diagnostics } = direct.port.shutdown();
+            if let Some(log) = app.session_log.as_mut() {
+                let _ = log.diagnostics(&diagnostics);
+            }
+            value
+        }
+        None => Ok(()),
+    };
     if let Some(log) = app.session_log.as_mut() {
         let _ = log.events.flush();
     }
-    let shutdown = app
-        .direct
-        .take()
-        .map(|direct| direct.port.shutdown())
-        .unwrap_or(Ok(()));
     match (result, clipboard_cleanup, shutdown) {
         (Err(error), _, _) => Err(error),
         (Ok(()), Err(error), _) => Err(anyhow::anyhow!(
@@ -1136,8 +1178,9 @@ mod tests {
     use crate::dsp::{VisualMode, Visualiser};
     use crate::headless::events::EventWriter;
     use crate::net::direct::{
-        BootstrapResult, Diagnostic, DirectCounters, DirectError, DirectSeat, DirectStatus,
-        JoinError, MintError, SessionJoinError, WorkerError, WorkerErrorCategory,
+        BootstrapResult, Diagnosed, Diagnostic, DirectCounters, DirectError, DirectSeat,
+        DirectStatus, JoinError, MintError, SessionJoinError, Stamped, WorkerError,
+        WorkerErrorCategory, WorkerEvent, WorkerExit,
     };
     use crate::tuning::{DECAY_S, FPS, fft_length};
     use crate::ui;
@@ -2865,7 +2908,9 @@ mod tests {
         mute_error: Option<WorkerError>,
         shutdown_error: Option<WorkerError>,
         counters: DirectCounters,
-        diagnostics: Vec<Diagnostic>,
+        events: Vec<WorkerEvent>,
+        diagnostics: Vec<Stamped>,
+        final_diagnostics: Vec<Stamped>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -2921,7 +2966,23 @@ mod tests {
         }
 
         fn push_diagnostic(&self, diagnostic: Diagnostic) {
-            self.0.lock().unwrap().diagnostics.push(diagnostic);
+            self.0
+                .lock()
+                .unwrap()
+                .diagnostics
+                .push(Stamped::now(diagnostic));
+        }
+
+        fn publish(&self, event: WorkerEvent) {
+            self.0.lock().unwrap().events.push(event);
+        }
+
+        fn finish_with(&self, diagnostic: Diagnostic) {
+            self.0
+                .lock()
+                .unwrap()
+                .final_diagnostics
+                .push(Stamped::now(diagnostic));
         }
     }
 
@@ -3049,14 +3110,21 @@ mod tests {
             self.0.lock().unwrap().counters
         }
 
-        fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        fn drain_events(&mut self) -> Vec<WorkerEvent> {
+            std::mem::take(&mut self.0.lock().unwrap().events)
+        }
+
+        fn drain_diagnostics(&mut self) -> Vec<Stamped> {
             std::mem::take(&mut self.0.lock().unwrap().diagnostics)
         }
 
-        fn shutdown(self: Box<Self>) -> Result<(), WorkerError> {
-            let state = self.0.lock().unwrap();
+        fn shutdown(self: Box<Self>) -> Diagnosed<Result<(), WorkerError>> {
+            let mut state = self.0.lock().unwrap();
             state.order.lock().unwrap().push("direct shutdown");
-            state.shutdown_error.map_or(Ok(()), Err)
+            Diagnosed {
+                value: state.shutdown_error.map_or(Ok(()), Err),
+                diagnostics: std::mem::take(&mut state.final_diagnostics),
+            }
         }
     }
 
@@ -3079,7 +3147,9 @@ mod tests {
             mute_error: None,
             shutdown_error: None,
             counters: DirectCounters::default(),
+            events: Vec::new(),
             diagnostics: Vec::new(),
+            final_diagnostics: Vec::new(),
             order,
         }));
         (
@@ -3631,6 +3701,7 @@ mod tests {
         WorkerError {
             category: WorkerErrorCategory::Protocol,
             message: "private worker detail",
+            errno: None,
         }
     }
 
@@ -4097,7 +4168,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct SharedLog(Arc<Mutex<(Vec<u8>, usize)>>);
+    struct SharedLog(Arc<Mutex<(Vec<u8>, usize, usize)>>);
 
     impl SharedLog {
         fn text(&self) -> String {
@@ -4106,6 +4177,11 @@ mod tests {
 
         fn flushes(&self) -> usize {
             self.0.lock().unwrap().1
+        }
+
+        fn flushed_text(&self) -> String {
+            let state = self.0.lock().unwrap();
+            String::from_utf8(state.0[..state.2].to_vec()).unwrap()
         }
     }
 
@@ -4116,7 +4192,9 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.0.lock().unwrap().1 += 1;
+            let mut state = self.0.lock().unwrap();
+            state.1 += 1;
+            state.2 = state.0.len();
             Ok(())
         }
     }
@@ -4171,19 +4249,26 @@ mod tests {
         });
         app.refresh_direct(at(30));
         fake.set_status(secure(false));
+        fake.publish(ready(3, false));
         app.refresh_direct(at(40));
         fake.set_status(secure(true));
+        fake.publish(WorkerEvent::PeerMuted {
+            attempt_id: 3,
+            muted: true,
+        });
         app.refresh_direct(at(50));
         fake.set_counters(DirectCounters {
             underruns: 1,
             outbound_overflows: 2,
             playout_overflows: 3,
+            receive_errors: 4,
         });
         app.refresh_direct(at(1000));
         app.refresh_direct(at(1500));
         fake.set_status(DirectStatus::Relistening {
             desired_muted: false,
         });
+        fake.publish(WorkerEvent::Closed { attempt_id: 3 });
         app.refresh_direct(at(1600));
 
         assert_eq!(
@@ -4195,11 +4280,11 @@ mod tests {
              {\"event\":\"peer_connected\",\"t\":40}\n\
              {\"event\":\"peer_muted\",\"t\":50,\"muted\":true}\n\
              {\"event\":\"stats\",\"t\":1000,\"underruns\":1,\"outbound_overflows\":2,\
-             \"playout_overflows\":3,\"malformed\":0,\"stale\":0}\n\
+             \"playout_overflows\":3,\"malformed\":0,\"stale\":0,\"receive_errors\":4}\n\
              {\"event\":\"status\",\"t\":1600,\"status\":\"relistening\"}\n\
              {\"event\":\"peer_lost\",\"t\":1600}\n"
         );
-        assert_eq!(log.flushes(), 5);
+        assert_eq!(log.flushes(), 6);
 
         let mut clipboard = FakeClipboard {
             active: false,
@@ -4209,7 +4294,150 @@ mod tests {
         super::finish(Ok(()), &mut app, &mut clipboard)
             .await
             .unwrap();
-        assert_eq!(log.flushes(), 6);
+        assert_eq!(log.flushes(), 7);
+    }
+
+    fn ready(attempt_id: u64, peer_muted: bool) -> WorkerEvent {
+        WorkerEvent::SecureReady {
+            attempt_id,
+            local_seat: 1,
+            peer_seat: 0,
+            peer_muted,
+        }
+    }
+
+    fn event_names(log: &SharedLog) -> Vec<String> {
+        log.text()
+            .lines()
+            .map(|line| line.split('"').nth(3).unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn session_log_writes_readiness_and_closure_from_one_drained_batch() {
+        let start = Instant::now();
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Listening {
+                desired_muted: false,
+            },
+            None,
+        );
+        let log = attach_shared_log(&mut app, start);
+        app.refresh_direct(start);
+
+        fake.set_status(DirectStatus::Relistening {
+            desired_muted: false,
+        });
+        fake.publish(ready(5, true));
+        fake.publish(WorkerEvent::Closed { attempt_id: 5 });
+        app.refresh_direct(start + Duration::from_millis(20));
+
+        assert_eq!(
+            log.text(),
+            "{\"event\":\"status\",\"t\":0,\"status\":\"listening\"}\n\
+             {\"event\":\"status\",\"t\":20,\"status\":\"relistening\"}\n\
+             {\"event\":\"seat_assigned\",\"t\":20,\"seat\":1}\n\
+             {\"event\":\"peer_connected\",\"t\":20}\n\
+             {\"event\":\"peer_muted\",\"t\":20,\"muted\":true}\n\
+             {\"event\":\"peer_lost\",\"t\":20}\n"
+        );
+    }
+
+    #[test]
+    fn session_log_closes_an_unclosed_attempt_before_the_next_readiness() {
+        let start = Instant::now();
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Connecting {
+                desired_muted: false,
+            },
+            None,
+        );
+        let log = attach_shared_log(&mut app, start);
+
+        fake.publish(ready(1, false));
+        app.refresh_direct(start);
+        fake.publish(WorkerEvent::Waiting { attempt_id: 2 });
+        fake.publish(WorkerEvent::PeerMuted {
+            attempt_id: 1,
+            muted: true,
+        });
+        app.refresh_direct(start);
+        fake.publish(ready(3, false));
+        fake.publish(WorkerEvent::Failed {
+            attempt_id: 3,
+            error: worker_error(),
+        });
+        app.refresh_direct(start);
+
+        assert_eq!(
+            event_names(&log),
+            [
+                "status",
+                "seat_assigned",
+                "peer_connected",
+                "peer_lost",
+                "seat_assigned",
+                "peer_connected",
+                "peer_lost",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_log_derives_lifecycle_from_worker_events_not_status_snapshots() {
+        let start = Instant::now();
+        let (mut app, fake) = app_with_direct(
+            DirectStatus::Connecting {
+                desired_muted: false,
+            },
+            None,
+        );
+        let log = attach_shared_log(&mut app, start);
+
+        fake.set_status(secure(true));
+        app.refresh_direct(start);
+        fake.set_status(DirectStatus::Redialling {
+            desired_muted: false,
+        });
+        app.refresh_direct(start);
+
+        assert_eq!(event_names(&log), ["status", "status"]);
+    }
+
+    #[tokio::test]
+    async fn finish_writes_final_worker_diagnostics_before_the_final_flush() {
+        for shutdown_error in [None, Some(worker_error())] {
+            let start = Instant::now();
+            let (mut app, fake) = app_with_direct(
+                DirectStatus::Idle {
+                    desired_muted: false,
+                },
+                None,
+            );
+            let log = attach_shared_log(&mut app, start);
+            if let Some(error) = shutdown_error {
+                fake.fail_shutdown(error);
+            }
+            fake.finish_with(Diagnostic::WorkerExit(WorkerExit::Shutdown));
+            let mut clipboard = FakeClipboard {
+                active: false,
+                cancel_result: Ok(()),
+                order: Arc::new(Mutex::new(Vec::new())),
+            };
+
+            let result = super::finish(Ok(()), &mut app, &mut clipboard).await;
+
+            assert_eq!(result.is_err(), shutdown_error.is_some());
+            let flushed = log.flushed_text();
+            assert_eq!(flushed, log.text(), "final diagnostics were not flushed");
+            assert!(
+                flushed
+                    .lines()
+                    .last()
+                    .is_some_and(|line| line.starts_with("{\"event\":\"worker_exit\",")),
+                "{flushed}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::Instant;
 
 use super::bootstrap::{Error as BootstrapError, RejectReason};
+use super::runtime::WorkerError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Diagnostic {
@@ -17,6 +19,39 @@ pub(crate) enum Diagnostic {
         outcome: EndpointOutcome,
     },
     BootstrapResult(BootstrapResult),
+    LocalCandidates {
+        attempt: u64,
+        addresses: Vec<SocketAddr>,
+    },
+    RemoteCandidates {
+        attempt: u64,
+        addresses: Vec<SocketAddr>,
+    },
+    IceState {
+        attempt: u64,
+        state: IceState,
+    },
+    DtlsConnected {
+        attempt: u64,
+    },
+    SecureReady {
+        attempt: u64,
+        local_seat: u8,
+        peer_seat: u8,
+        peer: SocketAddr,
+    },
+    ReceiveError {
+        attempt: Option<u64>,
+        local: SocketAddr,
+        errno: Option<i32>,
+        ignored: bool,
+    },
+    AttemptFailed {
+        attempt: u64,
+        error: WorkerError,
+    },
+    WorkerExit(WorkerExit),
+    LogDropped(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,10 +81,41 @@ pub(crate) enum BootstrapResult {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IceState {
+    New,
+    Checking,
+    Connected,
+    Completed,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerExit {
+    Shutdown,
+    Error(WorkerError),
+    Panic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stamped {
+    pub(crate) at: Instant,
+    pub(crate) diagnostic: Diagnostic,
+}
+
+impl Stamped {
+    pub(crate) fn now(diagnostic: Diagnostic) -> Self {
+        Self {
+            at: Instant::now(),
+            diagnostic,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Diagnosed<T> {
     pub(crate) value: T,
-    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) diagnostics: Vec<Stamped>,
 }
 
 impl<T> From<T> for Diagnosed<T> {
@@ -59,4 +125,12 @@ impl<T> From<T> for Diagnosed<T> {
             diagnostics: Vec::new(),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unstamped(diagnostics: &[Stamped]) -> Vec<Diagnostic> {
+    diagnostics
+        .iter()
+        .map(|stamped| stamped.diagnostic.clone())
+        .collect()
 }

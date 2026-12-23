@@ -17,7 +17,10 @@ pub(crate) use bootstrap::{Error as BootstrapError, RejectReason};
 #[allow(unused_imports)]
 pub(crate) use capability::{Cleanup, FileError};
 #[allow(unused_imports)]
-pub(crate) use diagnostic::{BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome, SocketKind};
+pub(crate) use diagnostic::{
+    BootstrapResult, Diagnosed, Diagnostic, EndpointOutcome, IceState, SocketKind, Stamped,
+    WorkerExit,
+};
 #[allow(unused_imports)]
 pub(crate) use runtime::{
     ConnectionState, DirectError, DirectHandle, JoinError, MintedCapability, PreparedMinter,

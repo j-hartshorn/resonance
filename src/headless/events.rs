@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::net::direct::{
-    BootstrapError, BootstrapResult, Diagnostic, DirectStatus, EndpointOutcome, RejectReason,
-    SocketKind,
+    BootstrapError, BootstrapResult, Diagnostic, DirectStatus, EndpointOutcome, IceState,
+    RejectReason, SocketKind, Stamped, WorkerError, WorkerErrorCategory, WorkerExit,
 };
 
 pub(crate) const GIT_COMMIT: Option<&str> = option_env!("RESONANCE_GIT_COMMIT");
@@ -185,6 +185,7 @@ impl<W: io::Write> EventWriter<W> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stats(
         &mut self,
         now: Instant,
@@ -193,21 +194,18 @@ impl<W: io::Write> EventWriter<W> {
         playout_overflows: u64,
         malformed: u64,
         stale: u64,
+        receive_errors: u64,
     ) -> io::Result<()> {
         writeln!(
             self.out,
-            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"malformed\":{malformed},\"stale\":{stale}}}",
+            "{{\"event\":\"stats\",\"t\":{},\"underruns\":{underruns},\"outbound_overflows\":{outbound_overflows},\"playout_overflows\":{playout_overflows},\"malformed\":{malformed},\"stale\":{stale},\"receive_errors\":{receive_errors}}}",
             self.millis(now)
         )
     }
 
-    pub(crate) fn diagnostics(
-        &mut self,
-        now: Instant,
-        diagnostics: &[Diagnostic],
-    ) -> io::Result<()> {
-        let t = self.millis(now);
-        for diagnostic in diagnostics {
+    pub(crate) fn diagnostics(&mut self, diagnostics: &[Stamped]) -> io::Result<()> {
+        for Stamped { at, diagnostic } in diagnostics {
+            let t = self.millis(*at);
             match diagnostic {
                 Diagnostic::Addresses(addresses) => writeln!(
                     self.out,
@@ -247,6 +245,61 @@ impl<W: io::Write> EventWriter<W> {
                     self.out,
                     "{{\"event\":\"bootstrap_result\",\"t\":{t},{}}}",
                     result_fields(*result)
+                ),
+                Diagnostic::LocalCandidates { attempt, addresses } => writeln!(
+                    self.out,
+                    "{{\"event\":\"local_candidates\",\"t\":{t},\"attempt\":{attempt},\"addresses\":{}}}",
+                    json_strings(addresses)
+                ),
+                Diagnostic::RemoteCandidates { attempt, addresses } => writeln!(
+                    self.out,
+                    "{{\"event\":\"remote_candidates\",\"t\":{t},\"attempt\":{attempt},\"addresses\":{}}}",
+                    json_strings(addresses)
+                ),
+                Diagnostic::IceState { attempt, state } => writeln!(
+                    self.out,
+                    "{{\"event\":\"ice_state\",\"t\":{t},\"attempt\":{attempt},\"state\":\"{}\"}}",
+                    ice_state_name(*state)
+                ),
+                Diagnostic::DtlsConnected { attempt } => writeln!(
+                    self.out,
+                    "{{\"event\":\"dtls_connected\",\"t\":{t},\"attempt\":{attempt}}}"
+                ),
+                Diagnostic::SecureReady {
+                    attempt,
+                    local_seat,
+                    peer_seat,
+                    peer,
+                } => writeln!(
+                    self.out,
+                    "{{\"event\":\"secure_ready\",\"t\":{t},\"attempt\":{attempt},\"local_seat\":{local_seat},\"peer_seat\":{peer_seat},\"peer\":\"{peer}\"}}"
+                ),
+                Diagnostic::ReceiveError {
+                    attempt,
+                    local,
+                    errno,
+                    ignored,
+                } => writeln!(
+                    self.out,
+                    "{{\"event\":\"receive_error\",\"t\":{t}{},\"local\":\"{local}\"{},\"ignored\":{ignored}}}",
+                    attempt
+                        .map(|attempt| format!(",\"attempt\":{attempt}"))
+                        .unwrap_or_default(),
+                    errno_field(*errno)
+                ),
+                Diagnostic::AttemptFailed { attempt, error } => writeln!(
+                    self.out,
+                    "{{\"event\":\"attempt_failed\",\"t\":{t},\"attempt\":{attempt},{}}}",
+                    error_fields(*error)
+                ),
+                Diagnostic::WorkerExit(exit) => writeln!(
+                    self.out,
+                    "{{\"event\":\"worker_exit\",\"t\":{t},{}}}",
+                    exit_fields(*exit)
+                ),
+                Diagnostic::LogDropped(count) => writeln!(
+                    self.out,
+                    "{{\"event\":\"log_dropped\",\"t\":{t},\"count\":{count}}}"
                 ),
             }?;
         }
@@ -317,6 +370,45 @@ fn result_fields(result: BootstrapResult) -> String {
         BootstrapResult::Unreachable => "\"result\":\"unreachable\"".to_owned(),
         BootstrapResult::TimedOut => "\"result\":\"timed_out\"".to_owned(),
         BootstrapResult::Failed => "\"result\":\"failed\"".to_owned(),
+    }
+}
+
+fn ice_state_name(state: IceState) -> &'static str {
+    match state {
+        IceState::New => "new",
+        IceState::Checking => "checking",
+        IceState::Connected => "connected",
+        IceState::Completed => "completed",
+        IceState::Disconnected => "disconnected",
+    }
+}
+
+fn error_fields(error: WorkerError) -> String {
+    format!(
+        "\"category\":\"{}\"{}",
+        category_name(error.category),
+        errno_field(error.errno)
+    )
+}
+
+fn exit_fields(exit: WorkerExit) -> String {
+    match exit {
+        WorkerExit::Shutdown => "\"reason\":\"shutdown\"".to_owned(),
+        WorkerExit::Error(error) => format!("\"reason\":\"error\",{}", error_fields(error)),
+        WorkerExit::Panic => "\"reason\":\"panic\"".to_owned(),
+    }
+}
+
+fn category_name(category: WorkerErrorCategory) -> &'static str {
+    match category {
+        WorkerErrorCategory::Configuration => "configuration",
+        WorkerErrorCategory::Signalling => "signalling",
+        WorkerErrorCategory::Routing => "routing",
+        WorkerErrorCategory::Protocol => "protocol",
+        WorkerErrorCategory::Engine => "engine",
+        WorkerErrorCategory::Io => "io",
+        WorkerErrorCategory::Panic => "panic",
+        WorkerErrorCategory::Timeout => "timeout",
     }
 }
 
@@ -524,12 +616,12 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
-            writer.stats(start, 1, 2, 3, 4, 5).unwrap();
+            writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
         }
         assert_eq!(
             buf,
             b"{\"event\":\"stats\",\"t\":0,\"underruns\":1,\"outbound_overflows\":2,\
-              \"playout_overflows\":3,\"malformed\":4,\"stale\":5}\n"
+              \"playout_overflows\":3,\"malformed\":4,\"stale\":5,\"receive_errors\":6}\n"
         );
     }
 
@@ -628,8 +720,50 @@ mod tests {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
     }
 
+    fn stamped(at: Instant, diagnostics: impl IntoIterator<Item = Diagnostic>) -> Vec<Stamped> {
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| Stamped { at, diagnostic })
+            .collect()
+    }
+
+    fn peer(port: u16) -> SocketAddr {
+        SocketAddr::V4(loopback(port))
+    }
+
     fn every_diagnostic_family() -> Vec<Diagnostic> {
         vec![
+            Diagnostic::LocalCandidates {
+                attempt: 2,
+                addresses: vec![peer(6000)],
+            },
+            Diagnostic::RemoteCandidates {
+                attempt: 2,
+                addresses: vec![peer(6001)],
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::Checking,
+            },
+            Diagnostic::DtlsConnected { attempt: 2 },
+            Diagnostic::SecureReady {
+                attempt: 2,
+                local_seat: 1,
+                peer_seat: 0,
+                peer: peer(6001),
+            },
+            Diagnostic::ReceiveError {
+                attempt: Some(2),
+                local: peer(6000),
+                errno: Some(65),
+                ignored: true,
+            },
+            Diagnostic::AttemptFailed {
+                attempt: 2,
+                error: io_error(Some(5)),
+            },
+            Diagnostic::WorkerExit(WorkerExit::Error(io_error(Some(5)))),
+            Diagnostic::LogDropped(3),
             Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST, LAN]),
             Diagnostic::BindFailed {
                 address: LAN,
@@ -653,9 +787,9 @@ mod tests {
         {
             let mut writer = EventWriter::new(start, &mut buf);
             writer
-                .diagnostics(
+                .diagnostics(&stamped(
                     start + Duration::from_millis(4),
-                    &[
+                    [
                         Diagnostic::Addresses(vec![Ipv4Addr::LOCALHOST, LAN]),
                         Diagnostic::BindFailed {
                             address: LAN,
@@ -673,7 +807,7 @@ mod tests {
                         ]),
                         Diagnostic::JoinStarted(vec![loopback(5000)]),
                     ],
-                )
+                ))
                 .unwrap();
         }
         assert_eq!(
@@ -738,16 +872,16 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
-            let diagnostics: Vec<_> = outcomes
-                .iter()
-                .map(|&(outcome, _)| Diagnostic::JoinEndpoint {
-                    endpoint: loopback(5000),
-                    outcome,
-                })
-                .collect();
-            writer
-                .diagnostics(start + Duration::from_millis(6), &diagnostics)
-                .unwrap();
+            let diagnostics = stamped(
+                start + Duration::from_millis(6),
+                outcomes
+                    .iter()
+                    .map(|&(outcome, _)| Diagnostic::JoinEndpoint {
+                        endpoint: loopback(5000),
+                        outcome,
+                    }),
+            );
+            writer.diagnostics(&diagnostics).unwrap();
         }
         let expected: String = outcomes
             .iter()
@@ -789,17 +923,174 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut writer = EventWriter::new(start, &mut buf);
-            let diagnostics: Vec<_> = results
-                .iter()
-                .map(|&(result, _)| Diagnostic::BootstrapResult(result))
-                .collect();
-            writer
-                .diagnostics(start + Duration::from_millis(8), &diagnostics)
-                .unwrap();
+            let diagnostics = stamped(
+                start + Duration::from_millis(8),
+                results
+                    .iter()
+                    .map(|&(result, _)| Diagnostic::BootstrapResult(result)),
+            );
+            writer.diagnostics(&diagnostics).unwrap();
         }
         let expected: String = results
             .iter()
             .map(|(_, fields)| format!("{{\"event\":\"bootstrap_result\",\"t\":8,{fields}}}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(buf).unwrap(), expected);
+    }
+
+    fn io_error(errno: Option<i32>) -> WorkerError {
+        WorkerError {
+            category: WorkerErrorCategory::Io,
+            message: "direct datagram I/O failed",
+            errno,
+        }
+    }
+
+    #[test]
+    fn ice_receive_failure_and_exit_lines_are_byte_exact() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let engine = WorkerError {
+            category: WorkerErrorCategory::Engine,
+            message: "direct secure engine failed",
+            errno: None,
+        };
+        let diagnostics = [
+            Diagnostic::LocalCandidates {
+                attempt: 2,
+                addresses: vec![peer(6000), SocketAddr::new(LAN.into(), 6002)],
+            },
+            Diagnostic::RemoteCandidates {
+                attempt: 2,
+                addresses: vec![peer(6001)],
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::New,
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::Checking,
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::Connected,
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::Completed,
+            },
+            Diagnostic::IceState {
+                attempt: 2,
+                state: IceState::Disconnected,
+            },
+            Diagnostic::DtlsConnected { attempt: 2 },
+            Diagnostic::SecureReady {
+                attempt: 2,
+                local_seat: 1,
+                peer_seat: 0,
+                peer: peer(6001),
+            },
+            Diagnostic::ReceiveError {
+                attempt: Some(2),
+                local: peer(6000),
+                errno: Some(65),
+                ignored: true,
+            },
+            Diagnostic::ReceiveError {
+                attempt: None,
+                local: peer(6000),
+                errno: None,
+                ignored: false,
+            },
+            Diagnostic::AttemptFailed {
+                attempt: 2,
+                error: io_error(Some(5)),
+            },
+            Diagnostic::AttemptFailed {
+                attempt: 3,
+                error: engine,
+            },
+            Diagnostic::WorkerExit(WorkerExit::Shutdown),
+            Diagnostic::WorkerExit(WorkerExit::Error(io_error(Some(5)))),
+            Diagnostic::WorkerExit(WorkerExit::Error(engine)),
+            Diagnostic::WorkerExit(WorkerExit::Panic),
+            Diagnostic::LogDropped(17),
+        ];
+        let diagnostics: Vec<Stamped> = diagnostics
+            .into_iter()
+            .zip(0..)
+            .map(|(diagnostic, millis)| Stamped {
+                at: at(millis),
+                diagnostic,
+            })
+            .collect();
+        let mut buf = Vec::new();
+        EventWriter::new(start, &mut buf)
+            .diagnostics(&diagnostics)
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"event\":\"local_candidates\",\"t\":0,\"attempt\":2,\"addresses\":[\"127.0.0.1:6000\",\"192.168.1.20:6002\"]}\n\
+             {\"event\":\"remote_candidates\",\"t\":1,\"attempt\":2,\"addresses\":[\"127.0.0.1:6001\"]}\n\
+             {\"event\":\"ice_state\",\"t\":2,\"attempt\":2,\"state\":\"new\"}\n\
+             {\"event\":\"ice_state\",\"t\":3,\"attempt\":2,\"state\":\"checking\"}\n\
+             {\"event\":\"ice_state\",\"t\":4,\"attempt\":2,\"state\":\"connected\"}\n\
+             {\"event\":\"ice_state\",\"t\":5,\"attempt\":2,\"state\":\"completed\"}\n\
+             {\"event\":\"ice_state\",\"t\":6,\"attempt\":2,\"state\":\"disconnected\"}\n\
+             {\"event\":\"dtls_connected\",\"t\":7,\"attempt\":2}\n\
+             {\"event\":\"secure_ready\",\"t\":8,\"attempt\":2,\"local_seat\":1,\"peer_seat\":0,\"peer\":\"127.0.0.1:6001\"}\n\
+             {\"event\":\"receive_error\",\"t\":9,\"attempt\":2,\"local\":\"127.0.0.1:6000\",\"errno\":65,\"ignored\":true}\n\
+             {\"event\":\"receive_error\",\"t\":10,\"local\":\"127.0.0.1:6000\",\"ignored\":false}\n\
+             {\"event\":\"attempt_failed\",\"t\":11,\"attempt\":2,\"category\":\"io\",\"errno\":5}\n\
+             {\"event\":\"attempt_failed\",\"t\":12,\"attempt\":3,\"category\":\"engine\"}\n\
+             {\"event\":\"worker_exit\",\"t\":13,\"reason\":\"shutdown\"}\n\
+             {\"event\":\"worker_exit\",\"t\":14,\"reason\":\"error\",\"category\":\"io\",\"errno\":5}\n\
+             {\"event\":\"worker_exit\",\"t\":15,\"reason\":\"error\",\"category\":\"engine\"}\n\
+             {\"event\":\"worker_exit\",\"t\":16,\"reason\":\"panic\"}\n\
+             {\"event\":\"log_dropped\",\"t\":17,\"count\":17}\n"
+        );
+    }
+
+    #[test]
+    fn worker_error_categories_are_snake_case() {
+        let start = Instant::now();
+        let categories = [
+            (WorkerErrorCategory::Configuration, "configuration"),
+            (WorkerErrorCategory::Signalling, "signalling"),
+            (WorkerErrorCategory::Routing, "routing"),
+            (WorkerErrorCategory::Protocol, "protocol"),
+            (WorkerErrorCategory::Engine, "engine"),
+            (WorkerErrorCategory::Io, "io"),
+            (WorkerErrorCategory::Panic, "panic"),
+            (WorkerErrorCategory::Timeout, "timeout"),
+        ];
+        let mut buf = Vec::new();
+        let diagnostics = stamped(
+            start,
+            categories
+                .iter()
+                .map(|&(category, _)| Diagnostic::AttemptFailed {
+                    attempt: 0,
+                    error: WorkerError {
+                        category,
+                        message: "",
+                        errno: None,
+                    },
+                }),
+        );
+        EventWriter::new(start, &mut buf)
+            .diagnostics(&diagnostics)
+            .unwrap();
+
+        let expected: String = categories
+            .iter()
+            .map(|(_, name)| {
+                format!(
+                    "{{\"event\":\"attempt_failed\",\"t\":0,\"attempt\":0,\"category\":\"{name}\"}}\n"
+                )
+            })
             .collect();
         assert_eq!(String::from_utf8(buf).unwrap(), expected);
     }
@@ -835,9 +1126,9 @@ mod tests {
             writer.peer_connected(start).unwrap();
             writer.peer_lost(start).unwrap();
             writer.peer_muted(start, true).unwrap();
-            writer.stats(start, 1, 2, 3, 4, 5).unwrap();
+            writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
             writer
-                .diagnostics(start, &every_diagnostic_family())
+                .diagnostics(&stamped(start, every_diagnostic_family()))
                 .unwrap();
         }
         let lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
@@ -932,7 +1223,7 @@ mod tests {
         writer.peer_connected(start).unwrap();
         writer.peer_lost(start).unwrap();
         writer.flush().unwrap();
-        writer.stats(start, 1, 2, 3, 4, 5).unwrap();
+        writer.stats(start, 1, 2, 3, 4, 5, 6).unwrap();
         writer.flush().unwrap();
 
         assert_eq!(warnings.get(), 1);

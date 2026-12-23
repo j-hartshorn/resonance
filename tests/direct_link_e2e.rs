@@ -162,12 +162,14 @@ fn process_failures_are_bounded_redacted_and_preserve_admission_and_ownership() 
     }
     let minter_log = std::fs::read_to_string(&minter_events).unwrap();
     let joiner_log = std::fs::read_to_string(&joiner_events).unwrap();
-    assert_redacted("minter events", &minter_log, &secrets);
-    assert_redacted("joiner events", &joiner_log, &secrets);
+    assert_session_log_redacted("minter events", &minter_log, &secrets);
+    assert_session_log_redacted("joiner events", &joiner_log, &secrets);
     assert_ready_events(&parse_events(&minter_log), 0);
     assert_ready_events(&parse_events(&joiner_log), 1);
     assert_minter_setup_events(&parse_events(&minter_log), &capability);
     assert_joined_events(&parse_events(&joiner_log), &capability);
+    assert_ice_progress(&parse_events(&minter_log), "minter");
+    assert_ice_progress(&parse_events(&joiner_log), "joiner");
 
     assert!(!link.exists(), "the minter left its owned link behind");
     assert_eq!(std::fs::read_to_string(&stale_link).unwrap(), uri);
@@ -259,8 +261,15 @@ fn loopback_link_exchanges_spatial_tones_tail_and_cleans_up() {
     assert!(drain(&mut joiner.stdout).is_empty());
     assert!(!link.exists(), "the minter left its owned link behind");
 
-    let log_a = parse_events(&std::fs::read_to_string(&events_a).unwrap());
-    let log_b = parse_events(&std::fs::read_to_string(&events_b).unwrap());
+    let raw_a = std::fs::read_to_string(&events_a).unwrap();
+    let raw_b = std::fs::read_to_string(&events_b).unwrap();
+    let secrets = secret_fragments([&capability]);
+    assert_session_log_redacted("minter events", &raw_a, &secrets);
+    assert_session_log_redacted("joiner events", &raw_b, &secrets);
+    let log_a = parse_events(&raw_a);
+    let log_b = parse_events(&raw_b);
+    assert_ice_progress(&log_a, "minter");
+    assert_ice_progress(&log_b, "joiner");
     assert_minter_events(&log_a);
     assert_ready_events(&log_a, 0);
     assert_ready_events(&log_b, 1);
@@ -396,6 +405,7 @@ fn assert_pre_ready_failure(
         );
         assert_redacted(&format!("{label} {channel}"), output, secrets);
     }
+    assert_session_log_redacted(&format!("{label} events"), &event_log, secrets);
     let events = parse_events(&event_log);
     assert_session_start_first(&events, label);
     assert!(
@@ -431,6 +441,18 @@ fn assert_redacted(label: &str, output: &str, secrets: &[String]) {
             !output.contains(secret),
             "{label} leaked capability material: {output}"
         );
+    }
+}
+
+fn assert_session_log_redacted(label: &str, log: &str, secrets: &[String]) {
+    assert_redacted(label, log, secrets);
+    for line in log.lines() {
+        for forbidden in ["ice-ufrag", "ice-pwd", "fingerprint", "a="] {
+            assert!(
+                !line.contains(forbidden),
+                "{label} leaked SDP material ({forbidden}): {line}"
+            );
+        }
     }
 }
 
@@ -710,6 +732,7 @@ struct Event {
     t: u64,
     seat: Option<u8>,
     overflows: Option<(u64, u64)>,
+    receive_errors: Option<u64>,
 }
 
 fn parse_events(contents: &str) -> Vec<Event> {
@@ -727,12 +750,15 @@ fn parse_events(contents: &str) -> Vec<Event> {
                     field(line, "playout_overflows").parse().unwrap(),
                 )
             });
+            let receive_errors =
+                (name == "stats").then(|| field(line, "receive_errors").parse().unwrap());
             Event {
                 raw: line.to_owned(),
                 name,
                 t,
                 seat,
                 overflows,
+                receive_errors,
             }
         })
         .collect()
@@ -814,9 +840,37 @@ fn assert_ready_events(events: &[Event], seat: u8) {
             .count(),
         1
     );
-    for pair in events.windows(2) {
+    let ticked: Vec<&Event> = events
+        .iter()
+        .filter(|event| LIFECYCLE_EVENTS.contains(&event.name.as_str()) || event.name == "stats")
+        .collect();
+    for pair in ticked.windows(2) {
         assert!(pair[0].t <= pair[1].t, "event time moved backwards");
     }
+}
+
+fn assert_ice_progress(events: &[Event], label: &str) {
+    let local = position(events, "local_candidates", label);
+    let remote = position(events, "remote_candidates", label);
+    let ice = position(events, "ice_state", label);
+    let dtls = position(events, "dtls_connected", label);
+    let ready = position(events, "secure_ready", label);
+    assert!(
+        local < remote && remote < ice && ice < dtls && dtls < ready,
+        "{label} ICE progress is out of order: {events:?}"
+    );
+    let exit = events.last().unwrap();
+    assert_eq!(
+        exit.name, "worker_exit",
+        "{label} log does not end with worker_exit"
+    );
+    assert_eq!(
+        exit.raw,
+        format!(
+            "{{\"event\":\"worker_exit\",\"t\":{},\"reason\":\"shutdown\"}}",
+            exit.t
+        )
+    );
 }
 
 fn read_events(path: &Path) -> Vec<Event> {
@@ -967,6 +1021,13 @@ fn connected_t(events: &[Event]) -> u64 {
 fn assert_zero_overflows(events: &[Event], label: &str) {
     let stats: Vec<_> = events.iter().filter_map(|event| event.overflows).collect();
     assert!(!stats.is_empty(), "{label} emitted no stats");
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.name == "stats")
+            .all(|event| event.receive_errors.is_some()),
+        "{label} stats lack receive_errors"
+    );
     assert!(
         stats
             .iter()
